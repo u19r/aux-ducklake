@@ -17,10 +17,21 @@ pub(crate) enum CatalogScalarType {
     Float32,
     Float64,
     Text,
+    /// Text whose order is the order of the values, such as `12:30:00`.
+    OrderedText,
+    Date,
     Timestamp,
     TimestampTz,
+    /// Its fields have statistics of their own.
+    Variant,
     #[default]
     Unsupported,
+}
+
+impl CatalogScalarType {
+    pub(crate) fn is_float(self) -> bool {
+        matches!(self, Self::Float32 | Self::Float64)
+    }
 }
 
 pub(crate) fn normalize_catalog_scalar_type(declaration: &str) -> CatalogScalarType {
@@ -61,8 +72,11 @@ pub(crate) fn normalize_catalog_scalar_type(declaration: &str) -> CatalogScalarT
         }
         "TIMESTAMPTZ" | "TIMESTAMP_TZ" | "TIMESTAMP_TZ_NS" => CatalogScalarType::TimestampTz,
         "DECIMAL" | "NUMERIC" => CatalogScalarType::Decimal,
-        "FLOAT" | "REAL" | "FLOAT4" => CatalogScalarType::Float32,
-        "DOUBLE" | "FLOAT8" => CatalogScalarType::Float64,
+        "FLOAT" | "REAL" | "FLOAT4" | "FLOAT32" => CatalogScalarType::Float32,
+        "DOUBLE" | "FLOAT8" | "FLOAT64" => CatalogScalarType::Float64,
+        "DATE" => CatalogScalarType::Date,
+        "TIME" | "TIME_NS" | "BOOLEAN" | "BOOL" | "UUID" => CatalogScalarType::OrderedText,
+        "VARIANT" => CatalogScalarType::Variant,
         "VARCHAR" | "CHAR" | "BPCHAR" | "TEXT" | "STRING" => CatalogScalarType::Text,
         _ => CatalogScalarType::Unsupported,
     }
@@ -86,24 +100,32 @@ pub(crate) fn compare_typed_scalars(
         CatalogScalarType::Float32 => {
             let left = left.trim().parse::<f32>().ok()?;
             let right = right.trim().parse::<f32>().ok()?;
-            left.is_finite().then_some(())?;
-            right.is_finite().then_some(())?;
             left.partial_cmp(&right)
         }
         CatalogScalarType::Float64 => {
             let left = left.trim().parse::<f64>().ok()?;
             let right = right.trim().parse::<f64>().ok()?;
-            left.is_finite().then_some(())?;
-            right.is_finite().then_some(())?;
             left.partial_cmp(&right)
         }
-        CatalogScalarType::Text => Some(left.cmp(right)),
+        CatalogScalarType::Text | CatalogScalarType::OrderedText => Some(left.cmp(right)),
+        CatalogScalarType::Date => Some(parse_catalog_date(left)?.cmp(&parse_catalog_date(right)?)),
         CatalogScalarType::Timestamp | CatalogScalarType::TimestampTz => Some(
             parse_catalog_timestamp(scalar_type, left)?
                 .cmp(&parse_catalog_timestamp(scalar_type, right)?),
         ),
-        CatalogScalarType::Unsupported => None,
+        CatalogScalarType::Variant | CatalogScalarType::Unsupported => None,
     }
+}
+
+fn parse_catalog_date(value: &str) -> Option<CatalogTimestamp> {
+    if value.ends_with("infinity") {
+        return parse_catalog_timestamp(CatalogScalarType::Timestamp, value);
+    }
+    let midnight = match value.strip_suffix(" (BC)") {
+        Some(date) => format!("{date} 00:00:00 (BC)"),
+        None => format!("{value} 00:00:00"),
+    };
+    parse_catalog_timestamp(CatalogScalarType::Timestamp, &midnight)
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -184,6 +206,8 @@ fn parse_timestamp_offset(suffix: &str) -> Option<i64> {
     Some(i64::from(offset.seconds()))
 }
 
+/// Whether the bounds of a file do not limit all of its values. `value_count`
+/// counts the values that are not NULL.
 pub(crate) fn typed_extrema_are_invalid(
     scalar_type: CatalogScalarType,
     value_count: Option<u64>,
@@ -197,8 +221,7 @@ pub(crate) fn typed_extrema_are_invalid(
         (None, None) => true,
         _ => false,
     };
-    let all_values_are_known_null =
-        value_count.is_some_and(|value_count| value_count <= null_count);
+    let all_values_are_known_null = value_count == Some(0) && null_count > 0;
     let bounds_are_missing = min_value.is_none() && max_value.is_none();
     !bounds_ordered
         || min_value.is_some() != max_value.is_some()

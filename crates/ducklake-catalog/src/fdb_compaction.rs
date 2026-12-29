@@ -4,20 +4,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::fdb_cleanup::scan_range_all_with_kv_budget;
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, ColumnId,
-    DataCommitIntent, DataFileChange, DataFileChangeKind, DataFileId, DataFileRow, DeleteFileId,
-    DeleteFileRow, FdbOrderedCatalogKv, FileColumnStatsRow, InlineFileDeletionRow,
-    MergeAdjacentCompaction, RangeItem, RewriteDeleteCompaction, TableId,
-    compaction_store::{merge_adjacent_file_column_stats, rewrite_delete_file_column_stats},
-    conflict::reject_conflicts_since_base,
+    DataFileChange, DataFileChangeKind, DataFileId, DataFileRow, DeleteFileId, DeleteFileRow,
+    ExactBounds, FdbOrderedCatalogKv, FileColumnStatsRow, MergeAdjacentCompaction, RangeItem,
+    RewriteDeleteCompaction, TableId,
+    compaction_store::{
+        merge_adjacent_file_column_stats, reject_merge_source_conflicts_since_base,
+        rewrite_delete_file_column_stats,
+    },
     fdb_cleanup::{SyncFdbScanBudget, SyncFdbScanRequest, scan_range_all_with_budget},
-    fdb_data_mutations::FdbExpiredDeleteFile,
+    fdb_commit_unit::{FdbCommitRequest, FdbCommitUnit},
+    fdb_data_mutations::{
+        FdbCompactionMutation, FdbExpiredDeleteFile, FdbMutationPlan, FdbRewriteDeleteMutation,
+    },
     file_partitions::list_file_partition_values_for_data_files,
     file_stats::list_file_column_stats_for_data_file_ids,
     file_visibility::current_delete_file_ids,
-    inline_data::{inline_file_deletion_begin_order, list_inline_file_deletions_for_data_files_at},
+    inline_data::{
+        InlineFileDeletionEntry, list_inline_file_deletions_for_data_files_at,
+        scan_inline_file_deletions,
+    },
     keys::{
         data_file_key, delete_file_key, delete_file_timeline_order_from_key,
         delete_file_timeline_scan_end, inline_file_deletion_file_prefix,
+        inline_file_deletion_table_prefix,
     },
     kv::OrderedCatalogKv,
     store::latest_snapshot,
@@ -34,119 +43,34 @@ impl FdbOrderedCatalogKv {
         catalog: CatalogId,
         compaction: MergeAdjacentCompaction,
     ) -> CatalogResult<MergeAdjacentCompaction> {
-        self.commit_merge_adjacent_data_files_versionstamped_with_metadata(
-            catalog,
-            None,
-            crate::SnapshotCommitMetadata::default(),
-            compaction,
-        )
+        self.commit_merge_adjacent_since(catalog, None, compaction)
     }
 
-    pub(crate) fn commit_merge_adjacent_data_files_versionstamped_with_metadata(
-        &self,
-        catalog: CatalogId,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
-        compaction: MergeAdjacentCompaction,
-    ) -> CatalogResult<MergeAdjacentCompaction> {
-        reject_merge_shape(&compaction)?;
-        reject_source_delete_files(self, catalog, &compaction.source_file_ids)?;
-        let source_context = MergeSourceContext::load(self, catalog, &compaction)?;
-        self.commit_merge_adjacent_data_files_versionstamped_with_source_context(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            compaction,
-            source_context,
-        )
-    }
-
-    fn commit_merge_adjacent_data_files_versionstamped_with_source_context(
-        &self,
-        catalog: CatalogId,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
-        mut compaction: MergeAdjacentCompaction,
-        source_context: MergeSourceContext,
-    ) -> CatalogResult<MergeAdjacentCompaction> {
-        normalize_merge_replacements(&source_context, &mut compaction)?;
-        let source_file_ids = compaction.source_file_ids.clone();
-        let file_column_stats = if compaction.file_column_stats.is_empty() {
-            derive_merge_replacement_stats(
-                self,
-                catalog,
-                &source_context,
-                &compaction.new_files,
-                &compaction.partition_values,
-            )?
-        } else {
-            merge_adjacent_file_column_stats(
-                self,
-                catalog,
-                &source_file_ids,
-                &compaction.new_files,
-                &compaction.file_column_stats,
-            )?
-        };
-        let commit = self.commit_compaction_data_mutation_versionstamped(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            crate::fdb_data_mutations::FdbCompactionMutation {
-                data_files: compaction.new_files,
-                partition_values: compaction.partition_values.clone(),
-                file_column_stats,
-                dropped_data_files: source_context.sources().to_vec(),
-            },
-        )?;
-        compaction.new_files = commit.data_files;
-        Ok(compaction)
-    }
-
+    /// Merges files unless another commit after `base_order` changed the table
+    /// in a way that the merged files would hide.
     pub fn commit_merge_adjacent_data_files_versionstamped_with_conflict_check(
         &self,
         catalog: CatalogId,
         base_order: CatalogOrderId,
-        through_order: CatalogOrderId,
         compaction: MergeAdjacentCompaction,
     ) -> CatalogResult<MergeAdjacentCompaction> {
-        self.commit_merge_adjacent_data_files_versionstamped_with_conflict_check_and_metadata(
-            catalog,
-            base_order,
-            through_order,
-            None,
-            crate::SnapshotCommitMetadata::default(),
-            compaction,
-        )
+        self.commit_merge_adjacent_since(catalog, Some(base_order), compaction)
     }
 
-    pub(crate) fn commit_merge_adjacent_data_files_versionstamped_with_conflict_check_and_metadata(
+    fn commit_merge_adjacent_since(
         &self,
         catalog: CatalogId,
-        base_order: CatalogOrderId,
-        through_order: CatalogOrderId,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
+        base_order: Option<CatalogOrderId>,
         compaction: MergeAdjacentCompaction,
     ) -> CatalogResult<MergeAdjacentCompaction> {
-        reject_merge_shape(&compaction)?;
-        reject_source_delete_files(self, catalog, &compaction.source_file_ids)?;
-        let source_context = MergeSourceContext::load(self, catalog, &compaction)?;
-        reject_conflicts_since_base(
-            self,
-            catalog,
-            source_context.table_id(),
-            base_order,
-            through_order,
-            DataCommitIntent::RewriteOrDeleteFiles,
-        )?;
-        self.commit_merge_adjacent_data_files_versionstamped_with_source_context(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            compaction,
-            source_context,
-        )
+        let request = FdbCommitRequest::standalone(catalog, None);
+        let commit = self.commit_data_mutation_plan(&request, |unit| {
+            plan_merge_adjacent_compactions(unit, base_order, vec![compaction.clone()])
+        })?;
+        Ok(MergeAdjacentCompaction {
+            new_files: commit.data_files,
+            ..compaction
+        })
     }
 
     pub fn commit_rewrite_delete_data_files_versionstamped(
@@ -154,276 +78,197 @@ impl FdbOrderedCatalogKv {
         catalog: CatalogId,
         compaction: RewriteDeleteCompaction,
     ) -> CatalogResult<RewriteDeleteCompaction> {
-        self.commit_rewrite_delete_data_files_versionstamped_with_metadata(
-            catalog,
-            None,
-            crate::SnapshotCommitMetadata::default(),
-            compaction,
-        )
+        self.commit_rewrite_delete_since(catalog, None, compaction)
     }
 
-    pub(crate) fn commit_rewrite_delete_data_files_versionstamped_with_metadata(
-        &self,
-        catalog: CatalogId,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
-        compaction: RewriteDeleteCompaction,
-    ) -> CatalogResult<RewriteDeleteCompaction> {
-        reject_rewrite_shape(&compaction)?;
-        let source_context = RewriteSourceContext::load(
-            self,
-            catalog,
-            &compaction.source_file_ids,
-            &compaction.new_files,
-        )?;
-        self.commit_rewrite_delete_data_files_versionstamped_with_source_context(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            compaction,
-            source_context,
-        )
-    }
-
-    fn commit_rewrite_delete_data_files_versionstamped_with_source_context(
-        &self,
-        catalog: CatalogId,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
-        mut compaction: RewriteDeleteCompaction,
-        source_context: RewriteSourceContext,
-    ) -> CatalogResult<RewriteDeleteCompaction> {
-        let source_deletions = rewrite_source_deletions(
-            self,
-            catalog,
-            source_context.table_id(),
-            source_context.sources(),
-        )?;
-        normalize_rewrite_replacement_row_ids_from_sources(
-            source_context.sources(),
-            &mut compaction.new_files,
-        )?;
-        let source_file_ids = compaction.source_file_ids.clone();
-        let file_column_stats = rewrite_delete_file_column_stats(
-            self,
-            catalog,
-            &source_file_ids,
-            &compaction.new_files,
-            &compaction.file_column_stats,
-        )?;
-        let commit = self.commit_rewrite_delete_data_mutation_versionstamped(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            crate::fdb_data_mutations::FdbRewriteDeleteMutation {
-                data_files: compaction.new_files,
-                partition_values: compaction.partition_values.clone(),
-                inline_file_deletions: source_deletions.inline_file_deletions,
-                file_column_stats,
-                dropped_data_files: source_context.sources().to_vec(),
-                expired_delete_files: source_deletions.expired_delete_files,
-                table_ids: vec![source_context.table_id()],
-            },
-        )?;
-        compaction.new_files = commit.data_files;
-        Ok(compaction)
-    }
-
+    /// Rewrites files unless another commit after `base_order` deleted rows
+    /// from them or changed the table.
     pub fn commit_rewrite_delete_data_files_versionstamped_with_conflict_check(
         &self,
         catalog: CatalogId,
         base_order: CatalogOrderId,
-        through_order: CatalogOrderId,
         compaction: RewriteDeleteCompaction,
     ) -> CatalogResult<RewriteDeleteCompaction> {
-        self.commit_rewrite_delete_data_files_versionstamped_with_conflict_check_and_metadata(
-            catalog,
-            base_order,
-            through_order,
-            None,
-            crate::SnapshotCommitMetadata::default(),
-            compaction,
-        )
+        self.commit_rewrite_delete_since(catalog, Some(base_order), compaction)
     }
 
-    pub(crate) fn commit_rewrite_delete_data_files_versionstamped_with_conflict_check_and_metadata(
+    fn commit_rewrite_delete_since(
         &self,
         catalog: CatalogId,
-        base_order: CatalogOrderId,
-        through_order: CatalogOrderId,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
+        base_order: Option<CatalogOrderId>,
         compaction: RewriteDeleteCompaction,
     ) -> CatalogResult<RewriteDeleteCompaction> {
-        reject_rewrite_shape(&compaction)?;
-        let source_context = RewriteSourceContext::load(
-            self,
-            catalog,
-            &compaction.source_file_ids,
-            &compaction.new_files,
-        )?;
-        reject_conflicts_since_base(
-            self,
-            catalog,
-            source_context.table_id(),
-            base_order,
-            through_order,
-            DataCommitIntent::RewriteOrDeleteFiles,
-        )?;
-        reject_rewrite_source_delete_conflicts_since_base_fdb(
-            self,
-            catalog,
-            source_context.table_id(),
-            base_order,
-            through_order,
-            &compaction.source_file_ids,
-        )?;
-        self.commit_rewrite_delete_data_files_versionstamped_with_source_context(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            compaction,
-            source_context,
-        )
+        let request = FdbCommitRequest::standalone(catalog, None);
+        let commit = self.commit_data_mutation_plan(&request, |unit| {
+            plan_rewrite_delete_compactions(unit, base_order, vec![compaction.clone()])
+        })?;
+        Ok(RewriteDeleteCompaction {
+            new_files: commit.data_files,
+            ..compaction
+        })
     }
+}
 
-    pub(crate) fn commit_merge_adjacent_data_files_batch_versionstamped(
-        &self,
-        catalog: CatalogId,
-        conflict_window: Option<(CatalogOrderId, CatalogOrderId)>,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
-        compactions: Vec<MergeAdjacentCompaction>,
-    ) -> CatalogResult<()> {
-        let mut mutation = crate::fdb_data_mutations::FdbCompactionMutation::default();
-        for mut compaction in compactions {
-            reject_merge_shape(&compaction)?;
-            reject_source_delete_files(self, catalog, &compaction.source_file_ids)?;
-            let source_context = MergeSourceContext::load(self, catalog, &compaction)?;
-            if let Some((base_order, through_order)) = conflict_window {
-                reject_conflicts_since_base(
-                    self,
-                    catalog,
-                    source_context.table_id(),
-                    base_order,
-                    through_order,
-                    DataCommitIntent::RewriteOrDeleteFiles,
-                )?;
-            }
-            normalize_merge_replacements(&source_context, &mut compaction)?;
-            let file_column_stats = if compaction.file_column_stats.is_empty() {
-                derive_merge_replacement_stats(
-                    self,
-                    catalog,
-                    &source_context,
-                    &compaction.new_files,
-                    &compaction.partition_values,
-                )?
-            } else {
-                merge_adjacent_file_column_stats(
-                    self,
-                    catalog,
-                    &compaction.source_file_ids,
-                    &compaction.new_files,
-                    &compaction.file_column_stats,
-                )?
-            };
-            mutation.data_files.extend(compaction.new_files);
-            mutation
-                .partition_values
-                .extend(compaction.partition_values);
-            mutation.file_column_stats.extend(file_column_stats);
-            mutation
-                .dropped_data_files
-                .extend(source_context.sources().iter().cloned());
-        }
-        self.commit_compaction_data_mutation_versionstamped(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            mutation,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn commit_rewrite_delete_data_files_batch_versionstamped(
-        &self,
-        catalog: CatalogId,
-        conflict_window: Option<(CatalogOrderId, CatalogOrderId)>,
-        attempt_id: Option<crate::CommitAttemptId>,
-        commit_metadata: crate::SnapshotCommitMetadata,
-        compactions: Vec<RewriteDeleteCompaction>,
-    ) -> CatalogResult<()> {
-        let mut mutation = crate::fdb_data_mutations::FdbRewriteDeleteMutation::default();
-        let mut scan_budget = SyncFdbScanBudget::new();
-        for mut compaction in compactions {
-            reject_rewrite_shape(&compaction)?;
-            let source_context = RewriteSourceContext::load(
-                self,
-                catalog,
-                &compaction.source_file_ids,
-                &compaction.new_files,
-            )?;
-            if let Some((base_order, through_order)) = conflict_window {
-                reject_conflicts_since_base(
-                    self,
-                    catalog,
-                    source_context.table_id(),
-                    base_order,
-                    through_order,
-                    DataCommitIntent::RewriteOrDeleteFiles,
-                )?;
-                reject_rewrite_source_delete_conflicts_since_base_fdb_with_budget(
-                    self,
-                    catalog,
-                    source_context.table_id(),
-                    base_order,
-                    through_order,
-                    &compaction.source_file_ids,
-                    &mut scan_budget,
-                )?;
-            }
-            let source_deletions = rewrite_source_deletions(
-                self,
+/// Validates merges at the unit's read version. `base_order` is the snapshot
+/// that the caller read the source files from.
+pub(crate) fn plan_merge_adjacent_compactions(
+    unit: &FdbCommitUnit,
+    base_order: Option<CatalogOrderId>,
+    compactions: Vec<MergeAdjacentCompaction>,
+) -> CatalogResult<FdbMutationPlan> {
+    let kv = &unit.kv;
+    let catalog = unit.catalog;
+    let mut mutation = FdbCompactionMutation::default();
+    for mut compaction in compactions {
+        reject_merge_shape(&compaction)?;
+        reject_source_delete_files(kv, catalog, &compaction.source_file_ids)?;
+        let source_context = MergeSourceContext::load(kv, catalog, &compaction)?;
+        if let Some(base_order) = base_order {
+            reject_merge_source_conflicts_since_base(
+                kv,
                 catalog,
                 source_context.table_id(),
-                source_context.sources(),
+                base_order,
+                unit.require_latest()?.order,
+                &compaction.source_file_ids,
             )?;
-            normalize_rewrite_replacement_row_ids_from_sources(
-                source_context.sources(),
-                &mut compaction.new_files,
-            )?;
-            let file_column_stats = rewrite_delete_file_column_stats(
-                self,
+            reject_inline_deletes_since_base(kv, catalog, &source_context, base_order)?;
+        }
+        normalize_merge_replacements(&source_context, &mut compaction)?;
+        let file_column_stats = if compaction.file_column_stats.is_empty() {
+            derive_merge_replacement_stats(
+                kv,
+                catalog,
+                &source_context,
+                &compaction.new_files,
+                &compaction.partition_values,
+            )?
+        } else {
+            merge_adjacent_file_column_stats(
+                kv,
                 catalog,
                 &compaction.source_file_ids,
                 &compaction.new_files,
                 &compaction.file_column_stats,
-            )?;
-            mutation.data_files.extend(compaction.new_files);
-            mutation
-                .partition_values
-                .extend(compaction.partition_values);
-            mutation
-                .inline_file_deletions
-                .extend(source_deletions.inline_file_deletions);
-            mutation.file_column_stats.extend(file_column_stats);
-            mutation
-                .dropped_data_files
-                .extend(source_context.sources().iter().cloned());
-            mutation
-                .expired_delete_files
-                .extend(source_deletions.expired_delete_files);
-            mutation.table_ids.push(source_context.table_id());
-        }
-        self.commit_rewrite_delete_data_mutation_versionstamped(
-            catalog,
-            attempt_id,
-            commit_metadata,
-            mutation,
-        )?;
-        Ok(())
+            )?
+        };
+        mutation.data_files.extend(compaction.new_files);
+        mutation
+            .partition_values
+            .extend(compaction.partition_values);
+        mutation.file_column_stats.extend(file_column_stats);
+        mutation
+            .dropped_data_files
+            .extend(source_context.sources().iter().cloned());
     }
+    Ok(FdbMutationPlan::for_compaction(mutation))
+}
+
+/// Rejects a merge that misses rows deleted from its sources after the caller
+/// read them.
+fn reject_inline_deletes_since_base(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    source_context: &MergeSourceContext,
+    base_order: CatalogOrderId,
+) -> CatalogResult<()> {
+    let table_id = source_context.table_id();
+    let deleted = scan_inline_file_deletions(
+        kv,
+        catalog,
+        &inline_file_deletion_table_prefix(catalog, table_id),
+    )?;
+    let newly_deleted = deleted
+        .iter()
+        .filter(|row| row.validity.begin_order > base_order)
+        .map(|row| (row.data_file_id, row.validity.begin_order))
+        .collect::<BTreeMap<_, _>>();
+    let conflicting_changes = source_context
+        .sources()
+        .iter()
+        .filter_map(|source| {
+            Some(DataFileChange {
+                table_id,
+                order: *newly_deleted.get(&source.data_file_id)?,
+                kind: DataFileChangeKind::Removed,
+                data_file_id: source.data_file_id,
+            })
+        })
+        .collect::<Vec<_>>();
+    if conflicting_changes.is_empty() {
+        return Ok(());
+    }
+    Err(CatalogError::LogicalConflict {
+        table_id,
+        conflicting_changes,
+    })
+}
+
+/// Validates delete-file rewrites at the unit's read version. `base_order` is
+/// the snapshot that the caller read the source files from.
+pub(crate) fn plan_rewrite_delete_compactions(
+    unit: &FdbCommitUnit,
+    base_order: Option<CatalogOrderId>,
+    compactions: Vec<RewriteDeleteCompaction>,
+) -> CatalogResult<FdbMutationPlan> {
+    let kv = &unit.kv;
+    let catalog = unit.catalog;
+    let mut mutation = FdbRewriteDeleteMutation::default();
+    let mut scan_budget = SyncFdbScanBudget::new();
+    for compaction in compactions {
+        reject_rewrite_shape(&compaction)?;
+        let source_context = RewriteSourceContext::load(
+            kv,
+            catalog,
+            &compaction.source_file_ids,
+            &compaction.new_files,
+        )?;
+        if let Some(base_order) = base_order {
+            let through_order = unit.require_latest()?.order;
+            reject_merge_source_conflicts_since_base(
+                kv,
+                catalog,
+                source_context.table_id(),
+                base_order,
+                through_order,
+                &compaction.source_file_ids,
+            )?;
+            reject_rewrite_source_delete_conflicts_since_base_fdb_with_budget(
+                kv,
+                catalog,
+                source_context.table_id(),
+                base_order,
+                through_order,
+                &compaction.source_file_ids,
+                &mut scan_budget,
+            )?;
+        }
+        reject_partition_spec_change(source_context.sources(), &compaction.new_files)?;
+        let expired_delete_files = rewritten_delete_files(
+            kv,
+            catalog,
+            source_context.table_id(),
+            source_context.sources(),
+        )?;
+        let file_column_stats = rewrite_delete_file_column_stats(
+            kv,
+            catalog,
+            &compaction.source_file_ids,
+            &compaction.new_files,
+            &compaction.file_column_stats,
+        )?;
+        mutation.data_files.extend(compaction.new_files);
+        mutation
+            .partition_values
+            .extend(compaction.partition_values);
+        mutation.file_column_stats.extend(file_column_stats);
+        mutation
+            .dropped_data_files
+            .extend(source_context.sources().iter().cloned());
+        mutation.expired_delete_files.extend(expired_delete_files);
+        mutation.table_ids.push(source_context.table_id());
+    }
+    Ok(FdbMutationPlan::for_rewrite_delete(mutation))
 }
 
 #[cfg(test)]
@@ -446,26 +291,6 @@ fn reject_rewrite_source_delete_conflicts_since_base(
     reject_rewrite_source_delete_conflicts_with_scan(request, &mut budget, |request, budget| {
         scan_range_all_with_kv_budget(kv, request, budget)
     })
-}
-
-fn reject_rewrite_source_delete_conflicts_since_base_fdb(
-    kv: &FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    base_order: CatalogOrderId,
-    through_order: CatalogOrderId,
-    source_file_ids: &[DataFileId],
-) -> CatalogResult<()> {
-    let mut budget = SyncFdbScanBudget::new();
-    reject_rewrite_source_delete_conflicts_since_base_fdb_with_budget(
-        kv,
-        catalog,
-        table_id,
-        base_order,
-        through_order,
-        source_file_ids,
-        &mut budget,
-    )
 }
 
 fn reject_rewrite_source_delete_conflicts_since_base_fdb_with_budget(
@@ -612,8 +437,8 @@ where
         SyncFdbScanRequest::new(&start, &end, crate::RangeDirection::Forward),
         budget,
     )? {
-        let row = InlineFileDeletionRow::decode(&item.value)?;
-        let order = inline_file_deletion_begin_order(catalog, &item.key, row.validity.begin_order)?;
+        let entry = InlineFileDeletionEntry::decode(catalog, &item)?;
+        let order = entry.validity.begin_order;
         if base_order < order && order <= through_order {
             orders.push(order);
         }
@@ -693,26 +518,13 @@ fn reject_source_delete_files(
     Ok(())
 }
 
-fn normalize_rewrite_replacement_row_ids_from_sources(
-    sources: &[DataFileRow],
-    new_files: &mut [DataFileRow],
-) -> CatalogResult<()> {
-    let source_start = min_known_source_row_id_start(sources)?;
-    derive_unknown_rewrite_replacement_row_ids(sources, new_files)?;
-    for new_file in new_files {
-        if new_file.row_id_start_known && new_file.row_id_start < source_start {
-            new_file.row_id_start = source_start.saturating_add(new_file.row_id_start);
-        }
-    }
-    Ok(())
-}
-
 fn normalize_merge_replacements(
     source_context: &MergeSourceContext,
     compaction: &mut MergeAdjacentCompaction,
 ) -> CatalogResult<()> {
     let sources = source_context.sources();
     reject_non_empty_sources_without_replacement(sources, &compaction.new_files)?;
+    reject_partition_spec_change(sources, &compaction.new_files)?;
     clear_sparse_merge_replacement_row_ids(sources, &mut compaction.new_files);
     derive_merge_replacement_row_ids(sources, source_context.partition_values(), compaction)?;
     apply_merge_replacement_visibility(sources, source_context.partition_values(), compaction)?;
@@ -730,19 +542,6 @@ fn reject_non_empty_sources_without_replacement(
         "merge-adjacent compaction cannot drop non-empty source files without a replacement"
             .to_owned(),
     ))
-}
-
-fn min_known_source_row_id_start(sources: &[DataFileRow]) -> CatalogResult<u64> {
-    sources
-        .iter()
-        .filter(|source| source.row_id_start_known)
-        .map(|source| source.row_id_start)
-        .min()
-        .ok_or_else(|| {
-            CatalogError::InvalidMutation(
-                "rewrite-delete compaction requires source row id metadata".to_owned(),
-            )
-        })
 }
 
 fn load_source_files(
@@ -838,41 +637,6 @@ impl MergeSourceContext {
     }
 }
 
-fn derive_unknown_rewrite_replacement_row_ids(
-    sources: &[DataFileRow],
-    new_files: &mut [DataFileRow],
-) -> CatalogResult<()> {
-    let unknown_record_count: u64 = new_files
-        .iter()
-        .filter(|file| !file.row_id_start_known)
-        .map(|file| file.record_count)
-        .sum();
-    if unknown_record_count == 0 {
-        return Ok(());
-    }
-    let source_end = max_known_source_row_id_end(sources)?;
-    let mut next_start = source_end.saturating_sub(unknown_record_count);
-    for new_file in new_files.iter_mut().filter(|file| !file.row_id_start_known) {
-        new_file.row_id_start = next_start;
-        new_file.row_id_start_known = true;
-        next_start = next_start.saturating_add(new_file.record_count);
-    }
-    Ok(())
-}
-
-fn max_known_source_row_id_end(sources: &[DataFileRow]) -> CatalogResult<u64> {
-    sources
-        .iter()
-        .filter(|source| source.row_id_start_known)
-        .map(|source| source.row_id_start.saturating_add(source.record_count))
-        .max()
-        .ok_or_else(|| {
-            CatalogError::InvalidMutation(
-                "rewrite-delete compaction requires source row id metadata".to_owned(),
-            )
-        })
-}
-
 fn derive_merge_replacement_stats(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -905,7 +669,7 @@ fn derive_merge_replacement_stats(
     let source_stats = list_file_column_stats_for_data_file_ids(kv, catalog, &source_file_ids)?;
     let source_partitions = source_context.partition_values();
     let source_groups = source_files_by_partition(source_files, source_partitions);
-    let replacement_keys = partition_keys_by_file(partition_values);
+    let replacement_keys = partition_keys_by_file(new_files, partition_values);
     let stats_by_file = source_stats.iter().fold(
         BTreeMap::<DataFileId, Vec<&FileColumnStatsRow>>::new(),
         |mut grouped, row| {
@@ -981,12 +745,17 @@ fn merge_stats_for_replacement(
             data_file_id: new_file.data_file_id,
             table_id: new_file.table_id,
             column_id,
-            value_count: Some(new_file.record_count),
+            value_count: source_stats.iter().map(|row| row.value_count).sum(),
             null_count: source_stats.iter().map(|row| row.null_count).sum::<u64>()
                 + missing_column_nulls,
             min_value,
             max_value,
             extra_stats: None,
+            contains_nan: source_stats
+                .iter()
+                .map(|row| row.contains_nan)
+                .try_fold(false, |any, contains_nan| Some(any | contains_nan?)),
+            exact_bounds: ExactBounds::default(),
         });
     }
     rows
@@ -1072,7 +841,8 @@ fn derive_partitioned_merge_replacement_row_ids(
     compaction: &mut MergeAdjacentCompaction,
 ) -> CatalogResult<()> {
     let source_groups = source_files_by_partition(sources, source_partition_values);
-    let replacement_keys = partition_keys_by_file(&compaction.partition_values);
+    let replacement_keys =
+        partition_keys_by_file(&compaction.new_files, &compaction.partition_values);
     for new_file in compaction
         .new_files
         .iter_mut()
@@ -1105,28 +875,52 @@ fn derive_partitioned_merge_replacement_row_ids(
     Ok(())
 }
 
-type FilePartitionKey = Vec<(u32, String)>;
+/// A partition spec and the values that a file has for its keys.
+type FilePartitionKey = (Option<u64>, Vec<(u32, String)>);
 
 fn partition_keys_by_file(
+    files: &[DataFileRow],
     partition_values: &[crate::FilePartitionValueRow],
 ) -> BTreeMap<DataFileId, FilePartitionKey> {
-    let mut keys = BTreeMap::<DataFileId, FilePartitionKey>::new();
+    let mut keys = files
+        .iter()
+        .map(|file| (file.data_file_id, (file.partition_id, Vec::new())))
+        .collect::<BTreeMap<_, _>>();
     for row in partition_values {
-        keys.entry(row.data_file_id)
-            .or_default()
-            .push((row.partition_key_index.0, row.partition_value.clone()));
+        if let Some((_, values)) = keys.get_mut(&row.data_file_id) {
+            values.push((row.partition_key_index.0, row.partition_value.clone()));
+        }
     }
-    for key in keys.values_mut() {
-        key.sort();
+    for (_, values) in keys.values_mut() {
+        values.sort();
     }
     keys
+}
+
+/// Partition values keep their meaning only in the spec they were written with.
+fn reject_partition_spec_change(
+    sources: &[DataFileRow],
+    new_files: &[DataFileRow],
+) -> CatalogResult<()> {
+    for new_file in new_files {
+        if !sources
+            .iter()
+            .any(|source| source.partition_id == new_file.partition_id)
+        {
+            return Err(CatalogError::InvalidMutation(format!(
+                "compaction replacement data file {} has a partition spec that no source file has",
+                new_file.data_file_id.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn source_files_by_partition<'a>(
     sources: &'a [DataFileRow],
     partition_values: &[crate::FilePartitionValueRow],
 ) -> BTreeMap<FilePartitionKey, Vec<&'a DataFileRow>> {
-    let keys = partition_keys_by_file(partition_values);
+    let keys = partition_keys_by_file(sources, partition_values);
     let mut grouped = BTreeMap::<FilePartitionKey, Vec<&DataFileRow>>::new();
     for source in sources {
         grouped
@@ -1222,7 +1016,8 @@ fn apply_merge_replacement_visibility(
     let all_sources = sources.iter().collect::<Vec<_>>();
     let replacement_count = compaction.new_files.len();
     let source_groups = source_files_by_partition(sources, source_partition_values);
-    let replacement_keys = partition_keys_by_file(&compaction.partition_values);
+    let replacement_keys =
+        partition_keys_by_file(&compaction.new_files, &compaction.partition_values);
     for new_file in &mut compaction.new_files {
         let scoped_sources = if replacement_count == 1 {
             all_sources.as_slice()
@@ -1231,7 +1026,7 @@ fn apply_merge_replacement_visibility(
                 .get(&new_file.data_file_id)
                 .cloned()
                 .unwrap_or_default();
-            if key.is_empty() {
+            if key.1.is_empty() {
                 all_sources.as_slice()
             } else {
                 source_groups
@@ -1250,6 +1045,9 @@ fn apply_merge_replacement_visibility(
         }
         apply_merge_visibility_from_sources(scoped_sources, new_file);
     }
+    for new_file in &mut compaction.new_files {
+        new_file.published_order = Some(crate::fdb_versionstamp::incomplete_order());
+    }
     Ok(())
 }
 
@@ -1258,13 +1056,6 @@ fn apply_merge_visibility_from_sources(sources: &[&DataFileRow], new_file: &mut 
         return;
     };
     let first_begin = first_source.validity.begin_order;
-    let same_begin = sources
-        .iter()
-        .all(|source| source.validity.begin_order == first_begin);
-    if same_begin {
-        new_file.max_partial_order = None;
-        return;
-    }
     let max_partial = sources
         .iter()
         .map(|source| {
@@ -1283,17 +1074,14 @@ fn has_complete_explicit_merge_visibility(file: &DataFileRow, covered_source_cou
             && file.validity.begin_order != crate::CatalogOrderId::uuid_v7(0))
 }
 
-struct RewriteSourceDeletions {
-    expired_delete_files: Vec<FdbExpiredDeleteFile>,
-    inline_file_deletions: Vec<InlineFileDeletionRow>,
-}
-
-fn rewrite_source_deletions(
+/// The delete files that end with the rewritten sources. Inline deletions stay
+/// with their snapshots, and every source must have one kind or the other.
+fn rewritten_delete_files(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
     sources: &[DataFileRow],
-) -> CatalogResult<RewriteSourceDeletions> {
+) -> CatalogResult<Vec<FdbExpiredDeleteFile>> {
     let source_file_ids = sources
         .iter()
         .map(|source| source.data_file_id)
@@ -1329,7 +1117,6 @@ fn rewrite_source_deletions(
         .map(|row| (row.delete_file_id, row))
         .collect::<BTreeMap<_, _>>();
     let mut expired_delete_files = Vec::new();
-    let mut inline_file_deletions = Vec::new();
     for data_file in sources {
         let data_file_id = data_file.data_file_id;
         if let Some(delete_file_id) = current_delete_file_ids.get(&data_file_id).copied() {
@@ -1342,20 +1129,14 @@ fn rewrite_source_deletions(
             });
             continue;
         }
-        let Some(row_ids) = inline_deletions.get(&data_file_id) else {
-            return Err(rewrite_without_delete_error(data_file_id));
-        };
-        if row_ids.is_empty() {
+        if inline_deletions
+            .get(&data_file_id)
+            .is_none_or(|row_ids| row_ids.is_empty())
+        {
             return Err(rewrite_without_delete_error(data_file_id));
         }
-        inline_file_deletions.extend(row_ids.iter().map(|row_id| {
-            InlineFileDeletionRow::new(table_id, data_file_id, *row_id, CatalogOrderId::uuid_v7(0))
-        }));
     }
-    Ok(RewriteSourceDeletions {
-        expired_delete_files,
-        inline_file_deletions,
-    })
+    Ok(expired_delete_files)
 }
 
 fn rewrite_without_delete_error(data_file_id: DataFileId) -> CatalogError {

@@ -34,6 +34,13 @@ pub fn snapshot_timestamp_prefix(catalog: CatalogId) -> Vec<u8> {
     family_prefix(catalog, KeyFamily::SnapshotByTimestamp)
 }
 
+/// The first key of the snapshots made at or after a time.
+pub(crate) fn snapshot_timestamp_scan_start(catalog: CatalogId, created_at_micros: i64) -> Vec<u8> {
+    let mut key = snapshot_timestamp_prefix(catalog);
+    key.extend_from_slice(&sortable_i64(created_at_micros));
+    key
+}
+
 pub fn decode_snapshot_timestamp_key(
     catalog: CatalogId,
     key: &[u8],

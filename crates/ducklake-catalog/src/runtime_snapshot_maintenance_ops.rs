@@ -1,111 +1,138 @@
-use std::collections::BTreeSet;
+#[cfg(feature = "foundationdb")]
+use crate::{
+    CatalogError, KvBatch, MutableCatalogKv,
+    error::FoundationDbErrorClass,
+    metadata_settings::{MetadataSettingChange, stage_setting_changes},
+    runtime_metadata_ops::config_option_changes_payload,
+    snapshot_expiry::{SnapshotExpiry, SnapshotRange, parse_snapshot_ranges},
+};
+use crate::{CatalogId, CatalogResult};
 
 #[cfg(feature = "foundationdb")]
-use crate::expire_snapshots;
-use crate::{
-    CatalogId, CatalogResult, DuckLakeSnapshotId, RawSnapshotSequence, SnapshotRow, list_snapshots,
-    runtime_payload::payload_string_value, runtime_protocol::RuntimeCatalogBackend,
-    runtime_snapshot_ops::parse_ducklake_snapshot_ids,
-    runtime_snapshots::public_snapshot_order_span,
-};
+const MAX_ATTEMPTS: usize = 10;
+#[cfg(feature = "foundationdb")]
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
-pub(crate) fn expire_snapshots_for_runtime(
-    _backend: RuntimeCatalogBackend,
+/// Commits the changes of a transaction that publishes no snapshot: the
+/// snapshots that it expires and the options that it changes. All of them take
+/// effect, or none.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn commit_without_snapshot(
     catalog: CatalogId,
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
-    let expired = { expire_foundationdb_snapshots_for_payload(catalog, payload)? };
-    Ok(expired_snapshots_payload(&expired).into_bytes())
+    let (expired, options) = parse_changes(payload)?;
+    let mut kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
+    let expired_count =
+        commit_with_retries(|| commit_changes(&mut kv, catalog, &expired, &options))?;
+    Ok(format!(
+        "expired_snapshot_count={expired_count}\nconfig_option_change_count={}\n",
+        options.len()
+    )
+    .into_bytes())
+}
+
+/// Repeats `commit`, whose changes can be applied again, while it can succeed.
+#[cfg(feature = "foundationdb")]
+fn commit_with_retries<T>(mut commit: impl FnMut() -> CatalogResult<T>) -> CatalogResult<T> {
+    let mut may_be_published = false;
+    let mut attempts_left = MAX_ATTEMPTS;
+    loop {
+        attempts_left -= 1;
+        let error = match commit() {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        let can_retry = match &error {
+            // Another expiry committed at the same time.
+            CatalogError::ConflictFenceChanged { .. } => true,
+            CatalogError::FoundationDb { class, .. } => {
+                may_be_published |= *class == FoundationDbErrorClass::MaybeCommitted;
+                *class != FoundationDbErrorClass::NonRetryable
+            }
+            _ => false,
+        };
+        if attempts_left == 0 || !can_retry {
+            return Err(if may_be_published {
+                CatalogError::CommitOutcomeUnknown {
+                    attempt_id: None,
+                    message: error.to_string(),
+                }
+            } else {
+                error
+            });
+        }
+        std::thread::sleep(RETRY_DELAY);
+    }
 }
 
 #[cfg(feature = "foundationdb")]
-fn expire_foundationdb_snapshots_for_payload(
+fn commit_changes(
+    kv: &mut impl MutableCatalogKv,
     catalog: CatalogId,
+    expired: &[SnapshotRange],
+    options: &[MetadataSettingChange],
+) -> CatalogResult<usize> {
+    let (mut batch, expired_count) = if expired.is_empty() {
+        (KvBatch::new(), 0)
+    } else {
+        let expiry = SnapshotExpiry::plan(kv, catalog, expired)?;
+        let expired_count = expiry.snapshots.len();
+        (expiry.into_batch(catalog), expired_count)
+    };
+    stage_setting_changes(&mut batch, catalog, options);
+    kv.commit(batch)?;
+    crate::store::invalidate_runtime_read_context(catalog);
+    Ok(expired_count)
+}
+
+#[cfg(feature = "foundationdb")]
+fn parse_changes(
     payload: &[u8],
-) -> CatalogResult<Vec<SnapshotRow>> {
-    let mut kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
-    let raw_sequences = snapshot_sequences_payload_values(&kv, catalog, payload)?;
-    expire_snapshots(&mut kv, catalog, &raw_sequences)
+) -> CatalogResult<(Vec<SnapshotRange>, Vec<MetadataSettingChange>)> {
+    let Some(rest) = payload.strip_prefix(b"expired_snapshots\t") else {
+        return Ok((Vec::new(), config_option_changes_payload(payload)?));
+    };
+    let end = rest
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(rest.len());
+    let (ranges, options) = rest.split_at(end);
+    let ranges = std::str::from_utf8(ranges).map_err(|error| {
+        CatalogError::Decode(format!("expired snapshots are not utf8: {error}"))
+    })?;
+    Ok((
+        parse_snapshot_ranges(ranges)?,
+        config_option_changes_payload(options)?,
+    ))
 }
 
 #[cfg(not(feature = "foundationdb"))]
-fn expire_foundationdb_snapshots_for_payload(
+pub(crate) fn commit_without_snapshot(
     _catalog: CatalogId,
     _payload: &[u8],
-) -> CatalogResult<Vec<SnapshotRow>> {
+) -> CatalogResult<Vec<u8>> {
     Err(crate::CatalogError::Backend(
         "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
     ))
 }
 
-fn raw_snapshot_sequences_payload_values(
-    payload: &[u8],
-) -> CatalogResult<Vec<RawSnapshotSequence>> {
-    let raw = payload_string_value(
-        payload,
-        "snapshot_ids",
-        "runtime payload missing snapshot_ids",
-    )?;
-    Ok(parse_ducklake_snapshot_ids(&raw)?
-        .into_iter()
-        .map(|id| RawSnapshotSequence(id.0))
-        .collect())
-}
-
-fn snapshot_sequences_payload_values(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    payload: &[u8],
-) -> CatalogResult<Vec<RawSnapshotSequence>> {
-    match snapshot_kind_payload_value(payload)?.as_deref() {
-        Some("ducklake") => raw_snapshot_sequences_payload_values(payload),
-        Some("public") | None => public_snapshot_ids_payload_values(kv, catalog, payload),
-        Some(other) => Err(crate::CatalogError::Decode(format!(
-            "unsupported ExpireSnapshots snapshot_kind {other}"
-        ))),
+/// Removes what only expired snapshots used: flushed inline rows and dropped
+/// objects. It is safe to repeat.
+pub(crate) fn remove_expired_metadata(catalog: CatalogId) -> CatalogResult<Vec<u8>> {
+    #[cfg(feature = "foundationdb")]
+    {
+        let mut kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
+        let flushes = kv.remove_unreachable_inline_rows(catalog)?;
+        let objects = crate::expired_objects::remove_expired_objects(&mut kv, catalog)?;
+        Ok(format!("removed_flush_count={flushes}\nremoved_object_count={objects}\n").into_bytes())
+    }
+    #[cfg(not(feature = "foundationdb"))]
+    {
+        commit_without_snapshot(catalog, &[])
     }
 }
 
-fn snapshot_kind_payload_value(payload: &[u8]) -> CatalogResult<Option<String>> {
-    let text = std::str::from_utf8(payload).map_err(|error| {
-        crate::CatalogError::Decode(format!("ExpireSnapshots payload is not utf8: {error}"))
-    })?;
-    for line in text.lines() {
-        let Some(value) = line.strip_prefix("snapshot_kind=") else {
-            continue;
-        };
-        return Ok(Some(value.to_owned()));
-    }
-    Ok(None)
-}
-
-fn public_snapshot_ids_payload_values(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    payload: &[u8],
-) -> CatalogResult<Vec<RawSnapshotSequence>> {
-    let public_ids = raw_snapshot_sequences_payload_values(payload)?;
-    let snapshots = list_snapshots(kv, catalog)?;
-    let mut sequences = BTreeSet::new();
-    for public_id in public_ids {
-        let Some((first_order, last_order)) =
-            public_snapshot_order_span(kv, catalog, DuckLakeSnapshotId(public_id.0))?
-        else {
-            continue;
-        };
-        for snapshot in &snapshots {
-            if snapshot.order >= first_order && snapshot.order <= last_order {
-                sequences.insert(snapshot.sequence);
-            }
-        }
-    }
-    Ok(sequences.into_iter().collect())
-}
-
-fn expired_snapshots_payload(expired: &[SnapshotRow]) -> String {
-    let mut payload = format!("expired_snapshot_count={}\n", expired.len());
-    for snapshot in expired {
-        payload.push_str(&format!("expired_snapshot\t{}\n", snapshot.sequence));
-    }
-    payload
-}
+#[cfg(all(test, feature = "foundationdb"))]
+#[path = "runtime_snapshot_maintenance_ops_tests.rs"]
+mod runtime_snapshot_maintenance_ops_tests;

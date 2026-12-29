@@ -10,12 +10,10 @@ use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 #[cfg(feature = "runtime-metrics")]
 use crate::runtime_metrics::record_runtime_method_elapsed;
 #[cfg(not(test))]
-use crate::{CatalogCacheNamespace, runtime_read_context::CatalogSnapshotPayloadIdentity};
+use crate::runtime_read_context::CatalogSnapshotPayloadIdentity;
 use crate::{
     CatalogId, CatalogOrderId, CatalogResult, DuckLakeSnapshotId, OrderedCatalogKv, SnapshotRow,
-    conflict_watermarks::{
-        ConflictWatermarkValues, load_conflict_snapshot_values, load_conflict_watermarks,
-    },
+    conflict_watermarks::{ConflictWatermarkValues, load_conflict_watermarks},
     runtime_metrics::RuntimeMetricStage,
     runtime_protocol::RuntimePayload,
     runtime_read_context::{CatalogSnapshotReadContext, CatalogSnapshotRequestContext},
@@ -26,19 +24,6 @@ use crate::{
 static CATALOG_SNAPSHOT_PAYLOAD_CACHE: OnceLock<
     BoundedCache<CatalogSnapshotPayloadIdentity, std::sync::Arc<Vec<u8>>>,
 > = OnceLock::new();
-
-#[cfg(not(test))]
-static CONFLICT_SNAPSHOT_PAYLOAD_CACHE: OnceLock<
-    BoundedCache<ConflictSnapshotPayloadCacheKey, std::sync::Arc<Vec<u8>>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ConflictSnapshotPayloadCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    order: CatalogOrderId,
-}
 
 pub(crate) fn snapshot_payload(
     kv: &impl OrderedCatalogKv,
@@ -87,6 +72,8 @@ pub(crate) fn conflict_snapshot_payload(
     else {
         return Ok(b"catalog_snapshot_exists=false\n".to_vec().into());
     };
+    #[cfg(feature = "foundationdb")]
+    crate::read_result_cache::pin_state(kv, catalog, &row);
     conflict_snapshot_payload_for_row(kv, catalog, row)
 }
 
@@ -95,26 +82,7 @@ pub(crate) fn conflict_snapshot_payload_for_row(
     catalog: CatalogId,
     row: SnapshotRow,
 ) -> CatalogResult<RuntimePayload> {
-    #[cfg(not(test))]
-    {
-        let key = ConflictSnapshotPayloadCacheKey {
-            namespace: kv.catalog_cache_namespace(),
-            catalog,
-            order: row.order,
-        };
-        let cache = static_bounded_cache(&CONFLICT_SNAPSHOT_PAYLOAD_CACHE, 1024);
-        if let Some(payload) = cache.get(key) {
-            return Ok(payload.into());
-        }
-        let payload = render_conflict_snapshot_payload(kv, catalog, row)?;
-        let payload = std::sync::Arc::new(payload);
-        cache.insert(key, payload.clone());
-        Ok(payload.into())
-    }
-    #[cfg(test)]
-    {
-        render_conflict_snapshot_payload(kv, catalog, row).map(Into::into)
-    }
+    render_conflict_snapshot_payload(kv, catalog, row).map(Into::into)
 }
 
 fn render_conflict_snapshot_payload(
@@ -123,15 +91,15 @@ fn render_conflict_snapshot_payload(
     row: SnapshotRow,
 ) -> CatalogResult<Vec<u8>> {
     let stage_started = RuntimeMetricStage::start();
-    let (values, schema_version) = load_conflict_snapshot_values(kv, catalog)?;
-    let watermarks = SnapshotWatermarks::from(values);
+    let watermarks = SnapshotWatermarks::from(load_conflict_watermarks(kv, catalog)?);
     record_runtime_stage(
         "method.runtime_catalog_snapshot.conflict_snapshot_payload.watermarks",
         stage_started,
     );
     let stage_started = RuntimeMetricStage::start();
-    let schema_version =
-        schema_version.map_or_else(|| snapshot_schema_version_at(kv, catalog, row.order), Ok)?;
+    // The current schema version can be newer than a snapshot that this
+    // transaction pinned earlier.
+    let schema_version = snapshot_schema_version_at(kv, catalog, row.order)?;
     record_runtime_stage(
         "method.runtime_catalog_snapshot.conflict_snapshot_payload.schema_version",
         stage_started,
@@ -198,7 +166,7 @@ pub(crate) fn catalog_snapshot_payload_with_kind(
         let key = crate::runtime_read_context::catalog_snapshot_payload_identity(
             kv, catalog, &requested,
         )?;
-        let cache = static_bounded_cache(&CATALOG_SNAPSHOT_PAYLOAD_CACHE, 1024);
+        let cache = static_bounded_cache(&CATALOG_SNAPSHOT_PAYLOAD_CACHE, 8);
         if let Some(payload) = cache.get(key) {
             crate::runtime_metrics::record_runtime_measurement(
                 "cache.catalog_payload.version_hit",
@@ -335,6 +303,14 @@ fn render_catalog_snapshot_payload(context: CatalogSnapshotReadContext) -> Vec<u
             view.comment.as_deref().unwrap_or_default()
         )
         .expect("writing to String cannot fail");
+        for (column_name, comment) in &view.column_comments {
+            writeln!(
+                out,
+                "view_column_comment\t{}\t{column_name}\t{comment}",
+                view.view_id.0
+            )
+            .expect("writing to String cannot fail");
+        }
     }
     writeln!(out, "macro_count={}", context.macros.len()).expect("writing to String cannot fail");
     for macro_row in context.macros.iter() {

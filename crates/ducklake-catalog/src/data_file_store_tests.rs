@@ -4,10 +4,9 @@ mod tests {
 
     use super::super::*;
     use crate::{
-        CatalogError, CatalogOrderId, DeleteFileId, FakeOrderedCatalogKv, FilePartitionValueRow,
-        PartitionKeyIndex, RangeDirection, RangeItem, initialize_catalog_if_absent,
-        keys::{KeyFamily, family_prefix, latest_snapshot_row_key, order_delete_file_change_key},
-        register_file_partition_value,
+        CatalogError, CatalogOrderId, DeleteFileId, FakeOrderedCatalogKv, RangeDirection,
+        RangeItem, initialize_catalog_if_absent,
+        keys::{KeyFamily, family_prefix, order_delete_file_change_key},
     };
 
     #[test]
@@ -190,6 +189,29 @@ mod tests {
     }
 
     #[test]
+    fn given_flushed_file_with_several_versions_of_its_rows_when_replacing_another_then_accepts() {
+        let catalog = CatalogId(88);
+        let table = TableId(7);
+        let mut kv = FakeOrderedCatalogKv::new();
+        // Ten versions of the five rows 20 to 24.
+        let mut flushed = data_file(DataFileId(5), table, 20, 50);
+        flushed.published_order = Some(CatalogOrderId::uuid_v7(9));
+        let mut batch = KvBatch::new();
+        for row in [data_file(DataFileId(3), table, 0, 20), flushed] {
+            stage_append_data_file(&kv, &mut batch, catalog, &row).unwrap();
+        }
+        kv.commit(batch).unwrap();
+
+        reject_current_data_file_row_id_overlaps_except(
+            &kv,
+            catalog,
+            &[data_file(DataFileId(18), table, 25, 20)],
+            &BTreeSet::from([DataFileId(3)]),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn given_multiple_new_files_for_one_table_when_validating_row_ids_then_current_files_are_not_scanned()
      {
         let catalog = CatalogId(1);
@@ -289,62 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn given_table_current_files_loaded_twice_when_context_is_cached_then_table_prefix_is_scanned_once()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut inner = FakeOrderedCatalogKv::new();
-        commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![
-                data_file(DataFileId(3), table, 0, 4),
-                data_file(DataFileId(4), TableId(8), 0, 4),
-            ],
-        )
-        .unwrap();
-        let kv = CountingPartitionScanKv::new(inner);
-
-        let first = TableCurrentDataFilesContext::for_table(&kv, catalog, table).unwrap();
-        let second = TableCurrentDataFilesContext::for_table(&kv, catalog, table).unwrap();
-
-        assert_eq!(first.rows.len(), 1);
-        assert_eq!(second.rows.len(), 1);
-        assert_eq!(kv.current_data_file_prefix_scans(), 1);
-    }
-
-    #[test]
-    fn given_table_current_files_loaded_with_known_latest_order_when_context_is_cached_then_latest_snapshot_is_not_read()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(107);
-        let mut inner = FakeOrderedCatalogKv::new();
-        commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![
-                data_file(DataFileId(3), table, 0, 4),
-                data_file(DataFileId(4), TableId(108), 0, 4),
-            ],
-        )
-        .unwrap();
-        let latest_order = latest_snapshot(&inner, catalog).unwrap().unwrap().order;
-        let kv = CountingPartitionScanKv::new(inner);
-
-        let first =
-            TableCurrentDataFilesContext::for_table_at_order(&kv, catalog, table, latest_order)
-                .unwrap();
-        let second =
-            TableCurrentDataFilesContext::for_table_at_order(&kv, catalog, table, latest_order)
-                .unwrap();
-
-        assert_eq!(first.rows.len(), 1);
-        assert_eq!(second.rows.len(), 1);
-        assert_eq!(kv.current_data_file_prefix_scans(), 1);
-        assert_eq!(kv.latest_snapshot_gets(), 0);
-    }
-
-    #[test]
     fn given_one_table_requested_in_read_context_when_listing_current_files_then_catalog_is_not_scanned()
      {
         let catalog = CatalogId(1);
@@ -368,275 +334,6 @@ mod tests {
         assert_eq!(rows[0].table_id, requested_table);
         assert_eq!(kv.current_data_file_prefix_scans(), 1);
         assert_eq!(kv.broad_current_data_file_prefix_scans(), 0);
-    }
-
-    #[test]
-    fn given_partial_replacement_has_unknown_row_ids_when_listing_then_it_does_not_hide_current_file()
-     {
-        let table = TableId(7);
-        let unrelated = data_file(DataFileId(2), table, 2, 1);
-        let mut replacement = DataFileRow::new(
-            DataFileId(4),
-            table,
-            "sparse-replacement.parquet",
-            2,
-            128,
-            CatalogOrderId::uuid_v7(10),
-        )
-        .with_max_partial_order(Some(CatalogOrderId::uuid_v7(20)));
-        replacement.row_id_start_known = false;
-        replacement.row_id_start = 0;
-
-        let kv = FakeOrderedCatalogKv::new();
-        let rows =
-            without_backfilled_source_duplicates(&kv, CatalogId(1), vec![replacement, unrelated])
-                .unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(2)]
-        );
-    }
-
-    #[test]
-    fn given_partial_replacement_and_later_same_partition_file_when_listing_then_later_file_survives()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_append_data_files(
-            &mut kv,
-            catalog,
-            vec![
-                data_file(DataFileId(4), table, 0, 2),
-                data_file(DataFileId(9), table, 4, 1),
-            ],
-        )
-        .unwrap();
-        for file_id in [DataFileId(4), DataFileId(9)] {
-            register_file_partition_value(
-                &mut kv,
-                catalog,
-                FilePartitionValueRow::new(file_id, table, PartitionKeyIndex(0), "1"),
-            )
-            .unwrap();
-        }
-
-        let mut replacement = DataFileRow::new(
-            DataFileId(4),
-            table,
-            "replacement.parquet",
-            2,
-            128,
-            CatalogOrderId::uuid_v7(10),
-        )
-        .with_max_partial_order(Some(CatalogOrderId::uuid_v7(20)));
-        replacement.row_id_start_known = false;
-        replacement.row_id_start = 0;
-        let mut later = data_file(DataFileId(9), table, 4, 1);
-        later.validity.begin_order = CatalogOrderId::uuid_v7(30);
-
-        let rows =
-            without_backfilled_source_duplicates(&kv, catalog, vec![replacement, later]).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(9)]
-        );
-    }
-
-    #[test]
-    fn given_row_ids_cover_backfilled_source_when_listing_then_partition_values_are_not_scanned() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let replacement = data_file(DataFileId(4), table, 0, 10)
-            .with_max_partial_order(Some(CatalogOrderId::uuid_v7(20)));
-        let source = data_file(DataFileId(9), table, 4, 1);
-        let kv = CountingPartitionScanKv::new(FakeOrderedCatalogKv::new());
-
-        let rows =
-            without_backfilled_source_duplicates(&kv, catalog, vec![replacement, source]).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4)]
-        );
-        assert_eq!(kv.partition_prefix_scans(), 0);
-    }
-
-    #[test]
-    fn given_row_ids_overlap_in_different_partition_paths_when_listing_then_source_survives() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut replacement = data_file(DataFileId(4), table, 0, 2)
-            .with_max_partial_order(Some(CatalogOrderId::uuid_v7(20)));
-        replacement.path = "main/t/year=2021/replacement.parquet".to_owned();
-        let mut source = data_file(DataFileId(9), table, 0, 2);
-        source.path = "main/t/year=2020/source.parquet".to_owned();
-        let kv = CountingPartitionScanKv::new(FakeOrderedCatalogKv::new());
-
-        let rows =
-            without_backfilled_source_duplicates(&kv, catalog, vec![replacement, source]).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(9)]
-        );
-        assert_eq!(kv.partition_prefix_scans(), 0);
-    }
-
-    #[test]
-    fn given_known_row_ids_do_not_cover_same_partition_source_when_listing_then_source_survives() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let replacement = data_file(DataFileId(4), table, 100, 21)
-            .with_max_partial_order(Some(CatalogOrderId::uuid_v7(20)));
-        let source = data_file(DataFileId(9), table, 0, 20);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_append_data_files(&mut kv, catalog, vec![replacement.clone(), source.clone()])
-            .unwrap();
-        register_file_partition_value(
-            &mut kv,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut kv,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-
-        let rows =
-            without_backfilled_source_duplicates(&kv, catalog, vec![replacement, source]).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(9)]
-        );
-    }
-
-    #[test]
-    fn given_unknown_row_ids_and_older_same_partition_source_when_listing_then_source_survives() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut replacement = data_file(DataFileId(4), table, 0, 21)
-            .with_max_partial_order(Some(CatalogOrderId::uuid_v7(30)));
-        replacement.row_id_start_known = false;
-        replacement.validity.begin_order = CatalogOrderId::uuid_v7(20);
-        let mut source = data_file(DataFileId(9), table, 0, 20);
-        source.validity.begin_order = CatalogOrderId::uuid_v7(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_append_data_files(&mut kv, catalog, vec![replacement.clone(), source.clone()])
-            .unwrap();
-        register_file_partition_value(
-            &mut kv,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut kv,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-
-        let rows =
-            without_backfilled_source_duplicates(&kv, catalog, vec![replacement, source]).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(9)]
-        );
-    }
-
-    #[test]
-    fn given_current_backfilled_candidates_when_listing_then_partition_values_are_loaded_once() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut replacement = data_file(DataFileId(4), table, 0, 21)
-            .with_max_partial_order(Some(CatalogOrderId::uuid_v7(30)));
-        replacement.row_id_start_known = false;
-        replacement.validity.begin_order = CatalogOrderId::uuid_v7(20);
-        let mut source = data_file(DataFileId(9), table, 0, 20);
-        source.row_id_start_known = false;
-        source.validity.begin_order = CatalogOrderId::uuid_v7(20);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![replacement.clone(), source.clone()],
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut inner,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut inner,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-        let kv = CountingPartitionScanKv::new(inner);
-
-        let rows =
-            without_backfilled_source_duplicates(&kv, catalog, vec![replacement, source]).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4)]
-        );
-        assert!(
-            kv.partition_prefix_scans() == 0,
-            "duplicate suppression must not scan the catalog-wide partition prefix"
-        );
-    }
-
-    #[test]
-    fn partition_key_lookup_uses_linear_strategy_for_tiny_comparison_sets() {
-        let table = TableId(7);
-        let lookup = PartitionKeyLookup::new(
-            vec![
-                FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(2), "z"),
-                FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(0), "a"),
-                FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(0), "a"),
-                FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(2), "z"),
-            ],
-            1,
-        );
-
-        assert!(matches!(lookup, PartitionKeyLookup::Linear(_)));
-        assert!(lookup.same_non_empty_key(DataFileId(4), DataFileId(9)));
-        assert!(!lookup.same_non_empty_key(DataFileId(4), DataFileId(99)));
-    }
-
-    #[test]
-    fn partition_key_lookup_sorts_values_once_per_file_for_large_comparison_sets() {
-        let table = TableId(7);
-        let lookup = PartitionKeyLookup::new(
-            vec![
-                FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(2), "z"),
-                FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(0), "a"),
-                FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(0), "a"),
-                FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(2), "z"),
-                FilePartitionValueRow::new(DataFileId(12), table, PartitionKeyIndex(0), "b"),
-            ],
-            100,
-        );
-
-        assert!(matches!(lookup, PartitionKeyLookup::Indexed(_)));
-        assert!(lookup.same_non_empty_key(DataFileId(4), DataFileId(9)));
-        assert!(!lookup.same_non_empty_key(DataFileId(4), DataFileId(12)));
-        assert!(!lookup.same_non_empty_key(DataFileId(4), DataFileId(99)));
     }
 
     #[test]
@@ -898,145 +595,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn given_inline_materialization_file_when_listing_then_it_is_not_treated_as_backfilled_replacement()
-     {
-        let table = TableId(7);
-        let begin = CatalogOrderId::uuid_v7(10);
-        let source = data_file(DataFileId(2), table, 4, 1);
-        let mut materialized =
-            data_file(DataFileId(4), table, 4, 1).with_max_partial_order(Some(begin));
-        materialized.validity.begin_order = begin;
-
-        let kv = FakeOrderedCatalogKv::new();
-        let rows =
-            without_backfilled_source_duplicates(&kv, CatalogId(1), vec![materialized, source])
-                .unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(2)]
-        );
-    }
-
-    #[test]
-    fn given_current_file_is_missing_begin_index_when_listing_then_visible_current_file_is_returned()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let snapshot_order = CatalogOrderId::uuid_v7(10);
-        let row = data_file(DataFileId(4), table, 4, 1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        let mut batch = KvBatch::new();
-        batch.put(data_file_key(catalog, row.data_file_id), row.encode());
-        batch.put(
-            current_data_file_key(catalog, table, row.data_file_id),
-            row.data_file_id.0.to_be_bytes().to_vec(),
-        );
-        kv.commit(batch).unwrap();
-
-        let rows = list_data_files_at(&kv, catalog, table, snapshot_order).unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4)]
-        );
-    }
-
-    #[test]
-    fn given_table_snapshot_context_is_reused_when_listing_visible_files_then_begin_range_is_scanned_once()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        let appended = commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![
-                data_file(DataFileId(4), table, 0, 10),
-                data_file(DataFileId(9), table, 10, 10),
-            ],
-        )
-        .unwrap();
-        let snapshot_order = appended[0].validity.begin_order;
-        let kv = CountingPartitionScanKv::new(inner);
-
-        let context = TableDataFilesAtContext::load(&kv, catalog, table, snapshot_order).unwrap();
-        let first = context.clone().visible_rows();
-        let second = context.visible_rows();
-
-        assert_eq!(
-            first.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(9)]
-        );
-        assert_eq!(
-            second
-                .iter()
-                .map(|row| row.data_file_id)
-                .collect::<Vec<_>>(),
-            vec![DataFileId(4), DataFileId(9)]
-        );
-        assert_eq!(kv.data_file_begin_range_scans(), 1);
-        assert_eq!(kv.current_data_file_prefix_scans(), 1);
-    }
-
-    #[test]
-    fn given_backfilled_sources_when_table_snapshot_context_is_reused_then_partition_values_are_loaded_once()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut replacement = data_file(DataFileId(4), table, 0, 21)
-            .with_max_partial_order(Some(CatalogOrderId::uuid_v7(30)));
-        replacement.row_id_start_known = false;
-        replacement.validity.begin_order = CatalogOrderId::uuid_v7(20);
-        let mut source = data_file(DataFileId(9), table, 0, 20);
-        source.row_id_start_known = false;
-        source.validity.begin_order = CatalogOrderId::uuid_v7(20);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![replacement.clone(), source.clone()],
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut inner,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(4), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut inner,
-            catalog,
-            FilePartitionValueRow::new(DataFileId(9), table, PartitionKeyIndex(0), "b"),
-        )
-        .unwrap();
-        let snapshot_order = source.validity.begin_order;
-        let kv = CountingPartitionScanKv::new(inner);
-
-        let context = TableDataFilesAtContext::load(&kv, catalog, table, snapshot_order).unwrap();
-        let first = context.clone().visible_rows();
-        let second = context.visible_rows();
-
-        assert_eq!(
-            first.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![DataFileId(4)]
-        );
-        assert_eq!(
-            second
-                .iter()
-                .map(|row| row.data_file_id)
-                .collect::<Vec<_>>(),
-            vec![DataFileId(4)]
-        );
-        assert!(
-            kv.partition_prefix_scans() <= 1,
-            "cached table/snapshot contexts should not reload duplicate-suppression partition values per visible_rows call"
-        );
-    }
-
     fn data_file(
         data_file_id: DataFileId,
         table_id: TableId,
@@ -1056,35 +614,25 @@ mod tests {
 
     struct CountingPartitionScanKv {
         inner: FakeOrderedCatalogKv,
-        partition_prefix_scans: Cell<usize>,
         order_delete_change_range_scans: Cell<usize>,
-        data_file_begin_range_scans: Cell<usize>,
         current_data_file_prefix_scans: Cell<usize>,
         broad_current_data_file_prefix_scans: Cell<usize>,
         current_delete_file_gets: Cell<usize>,
         delete_timeline_scans: Cell<usize>,
         delete_timeline_items: Cell<usize>,
-        latest_snapshot_gets: Cell<usize>,
     }
 
     impl CountingPartitionScanKv {
         fn new(inner: FakeOrderedCatalogKv) -> Self {
             Self {
                 inner,
-                partition_prefix_scans: Cell::new(0),
                 order_delete_change_range_scans: Cell::new(0),
-                data_file_begin_range_scans: Cell::new(0),
                 current_data_file_prefix_scans: Cell::new(0),
                 broad_current_data_file_prefix_scans: Cell::new(0),
                 current_delete_file_gets: Cell::new(0),
                 delete_timeline_scans: Cell::new(0),
                 delete_timeline_items: Cell::new(0),
-                latest_snapshot_gets: Cell::new(0),
             }
-        }
-
-        fn partition_prefix_scans(&self) -> usize {
-            self.partition_prefix_scans.get()
         }
 
         fn delete_timeline_scans(&self) -> usize {
@@ -1099,10 +647,6 @@ mod tests {
             self.order_delete_change_range_scans.get()
         }
 
-        fn data_file_begin_range_scans(&self) -> usize {
-            self.data_file_begin_range_scans.get()
-        }
-
         fn current_data_file_prefix_scans(&self) -> usize {
             self.current_data_file_prefix_scans.get()
         }
@@ -1114,18 +658,10 @@ mod tests {
         fn current_delete_file_gets(&self) -> usize {
             self.current_delete_file_gets.get()
         }
-
-        fn latest_snapshot_gets(&self) -> usize {
-            self.latest_snapshot_gets.get()
-        }
     }
 
     impl OrderedCatalogKv for CountingPartitionScanKv {
         fn get(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>> {
-            if key == latest_snapshot_row_key(CatalogId(1)).as_slice() {
-                self.latest_snapshot_gets
-                    .set(self.latest_snapshot_gets.get().saturating_add(1));
-            }
             if key.starts_with(&family_prefix(CatalogId(1), KeyFamily::CurrentDeleteFile)) {
                 self.current_delete_file_gets
                     .set(self.current_delete_file_gets.get().saturating_add(1));
@@ -1139,10 +675,6 @@ mod tests {
             direction: RangeDirection,
             limit: usize,
         ) -> CatalogResult<Vec<RangeItem>> {
-            if prefix.starts_with(&family_prefix(CatalogId(1), KeyFamily::FilePartitionValue)) {
-                self.partition_prefix_scans
-                    .set(self.partition_prefix_scans.get().saturating_add(1));
-            }
             if prefix.starts_with(&family_prefix(CatalogId(1), KeyFamily::DeleteFileTimeline)) {
                 self.delete_timeline_scans
                     .set(self.delete_timeline_scans.get().saturating_add(1));
@@ -1178,10 +710,6 @@ mod tests {
             )) {
                 self.order_delete_change_range_scans
                     .set(self.order_delete_change_range_scans.get().saturating_add(1));
-            }
-            if start.starts_with(&family_prefix(CatalogId(1), KeyFamily::DataFileBegin)) {
-                self.data_file_begin_range_scans
-                    .set(self.data_file_begin_range_scans.get().saturating_add(1));
             }
             let items = self.inner.scan_range(start, end, direction, limit);
             if start.starts_with(&family_prefix(CatalogId(1), KeyFamily::DeleteFileTimeline)) {

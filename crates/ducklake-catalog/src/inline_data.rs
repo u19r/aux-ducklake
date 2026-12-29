@@ -1,38 +1,33 @@
-mod inline_current_rows;
 mod inline_deletions;
 mod inline_end_orders;
 mod inline_file_deletes;
 mod inline_group_orders;
+#[cfg(feature = "foundationdb")]
+mod inline_live_rows;
+mod inline_payload_reads;
 mod inline_row_deletes;
 mod inline_tables;
 
-#[cfg(test)]
-mod inline_current_rows_tests;
-#[cfg(feature = "foundationdb")]
-pub(crate) use inline_current_rows::{
-    InlineCurrentRow, decode_inline_next_row_id, list_inline_current_row_metadata_bounded,
-    list_inline_current_rows, list_inline_current_rows_bounded, load_inline_next_row_id,
-};
 pub use inline_deletions::{
     InlineDeletionChunkRow, load_inline_deletion_payload_at, register_inline_deletion_payload,
 };
 #[cfg(feature = "foundationdb")]
-pub(crate) use inline_file_deletes::list_inline_file_deletion_rows_for_data_files_at;
+pub(crate) use inline_file_deletes::{InlineFileDeletionEntry, scan_inline_file_deletions};
 pub use inline_file_deletes::{
     InlineFileDeletionRow, commit_inline_file_deletions, list_inline_file_deletions_at,
     list_inline_file_deletions_between,
 };
 pub(crate) use inline_file_deletes::{
-    inline_file_deletion_begin_order, inline_file_deletion_changed_table_ids_at,
-    list_inline_file_deletion_rows_for_table_at, list_inline_file_deletions_for_data_files_at,
-    stage_flush_inline_file_deletions, stage_inline_file_deletion,
+    inline_file_deletion_changed_table_ids_at, list_inline_file_deletion_rows_for_table_at,
+    list_inline_file_deletions_for_data_files_at, stage_flush_inline_file_deletions,
+    stage_inline_file_deletions,
 };
+#[cfg(feature = "foundationdb")]
+pub(crate) use inline_live_rows::{InlineLiveRows, inline_live_rows_key, live_blocks_of};
 pub use inline_row_deletes::{
     InlineTableDeleteCommit, commit_delete_inline_table_rows,
     commit_delete_inline_table_rows_at_snapshot,
 };
-#[cfg(not(test))]
-pub(crate) use inline_tables::invalidate_inline_table_payload_read_context;
 pub use inline_tables::{
     InlineTableChunkRow, InlineTableFlush, InlineTablePayloadRow, list_inline_table_payloads_at,
     load_inline_table_payload_at, register_inline_table_payload,
@@ -40,12 +35,10 @@ pub use inline_tables::{
 };
 pub(crate) use inline_tables::{
     decode_inline_table_item, inline_table_payload_prefix, inline_table_prefix,
-    list_unflushed_inline_table_payloads_at, stage_flush_inline_table_payloads,
+    stage_flush_inline_table_payloads,
 };
 #[cfg(feature = "foundationdb")]
-pub(crate) use inline_tables::{
-    flush_inline_table_payload_rows_at_snapshot_order, inline_table_chunk_key, inline_table_chunks,
-};
+pub(crate) use inline_tables::{inline_table_chunk_key, inline_table_chunks, last_order_to_flush};
 
 use crate::{
     CatalogError, CatalogResult, ValidityWindow,
@@ -55,6 +48,16 @@ use crate::{
 
 pub const INLINE_PAYLOAD_LIMIT_BYTES: usize = 90 * 1024;
 pub const INLINE_CHUNK_BYTES: usize = 16 * 1024;
+
+pub(crate) fn decode_inline_next_row_id(value: Option<&[u8]>) -> CatalogResult<u64> {
+    let Some(value) = value else {
+        return Ok(0);
+    };
+    let bytes = value.try_into().map_err(|_| {
+        CatalogError::Decode("inline next-row-id watermark must contain eight bytes".to_owned())
+    })?;
+    Ok(u64::from_be_bytes(bytes))
+}
 
 pub(crate) fn validate_inline_payload_size(payload_len: usize) -> CatalogResult<()> {
     if payload_len > INLINE_PAYLOAD_LIMIT_BYTES {
@@ -135,9 +138,9 @@ pub(crate) fn validate_contiguous_chunks(
 }
 
 #[cfg(feature = "foundationdb")]
-pub(crate) use inline_end_orders::decode_inline_end_marker;
+pub(crate) use inline_end_orders::has_inline_flush_after;
 pub(crate) use inline_end_orders::{
-    InlineTableEndOrders, decode_inline_flush_watermark, inline_chunk_visible_at,
-    inline_table_all_end_orders, inline_table_end_orders_at,
+    decode_inline_flush_watermark, inline_chunk_visible_at, inline_table_end_orders_at,
 };
-pub(crate) use inline_group_orders::{InlineGroupOrderRequest, assemble_inline_payload};
+pub(crate) use inline_group_orders::assemble_inline_payload;
+pub(crate) use inline_payload_reads::inline_payloads_between;

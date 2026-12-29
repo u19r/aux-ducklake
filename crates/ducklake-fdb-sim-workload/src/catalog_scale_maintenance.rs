@@ -246,18 +246,12 @@ async fn require_metadata_count(
         .file_cleanup_metadata_counts_async(
             catalog,
             DataFileId(file.data_file_id),
-            TableId(file.table_id),
             PartitionKeyIndex(0),
-            &file.partition_value,
             ColumnId(1),
         )
         .await
         .map_err(|err| format!("count metadata for file {}: {err}", file.data_file_id))?;
-    if actual.partition_values == expected
-        && actual.partition_lookups == expected
-        && actual.column_stats == expected
-        && actual.column_stats_lookups == expected
-    {
+    if actual.partition_values == expected && actual.column_stats == expected {
         return Ok(());
     }
     Err(format!(

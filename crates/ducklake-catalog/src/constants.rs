@@ -10,3 +10,7 @@ pub(crate) const FDB_READ_PAGE_TARGET_BYTES: usize = 64 * 1024;
 pub(crate) const SCALAR_TYPE_TOKEN_BYTES: usize = 32;
 
 pub(crate) const COMMIT_HEADER_RESERVE_BYTES: usize = 256;
+
+/// The part of a long value that one entry holds. FoundationDB stores at most
+/// 100,000 bytes in a value.
+pub(crate) const MAX_VALUE_CHUNK_BYTES: usize = 80_000;

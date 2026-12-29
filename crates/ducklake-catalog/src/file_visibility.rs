@@ -4,7 +4,6 @@ use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogResult, DataFileChangeKind, DataFileId,
     DataFileRow, DeleteFileId, DeleteFileRow, KvBatch, OrderedCatalogKv,
     conflict::write_data_file_change,
-    file_partitions::delete_partition_lookups_for_data_file,
     keys::{
         current_data_file_key, current_delete_file_key, data_file_begin_key, data_file_end_key,
         data_file_key, delete_file_end_key, delete_file_key, delete_file_timeline_prefix,
@@ -18,7 +17,30 @@ pub(crate) fn stage_expire_current_data_file(
     data_file_id: DataFileId,
     end_order: CatalogOrderId,
 ) -> CatalogResult<DataFileRow> {
+    let row = load_data_file(kv, catalog, data_file_id)?;
+    stage_end_current_data_file(batch, catalog, row, end_order)
+}
+
+/// Ends a merge source, whose rows another file stores from this commit on.
+pub(crate) fn stage_replace_current_data_file(
+    kv: &impl OrderedCatalogKv,
+    batch: &mut KvBatch,
+    catalog: CatalogId,
+    data_file_id: DataFileId,
+    end_order: CatalogOrderId,
+) -> CatalogResult<DataFileRow> {
     let mut row = load_data_file(kv, catalog, data_file_id)?;
+    row.replaced = true;
+    stage_end_current_data_file(batch, catalog, row, end_order)
+}
+
+fn stage_end_current_data_file(
+    batch: &mut KvBatch,
+    catalog: CatalogId,
+    mut row: DataFileRow,
+    end_order: CatalogOrderId,
+) -> CatalogResult<DataFileRow> {
+    let data_file_id = row.data_file_id;
     if end_order <= row.validity.begin_order {
         return Err(CatalogError::InvalidMutation(format!(
             "data file {} cannot end at or before its begin order",
@@ -60,7 +82,6 @@ pub(crate) fn stage_expire_current_data_file(
         DataFileChangeKind::Removed,
         row.data_file_id,
     );
-    delete_partition_lookups_for_data_file(kv, batch, catalog, data_file_id)?;
     Ok(row)
 }
 
@@ -113,7 +134,7 @@ pub(crate) fn current_delete_file_id(
     let Some(value) = kv.get(&current_delete_file_key(catalog, data_file_id))? else {
         return Ok(None);
     };
-    decode_current_delete_file_id(&value).map(Some)
+    Ok(Some(DeleteFileRow::decode(&value)?.delete_file_id))
 }
 
 pub(crate) fn current_delete_file_ids(
@@ -133,22 +154,9 @@ pub(crate) fn current_delete_file_ids(
         let Some(value) = value else {
             continue;
         };
-        ids.insert(data_file_id, decode_current_delete_file_id(&value)?);
+        ids.insert(data_file_id, DeleteFileRow::decode(&value)?.delete_file_id);
     }
     Ok(ids)
-}
-
-fn decode_current_delete_file_id(value: &[u8]) -> CatalogResult<DeleteFileId> {
-    if let Ok(row) = DeleteFileRow::decode(value) {
-        return Ok(row.delete_file_id);
-    }
-    let bytes: [u8; 8] = value.try_into().map_err(|_| {
-        CatalogError::Decode(format!(
-            "delete file id pointer must be 8 bytes, got {}",
-            value.len()
-        ))
-    })?;
-    Ok(DeleteFileId(u64::from_be_bytes(bytes)))
 }
 
 fn load_data_file(
@@ -183,26 +191,10 @@ fn delete_file_timeline_key_for_row(
         crate::RangeDirection::Forward,
         usize::MAX,
     )? {
-        let delete_file_id = match DeleteFileRow::decode(&item.value) {
-            Ok(existing) => existing.delete_file_id,
-            Err(_) => decode_delete_file_id(&item.value)?,
-        };
+        let delete_file_id = DeleteFileRow::decode(&item.value)?.delete_file_id;
         if delete_file_id == row.delete_file_id {
             return Ok(Some(item.key));
         }
     }
     Ok(None)
-}
-
-fn decode_delete_file_id(bytes: &[u8]) -> CatalogResult<DeleteFileId> {
-    if bytes.len() != 8 {
-        return Err(CatalogError::Decode(format!(
-            "delete file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let bytes: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| CatalogError::Decode("delete file id pointer is truncated".to_owned()))?;
-    Ok(DeleteFileId(u64::from_be_bytes(bytes)))
 }

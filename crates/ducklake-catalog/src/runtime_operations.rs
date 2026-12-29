@@ -3,35 +3,30 @@ use crate::{
     runtime_change_feed_ops::{list_data_file_changes, list_table_deletions},
     runtime_cleanup_ops::{list_known_files_for_cleanup, list_old_files_for_cleanup},
     runtime_commit_attempt_ops::commit_attempt,
+    runtime_commit_conflicts::{
+        list_inline_deleted_data_files_after, list_removed_data_files_after,
+        list_renamed_relations_after, list_unmerged_data_files,
+    },
     runtime_compaction_ops::{merge_adjacent_files, rewrite_delete_files},
     runtime_data_mutation_ops::commit_data_mutation,
-    runtime_file_ops::{
-        list_current_partition_files, list_current_partition_files_batch,
-        list_current_partition_prune_files, list_data_files_at, list_partition_files_at,
-        list_partition_files_at_batch, list_partition_prune_files_at,
-        list_removed_data_files_after,
-    },
+    runtime_file_ops::list_data_files_at,
     runtime_inline_ops::{
         delete_inline_rows, inline_file_deletions_exist, list_inline_file_deletions,
         list_inline_file_deletions_for_flush, list_inline_row_deletions,
         list_inline_row_insertions, read_inline_rows, read_inline_rows_for_aggregate_stats,
-        read_inline_rows_for_flush, read_inline_rows_for_global_stats,
-        read_inline_rows_for_global_stats_batch, register_inline_rows, register_inline_tables,
+        read_inline_rows_for_flush, read_inline_rows_for_global_stats_batch, register_inline_rows,
+        register_inline_tables,
     },
     runtime_maintenance_ops::remove_cleanup_files,
     runtime_metadata_ops::{
-        attach_metadata, commit_column_mappings, get_table_schema_versions, initialize_ducklake,
-        list_column_mapping_rows, list_config_options, list_current_metadata_data_file_rows,
-        list_current_metadata_data_file_rows_for_data_file_ids,
-        list_current_metadata_file_column_stats_rows,
-        list_current_metadata_file_column_stats_rows_for_data_file_ids, list_data_file_rows,
-        list_delete_file_rows, list_delete_file_rows_for_delete_file_ids,
-        list_file_column_stats_rows, list_file_partition_value_rows_for_data_file_ids,
-        list_global_stats_for_snapshot, list_global_stats_inputs_for_snapshot, list_inlined_tables,
-        list_null_only_columns, list_snapshot_stats_and_changes_inputs,
-        lookup_begin_snapshot_for_schema_version, metadata_exists,
-        render_bounded_mutation_mirror_sql, render_bounded_partition_info_mirror_sql,
-        resolve_catalog_id, set_config_option,
+        attach_metadata, get_inline_next_row_ids, get_table_schema_versions, initialize_ducklake,
+        list_column_mapping_rows, list_config_options,
+        list_current_metadata_file_column_stats_rows_for_data_file_ids,
+        list_file_partition_value_rows_for_data_file_ids, list_global_stats_for_snapshot,
+        list_inlined_tables, list_null_only_columns, list_partition_schema_versions,
+        list_snapshot_stats_and_changes_inputs, list_table_sizes, list_tables_with_data_files,
+        lookup_begin_snapshot_for_schema_version, metadata_exists, read_metadata_table,
+        resolve_catalog_id,
     },
     runtime_object_ops::{
         change_view_comment, create_macros, create_views, drop_macros, drop_tables, drop_views,
@@ -43,12 +38,12 @@ use crate::{
         change_partition_keys, change_sort_keys, drop_columns, rename_columns, rename_tables,
     },
     runtime_schema_ops::{create_schemas, drop_schemas},
-    runtime_snapshot_maintenance_ops::expire_snapshots_for_runtime,
+    runtime_snapshot_maintenance_ops::{commit_without_snapshot, remove_expired_metadata},
     runtime_snapshot_ops::{
         get_catalog_for_snapshot, get_conflict_snapshot, get_snapshot, get_snapshot_at,
-        get_snapshot_at_timestamp, list_snapshot_changes_after, list_snapshots,
+        get_snapshot_at_timestamp, list_snapshots,
     },
-    runtime_table_ops::{create_tables, get_next_column_id, replace_tables},
+    runtime_table_ops::{create_tables, get_next_column_id},
 };
 
 #[derive(Clone, Copy)]
@@ -76,13 +71,10 @@ impl RuntimeOperationPolicy {
 
 pub(crate) fn runtime_operation_policy(operation: &str) -> RuntimeOperationPolicy {
     match operation {
-        "InitializeDuckLake" | "SetConfigOption" | "CommitColumnMappings" => {
-            RuntimeOperationPolicy::mutation("metadata")
-        }
+        "InitializeDuckLake" => RuntimeOperationPolicy::mutation("metadata"),
         "CreateSchemas"
         | "DropSchemas"
         | "CreateTables"
-        | "ReplaceTables"
         | "AddColumns"
         | "RenameColumns"
         | "ChangeColumnTypes"
@@ -99,7 +91,9 @@ pub(crate) fn runtime_operation_policy(operation: &str) -> RuntimeOperationPolic
             RuntimeOperationPolicy::mutation("inline")
         }
         "RemoveCleanupFiles" => RuntimeOperationPolicy::mutation("cleanup"),
-        "ExpireSnapshots" => RuntimeOperationPolicy::mutation("snapshot_maintenance"),
+        "CommitWithoutSnapshot" | "RemoveExpiredMetadata" => {
+            RuntimeOperationPolicy::mutation("snapshot_maintenance")
+        }
         "MergeAdjacentFiles" | "RewriteDeleteFiles" => {
             RuntimeOperationPolicy::mutation("compaction")
         }
@@ -109,20 +103,16 @@ pub(crate) fn runtime_operation_policy(operation: &str) -> RuntimeOperationPolic
         | "ListConfigOptions"
         | "ListColumnMappings"
         | "ListFilePartitionValuesForDataFileIds"
-        | "ListFileColumnStats"
-        | "RenderBoundedPartitionInfoMirrorSql"
-        | "ListCurrentMetadataFileColumnStats"
         | "ListCurrentMetadataFileColumnStatsForDataFileIds"
-        | "ListCurrentMetadataDataFiles"
-        | "RenderBoundedMutationMirrorSql"
-        | "ListCurrentMetadataDataFilesForDataFileIds"
-        | "ListDataFiles"
-        | "ListDeleteFilesForDeleteFileIds"
         | "ListNullOnlyColumns"
+        | "GetInlineNextRowIds"
         | "ListInlinedTables"
         | "GetTableSchemaVersions"
+        | "ListPartitionSchemaVersions"
+        | "ListTablesWithDataFiles"
         | "GetBeginSnapshotForSchemaVersion"
-        | "GetNextColumnId" => RuntimeOperationPolicy::read("metadata"),
+        | "GetNextColumnId"
+        | "ReadMetadataTable" => RuntimeOperationPolicy::read("metadata"),
         "CheckSnapshotFence"
         | "GetSnapshot"
         | "GetConflictSnapshot"
@@ -130,23 +120,17 @@ pub(crate) fn runtime_operation_policy(operation: &str) -> RuntimeOperationPolic
         | "GetSnapshotAtTimestamp"
         | "GetCatalogForSnapshot"
         | "ListSnapshots"
-        | "ListSnapshotChangesAfter"
-        | "ListGlobalStatsInputsForSnapshot"
+        | "ListTableSizes"
         | "ListGlobalStatsForSnapshot"
         | "ListSnapshotStatsAndChangesInputs"
-        | "ListDeleteFiles"
         | "ListDataFilesAt"
         | "ListRemovedDataFilesAfter"
-        | "ListCurrentDataFilesForPartitionScan"
-        | "ListCurrentDataFilesForPartitionScans"
-        | "ListCurrentDataFilesForPartitionPrune"
-        | "ListDataFilesForPartitionScanAt"
-        | "ListDataFilesForPartitionScansAt"
-        | "ListDataFilesForPartitionPruneAt" => RuntimeOperationPolicy::read("read"),
+        | "ListInlineDeletedDataFilesAfter"
+        | "ListUnmergedDataFiles"
+        | "ListRenamedRelationsAfter" => RuntimeOperationPolicy::read("read"),
         "EndRuntimeReadContext" => RuntimeOperationPolicy::read("read_context"),
         "ReadInlineRows"
         | "ReadInlineRowsForFlush"
-        | "ReadInlineRowsForGlobalStats"
         | "ReadInlineRowsForAggregateStats"
         | "ReadInlineRowsForGlobalStatsBatch"
         | "InlineFileDeletionsExist"
@@ -167,37 +151,11 @@ pub(crate) fn payload_for_request(
 ) -> CatalogResult<crate::runtime_protocol::RuntimePayload> {
     let catalog = request.catalog_id;
     match request.operation {
-        "ListCurrentMetadataDataFiles" => {
-            list_current_metadata_data_file_rows(request.backend, request.catalog_id)
-        }
-        "ListCurrentMetadataFileColumnStats" => {
-            list_current_metadata_file_column_stats_rows(request.backend, request.catalog_id)
-        }
-        "ListFileColumnStats" => list_file_column_stats_rows(request.backend, request.catalog_id),
-        "ListDeleteFiles" => list_delete_file_rows(request.backend, request.catalog_id),
         "GetConflictSnapshot" => get_conflict_snapshot(request.backend, request.catalog_id),
         "GetCatalogForSnapshot" => {
             get_catalog_for_snapshot(request.backend, request.catalog_id, request.payload)
         }
         "ListDataFilesAt" => list_data_files_at(request.backend, catalog, request.payload),
-        "ListCurrentDataFilesForPartitionScan" => {
-            list_current_partition_files(request.backend, catalog, request.payload)
-        }
-        "ListCurrentDataFilesForPartitionScans" => {
-            list_current_partition_files_batch(request.backend, catalog, request.payload)
-        }
-        "ListCurrentDataFilesForPartitionPrune" => {
-            list_current_partition_prune_files(request.backend, catalog, request.payload)
-        }
-        "ListDataFilesForPartitionScanAt" => {
-            list_partition_files_at(request.backend, catalog, request.payload)
-        }
-        "ListDataFilesForPartitionScansAt" => {
-            list_partition_files_at_batch(request.backend, catalog, request.payload)
-        }
-        "ListDataFilesForPartitionPruneAt" => {
-            list_partition_prune_files_at(request.backend, catalog, request.payload)
-        }
         _ => owned_payload_for_request(request).map(Into::into),
     }
 }
@@ -218,9 +176,7 @@ fn owned_payload_for_request(request: &RuntimeRequestRef<'_>) -> CatalogResult<V
         "AttachMetadata" => attach_metadata(request.backend, catalog, request.payload),
         "MetadataExists" => metadata_exists(request.backend, catalog),
         "InitializeDuckLake" => initialize_ducklake(request.backend, catalog, request.payload),
-        "SetConfigOption" => set_config_option(request.backend, catalog, request.payload),
         "ListConfigOptions" => list_config_options(request.backend, catalog),
-        "CommitColumnMappings" => commit_column_mappings(request.backend, catalog, request.payload),
         "ListColumnMappings" => list_column_mapping_rows(request.backend, catalog, request.payload),
         "ListFilePartitionValuesForDataFileIds" => {
             list_file_partition_value_rows_for_data_file_ids(
@@ -229,9 +185,6 @@ fn owned_payload_for_request(request: &RuntimeRequestRef<'_>) -> CatalogResult<V
                 request.payload,
             )
         }
-        "RenderBoundedPartitionInfoMirrorSql" => {
-            render_bounded_partition_info_mirror_sql(request.backend, catalog, request.payload)
-        }
         "ListCurrentMetadataFileColumnStatsForDataFileIds" => {
             list_current_metadata_file_column_stats_rows_for_data_file_ids(
                 request.backend,
@@ -239,39 +192,26 @@ fn owned_payload_for_request(request: &RuntimeRequestRef<'_>) -> CatalogResult<V
                 request.payload,
             )
         }
-        "ListGlobalStatsInputsForSnapshot" => {
-            list_global_stats_inputs_for_snapshot(request.backend, catalog, request.payload)
-        }
+        "ReadMetadataTable" => read_metadata_table(catalog, request.payload),
+        "ListTableSizes" => list_table_sizes(catalog, request.payload),
         "ListGlobalStatsForSnapshot" => {
             list_global_stats_for_snapshot(request.backend, catalog, request.payload)
         }
         "ListSnapshotStatsAndChangesInputs" => {
             list_snapshot_stats_and_changes_inputs(request.backend, catalog, request.payload)
         }
-        "RenderBoundedMutationMirrorSql" => {
-            render_bounded_mutation_mirror_sql(request.backend, catalog, request.payload)
-        }
-        "ListCurrentMetadataDataFilesForDataFileIds" => {
-            list_current_metadata_data_file_rows_for_data_file_ids(
-                request.backend,
-                catalog,
-                request.payload,
-            )
-        }
-        "ListDataFiles" => list_data_file_rows(request.backend, catalog),
-        "ListDeleteFilesForDeleteFileIds" => {
-            list_delete_file_rows_for_delete_file_ids(request.backend, catalog, request.payload)
-        }
         "ListNullOnlyColumns" => list_null_only_columns(catalog, request.payload),
+        "GetInlineNextRowIds" => get_inline_next_row_ids(catalog, request.payload),
         "ListInlinedTables" => list_inlined_tables(catalog, request.payload),
         "GetTableSchemaVersions" => get_table_schema_versions(catalog, request.payload),
+        "ListTablesWithDataFiles" => list_tables_with_data_files(catalog),
+        "ListPartitionSchemaVersions" => list_partition_schema_versions(catalog, request.payload),
         "GetBeginSnapshotForSchemaVersion" => {
             lookup_begin_snapshot_for_schema_version(request.backend, catalog, request.payload)
         }
         "CreateSchemas" => create_schemas(request.backend, catalog, request.payload),
         "DropSchemas" => drop_schemas(request.backend, catalog, request.payload),
         "CreateTables" => create_tables(request.backend, catalog, request.payload),
-        "ReplaceTables" => replace_tables(request.backend, catalog, request.payload),
         "DropTables" => drop_tables(request.backend, catalog, request.payload),
         "CreateViews" => create_views(request.backend, catalog, request.payload),
         "RenameViews" => rename_views(request.backend, catalog, request.payload),
@@ -301,12 +241,12 @@ fn owned_payload_for_request(request: &RuntimeRequestRef<'_>) -> CatalogResult<V
             get_snapshot_at_timestamp(request.backend, catalog, request.payload)
         }
         "ListSnapshots" => list_snapshots(request.backend, catalog, request.payload),
-        "ListSnapshotChangesAfter" => {
-            list_snapshot_changes_after(request.backend, catalog, request.payload)
+        "ListRemovedDataFilesAfter" => list_removed_data_files_after(catalog, request.payload),
+        "ListInlineDeletedDataFilesAfter" => {
+            list_inline_deleted_data_files_after(catalog, request.payload)
         }
-        "ListRemovedDataFilesAfter" => {
-            list_removed_data_files_after(request.backend, catalog, request.payload)
-        }
+        "ListUnmergedDataFiles" => list_unmerged_data_files(catalog, request.payload),
+        "ListRenamedRelationsAfter" => list_renamed_relations_after(catalog, request.payload),
         "EndRuntimeReadContext" => {
             let read_context_id = request.read_context_id.ok_or_else(|| {
                 crate::CatalogError::Decode(
@@ -327,9 +267,6 @@ fn owned_payload_for_request(request: &RuntimeRequestRef<'_>) -> CatalogResult<V
         "ReadInlineRows" => read_inline_rows(request.backend, catalog, request.payload),
         "ReadInlineRowsForFlush" => {
             read_inline_rows_for_flush(request.backend, catalog, request.payload)
-        }
-        "ReadInlineRowsForGlobalStats" => {
-            read_inline_rows_for_global_stats(request.backend, catalog, request.payload)
         }
         "ReadInlineRowsForAggregateStats" => {
             read_inline_rows_for_aggregate_stats(request.backend, catalog, request.payload)
@@ -361,20 +298,22 @@ fn owned_payload_for_request(request: &RuntimeRequestRef<'_>) -> CatalogResult<V
             list_old_files_for_cleanup(request.backend, catalog, request.payload)
         }
         "ListKnownFilesForCleanup" => list_known_files_for_cleanup(request.backend, catalog),
-        "ExpireSnapshots" => {
-            expire_snapshots_for_runtime(request.backend, catalog, request.payload)
-        }
+        "CommitWithoutSnapshot" => commit_without_snapshot(catalog, request.payload),
+        "RemoveExpiredMetadata" => remove_expired_metadata(catalog),
         "RemoveCleanupFiles" => remove_cleanup_files(request.backend, catalog, request.payload),
         "MergeAdjacentFiles" => merge_adjacent_files(request.backend, catalog, request.payload),
         "RewriteDeleteFiles" => rewrite_delete_files(request.backend, catalog, request.payload),
         "GetNextColumnId" => get_next_column_id(request.backend, catalog, request.payload),
-        _ => Ok(format!(
+        "RuntimeProtocolProbe" => Ok(format!(
             "runtime_ffi=ok\noperation={}\nbackend={}\npayload_bytes={}\n",
             request.operation,
             request.backend.as_str(),
             request.payload.len()
         )
         .into_bytes()),
+        operation => Err(crate::CatalogError::Decode(format!(
+            "runtime does not support operation {operation}"
+        ))),
     }
 }
 

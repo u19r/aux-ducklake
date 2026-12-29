@@ -1,14 +1,15 @@
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogResult, DataFileId, DuckLakeSnapshotId,
-    InlineRowChangeKind, InlinedTableRow, RawSnapshotSequence, SchemaId, SnapshotCommitMetadata,
-    TableId, TableRow, TableVersionReplacement, latest_snapshot, list_data_files_with_deletes_at,
-    list_inline_file_deletion_rows_for_table_at, list_inline_file_deletions_at, list_tables_at,
-    public_snapshot_sequence_for_order,
+    InlineRowChangeKind, InlinedTableRow, OrderedCatalogKv, RawSnapshotSequence, SchemaId,
+    SnapshotCommitMetadata, TableId, TableRow, TableVersionReplacement, latest_snapshot,
+    list_data_files_with_deletes_at, list_inline_file_deletion_rows_for_table_at,
+    list_inline_file_deletions_at, list_tables_at, public_snapshot_sequence_for_order,
     runtime_foundationdb_inline::{
         runtime_foundationdb_delete_inline_rows, runtime_foundationdb_list_inline_row_changes,
         runtime_foundationdb_read_inline_rows,
         runtime_foundationdb_read_inline_rows_aggregate_stats,
-        runtime_foundationdb_read_inline_rows_global_stats,
         runtime_foundationdb_read_inline_rows_global_stats_batch,
         runtime_foundationdb_register_inline_rows,
     },
@@ -21,6 +22,12 @@ use crate::{
     runtime_tabular_payload::{TabularPayload, parse_u64_field},
     snapshot_by_raw_sequence,
     table_store::load_current_table_row,
+};
+#[cfg(feature = "foundationdb")]
+use crate::{
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest, FdbCommitUnit, ProposedSequence},
+    fdb_metadata_commit::stage_table_replacement,
+    fdb_tables::prepare_replacements,
 };
 
 pub(crate) fn read_inline_rows(
@@ -45,18 +52,8 @@ fn read_inline_rows_for_flush_payload_values(
     payload: &[u8],
 ) -> CatalogResult<ReadInlineRowsPayload> {
     let mut payload = read_inline_rows_payload_values(payload)?;
-    payload.include_flushed = true;
     payload.include_deleted = true;
     Ok(payload)
-}
-
-pub(crate) fn read_inline_rows_for_global_stats(
-    _backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    payload: &[u8],
-) -> CatalogResult<Vec<u8>> {
-    let payload = read_inline_rows_payload_values(payload)?;
-    runtime_foundationdb_read_inline_rows_global_stats(catalog, payload)
 }
 
 pub(crate) fn read_inline_rows_for_aggregate_stats(
@@ -65,7 +62,6 @@ pub(crate) fn read_inline_rows_for_aggregate_stats(
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
     let mut payload = read_inline_rows_payload_values(payload)?;
-    payload.include_flushed = false;
     payload.include_deleted = false;
     runtime_foundationdb_read_inline_rows_aggregate_stats(catalog, payload)
 }
@@ -126,105 +122,114 @@ pub(crate) fn register_inline_tables(
     if request.materialization_files.is_empty() {
         return Ok(b"inline_table_count=0\n".to_vec());
     }
-    let count = {
-        let mut kv = open_foundationdb_catalog()?;
-        register_inline_tables_with_foundationdb(&mut kv, catalog, request)?
-    };
+    let count = commit_inline_table_registrations(catalog, &request)?;
     Ok(format!("inline_table_count={count}\n").into_bytes())
+}
+
+/// The table rows that `request` changes. A table that already has the inline
+/// storage needs no change.
+fn inline_table_registrations(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    request: &InlineMaterializationRequest,
+) -> CatalogResult<Vec<TableVersionReplacement>> {
+    let mut replacements = BTreeMap::<TableId, TableVersionReplacement>::new();
+    for materialization in &request.materialization_files {
+        let table_id = materialization.table_id;
+        let mut next = match replacements.get(&table_id) {
+            Some(replacement) => replacement.next.clone(),
+            None => load_current_table_row(kv, catalog, table_id)?
+                .ok_or(CatalogError::NotFound("inline table"))?,
+        };
+        let previous = replacements
+            .get(&table_id)
+            .map_or_else(|| next.clone(), |replacement| replacement.previous.clone());
+        if register_inlined_table(
+            &mut next,
+            materialization.table_name.clone(),
+            materialization.schema_version,
+        ) {
+            replacements.insert(
+                table_id,
+                TableVersionReplacement::new(table_id, previous, next),
+            );
+        }
+    }
+    Ok(replacements.into_values().collect())
+}
+
+/// Stages the inline tables of `payload` and returns the response text.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn stage_inline_table_registrations(
+    unit: &FdbCommitUnit,
+    payload: &[u8],
+) -> CatalogResult<Vec<u8>> {
+    let request = inline_materialization_request(payload)?;
+    let count = stage_inline_materializations(unit, &request)?;
+    Ok(format!("inline_table_count={count}\n").into_bytes())
+}
+
+#[cfg(feature = "foundationdb")]
+fn stage_inline_materializations(
+    unit: &FdbCommitUnit,
+    request: &InlineMaterializationRequest,
+) -> CatalogResult<usize> {
+    let table_replacements = inline_table_registrations(&unit.kv, unit.catalog, request)?;
+    let count = table_replacements.len();
+    let replacements = prepare_replacements(unit.snapshot.order, table_replacements);
+    for replacement in &replacements {
+        stage_table_replacement(&unit.kv, &unit.trx, unit.catalog, replacement)?;
+    }
+    if count > 0 {
+        unit.mark_changed();
+    }
+    Ok(count)
+}
+
+#[cfg(feature = "foundationdb")]
+fn commit_inline_table_registrations(
+    catalog: CatalogId,
+    request: &InlineMaterializationRequest,
+) -> CatalogResult<usize> {
+    let commit_request = FdbCommitRequest {
+        sequence: ProposedSequence::exactly(
+            request
+                .commit_snapshot
+                .map(|snapshot| RawSnapshotSequence(snapshot.0)),
+        ),
+        ..FdbCommitRequest::standalone(catalog, None)
+    };
+    let kv = open_foundationdb_catalog()?;
+    match kv.commit_unit(&commit_request, |unit| {
+        stage_inline_materializations(unit, request)
+    })? {
+        FdbCommitOutcome::Committed { staged, .. } | FdbCommitOutcome::Unchanged(staged) => {
+            Ok(staged)
+        }
+        FdbCommitOutcome::AlreadyCommitted(_) => Ok(0),
+    }
+}
+
+#[cfg(not(feature = "foundationdb"))]
+fn commit_inline_table_registrations(
+    catalog: CatalogId,
+    request: &InlineMaterializationRequest,
+) -> CatalogResult<usize> {
+    register_inline_tables_with_catalog(&mut open_foundationdb_catalog()?, catalog, request)
 }
 
 #[cfg(any(test, not(feature = "foundationdb")))]
 fn register_inline_tables_with_catalog(
     kv: &mut impl crate::MutableCatalogKv,
     catalog: CatalogId,
-    request: InlineMaterializationRequest,
+    request: &InlineMaterializationRequest,
 ) -> CatalogResult<usize> {
     let latest =
         latest_snapshot(&*kv, catalog)?.ok_or(CatalogError::NotFound("catalog snapshot"))?;
-    let mut replacements = Vec::new();
-    for materialization in request.materialization_files {
-        let previous = load_current_table_row(&*kv, catalog, materialization.table_id)?
-            .ok_or(CatalogError::NotFound("inline table"))?;
-        if previous
-            .inlined_data_tables
-            .iter()
-            .any(|entry| entry.table_name == materialization.table_name)
-        {
-            continue;
-        }
-        let mut next = previous.clone();
-        if !register_inlined_table(
-            &mut next,
-            materialization.table_name,
-            materialization.schema_version,
-        ) {
-            continue;
-        }
-        replacements.push(TableVersionReplacement::new(
-            materialization.table_id,
-            previous,
-            next,
-        ));
-    }
+    let replacements = inline_table_registrations(&*kv, catalog, request)?;
     let count = replacements.len();
     kv.commit_table_replacements(catalog, latest.sequence, replacements)?;
     Ok(count)
-}
-
-#[cfg(feature = "foundationdb")]
-fn register_inline_tables_with_foundationdb(
-    kv: &mut crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    request: InlineMaterializationRequest,
-) -> CatalogResult<usize> {
-    let latest =
-        latest_snapshot(&*kv, catalog)?.ok_or(CatalogError::NotFound("catalog snapshot"))?;
-    let mut replacements = Vec::new();
-    for materialization in request.materialization_files {
-        let previous = load_current_table_row(&*kv, catalog, materialization.table_id)?
-            .ok_or(CatalogError::NotFound("inline table"))?;
-        if previous
-            .inlined_data_tables
-            .iter()
-            .any(|entry| entry.table_name == materialization.table_name)
-        {
-            continue;
-        }
-        let mut next = previous.clone();
-        if !register_inlined_table(
-            &mut next,
-            materialization.table_name,
-            materialization.schema_version,
-        ) {
-            continue;
-        }
-        replacements.push(TableVersionReplacement::new(
-            materialization.table_id,
-            previous,
-            next,
-        ));
-    }
-    let count = replacements.len();
-    if let Some(commit_snapshot) = request.commit_snapshot {
-        kv.commit_table_replacements_with_sequence_versionstamped(
-            catalog,
-            RawSnapshotSequence(commit_snapshot.0),
-            None,
-            replacements,
-        )?;
-    } else {
-        kv.commit_table_replacements_versionstamped(catalog, latest.sequence, replacements)?;
-    }
-    Ok(count)
-}
-
-#[cfg(not(feature = "foundationdb"))]
-fn register_inline_tables_with_foundationdb(
-    kv: &mut impl crate::MutableCatalogKv,
-    catalog: CatalogId,
-    request: InlineMaterializationRequest,
-) -> CatalogResult<usize> {
-    register_inline_tables_with_catalog(kv, catalog, request)
 }
 
 pub(crate) fn delete_inline_rows(
@@ -310,6 +315,7 @@ pub(crate) fn list_inline_file_deletions(
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeInlineRows {
     #[allow(dead_code)]
     pub(crate) read_snapshot: Option<crate::DuckLakeSnapshotId>,
@@ -322,6 +328,7 @@ pub(crate) struct RuntimeInlineRows {
     pub(crate) payload: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeInlineDelete {
     pub(crate) commit_snapshot: Option<crate::DuckLakeSnapshotId>,
     pub(crate) targets: Vec<RuntimeInlineDeleteTarget>,
@@ -414,7 +421,9 @@ pub(crate) fn inline_delete_schema_id(
     Ok(schema_id)
 }
 
-fn generated_inline_table_ids(table_name: &str) -> CatalogResult<Option<(TableId, SchemaId)>> {
+pub(crate) fn generated_inline_table_ids(
+    table_name: &str,
+) -> CatalogResult<Option<(TableId, SchemaId)>> {
     let Some(tail) = table_name.strip_prefix("ducklake_inlined_data_") else {
         return Ok(None);
     };
@@ -499,25 +508,32 @@ fn inline_file_deletions_for_flush_payload(
         .collect::<std::collections::BTreeMap<DataFileId, _>>();
     let deletions =
         list_inline_file_deletion_rows_for_table_at(kv, catalog, table_id, snapshot.order)?;
+    // The deletions of one commit share its snapshot.
+    let mut snapshot_ids = BTreeMap::new();
+    let mut public_snapshot_id = |order| match snapshot_ids.entry(order) {
+        Entry::Occupied(entry) => Ok(*entry.get()),
+        Entry::Vacant(entry) => {
+            public_snapshot_id_for_order(kv, catalog, order).map(|id| *entry.insert(id))
+        }
+    };
     let mut out = format!("inline_file_deletion_count={}\n", deletions.len());
     for deletion in deletions {
         let Some(attached) = files.get(&deletion.data_file_id) else {
             continue;
         };
-        let begin_snapshot =
-            public_snapshot_id_for_order(kv, catalog, deletion.validity.begin_order)?;
+        let begin_snapshot = public_snapshot_id(deletion.validity.begin_order)?;
         let delete = attached.delete_file.as_ref();
         let delete_file_id = delete.map_or(String::new(), |row| row.delete_file_id.0.to_string());
         let delete_path = delete.map_or(String::new(), |row| row.path.clone());
         let delete_begin_snapshot = delete
-            .map(|row| public_snapshot_id_for_order(kv, catalog, row.validity.begin_order))
+            .map(|row| public_snapshot_id(row.validity.begin_order))
             .transpose()?
             .map(|id| id.to_string())
             .unwrap_or_default();
         let delete_encryption_key = delete.map_or("", |row| row.encryption_key.as_str());
-        let delete_format = delete.map_or("", |_| "PARQUET");
+        let delete_format = delete.map_or("", |row| row.format.as_str());
         out.push_str(&format!(
-            "inline_file_delete\t{}\t{}\tfalse\t{}\t{}\t{}\t{}\tfalse\t{}\t{}\t{}\n",
+            "inline_file_delete\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             deletion.data_file_id.0,
             attached.data_file.path,
             deletion.row_id,
@@ -852,7 +868,6 @@ fn read_inline_rows_payload_values(payload: &[u8]) -> CatalogResult<ReadInlineRo
         )?,
         snapshot: optional_payload_u64_value(payload, "snapshot_id")?
             .map(|snapshot_id| ReadSnapshot::new(DuckLakeSnapshotId(snapshot_id))),
-        include_flushed: optional_payload_bool_value(payload, "include_flushed")?,
         include_deleted: optional_payload_bool_value(payload, "include_deleted")?,
     })
 }
@@ -876,7 +891,6 @@ fn read_inline_rows_for_global_stats_batch_payload_values(
         .map(|table_name| ReadInlineRowsPayload {
             table_name,
             snapshot: Some(ReadSnapshot::new(snapshot_id)),
-            include_flushed: false,
             include_deleted: false,
         })
         .collect())

@@ -2,29 +2,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use foundationdb::options::ConflictRangeType;
 
-#[cfg(test)]
-use crate::store::latest_snapshot;
 use crate::{
-    CatalogError, CatalogResult, CommitAttemptId, CommitAttemptRow, DataFileId, DataFileRow,
-    DataMutationCommit, DeleteFileId, DeleteFileRow, FdbOrderedCatalogKv, FilePartitionValueRow,
-    InlineTableFlush, TableRow,
-    conflict::commit_attempt_key,
+    CatalogError, CatalogResult, DataFileId, DataFileRow, DeleteFileId, DeleteFileRow,
+    FdbOrderedCatalogKv, FilePartitionValueRow, InlineFileDeletionRow, InlineTableFlush, TableRow,
     data_file_store::data_file_next_row_id,
-    data_mutation_intents::DeleteFileMaterialization,
     fdb_data_mutations::FdbAppendPartitionExpectation,
     fdb_runtime::map_fdb_error,
     keys::{
-        current_data_file_key, current_data_file_prefix, current_delete_file_key,
-        current_table_row_key, data_file_key, delete_file_key, prefix_end, table_next_row_id_key,
+        current_data_file_prefix, current_delete_file_key, current_table_row_key, data_file_key,
+        delete_file_key, prefix_end, table_next_row_id_key,
     },
     kv::OrderedCatalogKv,
+    runtime_commit_conflicts::delete_files_written_after,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum MutationCommitAttempt {
-    Done(DataMutationCommit),
-    Retry(CatalogError),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowIdOverlapPolicy {
@@ -32,25 +22,12 @@ pub(super) enum RowIdOverlapPolicy {
     TrustCompactionReplacementRows,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MutationFailureAction {
-    RecoverMaybeCommitted,
-    Retry,
-    ReturnError,
-}
-
 pub(super) struct MutationDataFileContext {
     data_files: BTreeMap<DataFileId, DataFileRow>,
 }
 
 impl MutationDataFileContext {
-    pub(super) fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: crate::CatalogId,
-        proposed: &[DataFileRow],
-        preloaded: &[DataFileRow],
-        referenced_ids: BTreeSet<DataFileId>,
-    ) -> CatalogResult<Self> {
+    pub(super) fn new(proposed: &[DataFileRow], preloaded: &[DataFileRow]) -> Self {
         let data_files = proposed
             .iter()
             .map(|row| (row.data_file_id, row.clone()))
@@ -62,8 +39,7 @@ impl MutationDataFileContext {
                 .entry(row.data_file_id)
                 .or_insert_with(|| row.clone());
         }
-        context.load_missing(kv, catalog, referenced_ids)?;
-        Ok(context)
+        context
     }
 
     pub(super) fn load_missing(
@@ -108,28 +84,16 @@ impl MutationDataFileContext {
 
 pub(super) fn mutation_data_file_reference_ids(
     partition_values: &[FilePartitionValueRow],
-    delete_files: &[DeleteFileMaterialization],
+    delete_files: &[DeleteFileRow],
+    inline_file_deletions: &[InlineFileDeletionRow],
     dropped_data_file_ids: &[DataFileId],
 ) -> BTreeSet<DataFileId> {
     partition_values
         .iter()
         .map(|row| row.data_file_id)
-        .chain(
-            delete_files
-                .iter()
-                .map(DeleteFileMaterialization::data_file_id),
-        )
+        .chain(delete_files.iter().map(|row| row.data_file_id))
+        .chain(inline_file_deletions.iter().map(|row| row.data_file_id))
         .chain(dropped_data_file_ids.iter().copied())
-        .collect()
-}
-
-pub(super) fn materialized_inline_delete_file_data_file_ids(
-    delete_files: &[DeleteFileMaterialization],
-) -> BTreeSet<DataFileId> {
-    delete_files
-        .iter()
-        .filter(|materialization| materialization.materializes_inline_deletes())
-        .map(DeleteFileMaterialization::data_file_id)
         .collect()
 }
 
@@ -138,13 +102,11 @@ pub(super) fn reject_existing_file_ids(
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
     data_files: &[DataFileRow],
-    delete_files: &[DeleteFileMaterialization],
+    delete_files: &[DeleteFileRow],
 ) -> CatalogResult<()> {
     reject_duplicate_proposed_file_ids(
         data_files,
-        delete_files
-            .iter()
-            .map(|materialization| materialization.row().delete_file_id),
+        delete_files.iter().map(|row| row.delete_file_id),
     )?;
     let data_file_keys = data_files
         .iter()
@@ -152,7 +114,7 @@ pub(super) fn reject_existing_file_ids(
         .collect::<Vec<_>>();
     let delete_file_keys = delete_files
         .iter()
-        .map(|row| delete_file_key(catalog, row.row().delete_file_id))
+        .map(|row| delete_file_key(catalog, row.delete_file_id))
         .collect::<Vec<_>>();
     let existing = kv.fetch_transaction_values(
         trx,
@@ -176,7 +138,7 @@ pub(super) fn reject_existing_file_ids(
         if existing.is_some() {
             return Err(CatalogError::InvalidMutation(format!(
                 "conflict committing data mutation: delete file id {} already exists",
-                row.row().delete_file_id.0
+                row.delete_file_id.0
             )));
         }
     }
@@ -245,12 +207,12 @@ pub(super) fn reject_allocated_table_row_id_reuse_in_transaction(
 }
 
 pub(super) struct DataFileTargetValidation<'a> {
-    pub(super) recovery_id: Option<CommitAttemptId>,
     pub(super) read_order: Option<crate::CatalogOrderId>,
     pub(super) data_file_context: &'a MutationDataFileContext,
     pub(super) proposed_data_files: &'a [DataFileRow],
     pub(super) append_partitions: &'a [FdbAppendPartitionExpectation],
-    pub(super) delete_files: &'a [DeleteFileMaterialization],
+    pub(super) delete_files: &'a [DeleteFileRow],
+    pub(super) inline_file_deletions: &'a [InlineFileDeletionRow],
     pub(super) dropped_data_file_ids: &'a [DataFileId],
 }
 
@@ -259,14 +221,14 @@ pub(super) fn reject_stale_data_file_targets_in_transaction(
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
     input: DataFileTargetValidation<'_>,
-) -> CatalogResult<bool> {
+) -> CatalogResult<()> {
     let DataFileTargetValidation {
-        recovery_id,
         read_order,
         data_file_context,
         proposed_data_files,
         append_partitions,
         delete_files,
+        inline_file_deletions,
         dropped_data_file_ids,
     } = input;
     let proposed_ids = proposed_data_files
@@ -275,7 +237,8 @@ pub(super) fn reject_stale_data_file_targets_in_transaction(
         .collect::<BTreeSet<_>>();
     let target_ids = delete_files
         .iter()
-        .map(DeleteFileMaterialization::data_file_id)
+        .map(|row| row.data_file_id)
+        .chain(inline_file_deletions.iter().map(|row| row.data_file_id))
         .chain(dropped_data_file_ids.iter().copied())
         .filter(|data_file_id| !proposed_ids.contains(data_file_id))
         .collect::<BTreeSet<_>>();
@@ -290,7 +253,7 @@ pub(super) fn reject_stale_data_file_targets_in_transaction(
         .map(|_| {
             delete_files
                 .iter()
-                .map(DeleteFileMaterialization::data_file_id)
+                .map(|row| row.data_file_id)
                 .filter(|data_file_id| target_ids.contains(data_file_id))
                 .collect::<BTreeSet<_>>()
         })
@@ -304,50 +267,27 @@ pub(super) fn reject_stale_data_file_targets_in_transaction(
         .iter()
         .map(|row| row.table_id)
         .collect::<BTreeSet<_>>();
-    let mut first_read_keys = recovery_id
-        .map(|recovery_id| vec![commit_attempt_key(catalog, recovery_id)])
-        .unwrap_or_default();
-    first_read_keys.extend(
-        active_targets
-            .iter()
-            .map(|row| current_data_file_key(catalog, row.table_id, row.data_file_id)),
-    );
-    first_read_keys.extend(
-        delete_target_ids
-            .iter()
-            .map(|data_file_id| current_delete_file_key(catalog, *data_file_id)),
-    );
-    first_read_keys.extend(
-        proposed_table_ids
-            .iter()
-            .map(|table_id| current_table_row_key(catalog, *table_id)),
-    );
-    let first_read_values = kv.fetch_transaction_values(trx, &first_read_keys)?;
-    let recovery_value_count = usize::from(recovery_id.is_some());
-    let recovery_value = if recovery_value_count == 1 {
-        first_read_values.first()
-    } else {
-        None
-    };
-    if let Some(Some(value)) = recovery_value {
-        CommitAttemptRow::decode(value)?;
-        return Ok(true);
-    }
-    let current_data_file_end = recovery_value_count.saturating_add(active_targets.len());
-    let current_data_files = &first_read_values[recovery_value_count..current_data_file_end];
-    for (row, current) in active_targets.iter().zip(current_data_files) {
-        if current.is_none() {
+    for row in &active_targets {
+        if row.validity.end_order.is_some() {
             return Err(CatalogError::InvalidMutation(format!(
                 "conflict committing data mutation: data file {} is no longer current",
                 row.data_file_id.0
             )));
         }
     }
-    let current_delete_file_end = current_data_file_end.saturating_add(delete_target_ids.len());
-    for (table_id, current) in proposed_table_ids
+    let mut first_read_keys = delete_target_ids
         .iter()
-        .zip(&first_read_values[current_delete_file_end..])
-    {
+        .map(|data_file_id| current_delete_file_key(catalog, *data_file_id))
+        .collect::<Vec<_>>();
+    first_read_keys.extend(
+        proposed_table_ids
+            .iter()
+            .map(|table_id| current_table_row_key(catalog, *table_id)),
+    );
+    let first_read_values = kv.fetch_transaction_values(trx, &first_read_keys)?;
+    let (current_delete_files, current_tables) =
+        first_read_values.split_at(delete_target_ids.len());
+    for (table_id, current) in proposed_table_ids.iter().zip(current_tables) {
         let Some(value) = current else {
             let message = if read_order.is_some() {
                 format!(
@@ -386,7 +326,7 @@ pub(super) fn reject_stale_data_file_targets_in_transaction(
                 }
                 continue;
             };
-            if !expectation.matches_current_table(&row) {
+            if !expectation.is_valid_for(&row, read_order) {
                 return Err(CatalogError::InvalidMutation(format!(
                     "conflict committing data mutation: table {} partition metadata is stale",
                     table_id.0
@@ -395,69 +335,28 @@ pub(super) fn reject_stale_data_file_targets_in_transaction(
         }
     }
     let Some(read_order) = read_order else {
-        return Ok(false);
+        return Ok(());
     };
-    let current_delete_files = &first_read_values[current_data_file_end..current_delete_file_end];
-    let mut legacy_delete_ids = Vec::new();
-    for (data_file_id, current) in delete_target_ids.iter().zip(current_delete_files) {
-        let Some(value) = current else {
-            continue;
-        };
-        match DeleteFileRow::decode(value) {
-            Ok(row) => reject_current_delete_file_after_read(*data_file_id, read_order, &row)?,
-            Err(_) if value.len() == 8 => {
-                legacy_delete_ids.push((
-                    *data_file_id,
-                    DeleteFileId(u64::from_be_bytes(value.as_slice().try_into().map_err(
-                        |_| {
-                            CatalogError::Decode(
-                                "current delete file pointer is truncated".to_owned(),
-                            )
-                        },
-                    )?)),
-                ));
-            }
-            Err(_) => {
-                return Err(CatalogError::Decode(format!(
-                    "current delete file pointer must be a row or 8-byte id, got {} bytes",
-                    value.len()
-                )));
-            }
-        }
-    }
-    if legacy_delete_ids.is_empty() {
-        return Ok(false);
-    }
-    let keys = legacy_delete_ids
+    let current_delete_files = delete_target_ids
         .iter()
-        .map(|(_, delete_file_id)| delete_file_key(catalog, *delete_file_id))
+        .zip(current_delete_files)
+        .filter_map(|(id, value)| value.as_ref().map(|value| (*id, value)))
         .collect::<Vec<_>>();
-    for ((data_file_id, _), value) in legacy_delete_ids
-        .iter()
-        .zip(kv.fetch_transaction_values(trx, &keys)?)
-    {
-        let Some(value) = value else {
-            return Err(CatalogError::NotFound("delete file"));
-        };
-        reject_current_delete_file_after_read(
-            *data_file_id,
-            read_order,
-            &DeleteFileRow::decode(&value)?,
-        )?;
+    let has_newer_snapshot =
+        crate::latest_snapshot(kv, catalog)?.is_some_and(|latest| latest.order > read_order);
+    if current_delete_files.is_empty() || !has_newer_snapshot {
+        return Ok(());
     }
-    Ok(false)
-}
-
-fn reject_current_delete_file_after_read(
-    data_file_id: DataFileId,
-    read_order: crate::CatalogOrderId,
-    delete_file: &DeleteFileRow,
-) -> CatalogResult<()> {
-    if delete_file.validity.begin_order > read_order {
-        return Err(CatalogError::InvalidMutation(format!(
-            "conflict committing data mutation: data file {} was deleted from after read snapshot",
-            data_file_id.0
-        )));
+    // Neither the begin nor the last delete of a delete file tells when it was
+    // written: a flush writes one for older deletes.
+    let written_after_read = delete_files_written_after(kv, catalog, read_order)?;
+    for (data_file_id, value) in current_delete_files {
+        if written_after_read.contains(&DeleteFileRow::decode(value)?.delete_file_id) {
+            return Err(CatalogError::InvalidMutation(format!(
+                "conflict committing data mutation: data file {} was deleted from after read snapshot",
+                data_file_id.0
+            )));
+        }
     }
     Ok(())
 }
@@ -497,58 +396,4 @@ pub(super) fn reject_duplicate_proposed_file_ids(
         }
     }
     Ok(())
-}
-
-pub(crate) fn recover_committed_mutation(
-    kv: &impl OrderedCatalogKv,
-    catalog: crate::CatalogId,
-    attempt_id: Option<CommitAttemptId>,
-) -> CatalogResult<Option<DataMutationCommit>> {
-    let Some(attempt_id) = attempt_id else {
-        return Ok(None);
-    };
-    crate::catalog_request_read_set::fetch_value(
-        kv,
-        catalog,
-        &commit_attempt_key(catalog, attempt_id),
-    )?
-    .map(|bytes| CommitAttemptRow::decode(&bytes).map(|_| DataMutationCommit::default()))
-    .transpose()
-}
-
-#[cfg(test)]
-pub(super) fn mutation_snapshot_sequence(
-    kv: &impl OrderedCatalogKv,
-    catalog: crate::CatalogId,
-    attempt_id: Option<CommitAttemptId>,
-) -> CatalogResult<crate::RawSnapshotSequence> {
-    let latest = latest_snapshot(kv, catalog)?;
-    mutation_snapshot_sequence_from_latest(latest.as_ref(), attempt_id)
-}
-
-pub(super) fn mutation_snapshot_sequence_from_latest(
-    latest: Option<&crate::SnapshotRow>,
-    attempt_id: Option<CommitAttemptId>,
-) -> CatalogResult<crate::RawSnapshotSequence> {
-    if let Some(attempt_id) = attempt_id {
-        let raw_sequence = u64::try_from(attempt_id.0).map_err(|_| {
-            CatalogError::InvalidMutation(format!(
-                "ducklake snapshot id {} is too large for aux catalog snapshots",
-                attempt_id.0
-            ))
-        })?;
-        let requested = crate::RawSnapshotSequence(raw_sequence);
-        return Ok(latest.map_or(requested, |snapshot| {
-            if requested >= snapshot.sequence {
-                requested
-            } else {
-                snapshot.sequence.next()
-            }
-        }));
-    }
-    Ok(
-        latest.map_or(crate::RawSnapshotSequence::initial(), |snapshot| {
-            snapshot.sequence.next()
-        }),
-    )
 }

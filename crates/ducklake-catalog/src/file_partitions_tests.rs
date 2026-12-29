@@ -3,9 +3,7 @@ mod tests {
     use std::{cell::Cell, collections::BTreeSet};
 
     use super::super::{
-        FilePartitionValueRow, encode_partition_lookup_value,
-        list_file_partition_values_for_data_files,
-        list_file_partition_values_for_data_files_and_keys, partition_lookup_key,
+        FilePartitionValueRow, list_file_partition_values_for_data_files,
         stage_file_partition_value,
     };
     use crate::{
@@ -16,121 +14,51 @@ mod tests {
     };
 
     #[test]
-    fn given_lookup_has_file_row_when_listing_exact_value_then_ignores_unmatched_current_files() {
+    fn given_partitioned_and_unpartitioned_files_when_listing_a_value_then_only_its_files_match() {
         let catalog = CatalogId(1);
         let table = TableId(7);
         let mut kv = FakeOrderedCatalogKv::new();
-        let [matched, unmatched] = commit_append_data_files(
+        let files = commit_append_data_files(
             &mut kv,
             catalog,
-            vec![
-                data_file(DataFileId(11), table),
-                data_file(DataFileId(12), table),
-            ],
-        )
-        .unwrap()
-        .try_into()
-        .unwrap();
-        register_file_partition_value(
-            &mut kv,
-            catalog,
-            FilePartitionValueRow::new(matched.data_file_id, table, PartitionKeyIndex(0), "eu"),
+            [11, 12, 13]
+                .map(|id| data_file(DataFileId(id), table))
+                .to_vec(),
         )
         .unwrap();
-        let mut corrupt_unmatched = KvBatch::new();
-        corrupt_unmatched.put(
-            crate::keys::current_data_file_key(catalog, table, unmatched.data_file_id),
-            b"not a data file row".to_vec(),
-        );
-        kv.commit(corrupt_unmatched).unwrap();
-
-        let rows = list_current_data_files_by_partition_value(
-            &kv,
-            catalog,
-            table,
-            PartitionKeyIndex(0),
-            "eu",
-        )
-        .unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![matched.data_file_id]
-        );
-    }
-
-    #[test]
-    fn given_lookup_value_contains_data_file_when_decoding_then_current_read_uses_lookup() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let data_file = data_file(DataFileId(11), table);
-        let partition =
-            FilePartitionValueRow::new(data_file.data_file_id, table, PartitionKeyIndex(0), "eu");
-        let mut kv = FakeOrderedCatalogKv::new();
-        let mut batch = KvBatch::new();
-        stage_file_partition_value(&mut batch, catalog, &partition, &data_file);
-        kv.commit(batch).unwrap();
-
-        let lookup_value = kv
-            .get(&partition_lookup_key(catalog, &partition))
-            .expect("partition lookup value exists");
-        assert_eq!(
-            lookup_value,
-            encode_partition_lookup_value(&partition, &data_file)
-        );
-
-        let rows = list_current_data_files_by_partition_value(
-            &kv,
-            catalog,
-            table,
-            PartitionKeyIndex(0),
-            "eu",
-        )
-        .unwrap();
-
-        assert_eq!(
-            rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-            vec![data_file.data_file_id]
-        );
-    }
-
-    #[cfg(feature = "foundationdb")]
-    #[test]
-    fn given_lookup_values_for_partition_key_when_listing_key_values_then_returns_all_values() {
-        let catalog = CatalogId(1);
-        let table = TableId(7);
-        let mut kv = FakeOrderedCatalogKv::new();
-        for (data_file_id, partition_key_index, partition_value) in [
-            (DataFileId(11), PartitionKeyIndex(0), "apac"),
-            (DataFileId(12), PartitionKeyIndex(0), "eu"),
-            (DataFileId(13), PartitionKeyIndex(1), "1"),
-        ] {
-            let data_file = data_file(data_file_id, table);
-            let partition = FilePartitionValueRow::new(
-                data_file_id,
-                table,
-                partition_key_index,
-                partition_value,
-            );
-            let mut batch = KvBatch::new();
-            stage_file_partition_value(&mut batch, catalog, &partition, &data_file);
-            kv.commit(batch).unwrap();
+        for (file, value) in files.iter().zip(["eu", "us"]) {
+            register_file_partition_value(
+                &mut kv,
+                catalog,
+                FilePartitionValueRow::new(file.data_file_id, table, PartitionKeyIndex(0), value),
+            )
+            .unwrap();
         }
 
-        let rows = super::super::list_partition_lookup_values_for_key(
+        let matched = list_current_data_files_by_partition_value(
             &kv,
             catalog,
             table,
             PartitionKeyIndex(0),
+            "eu",
+        )
+        .unwrap();
+        let scanned = super::super::list_current_data_files_for_partition_scan(
+            &kv,
+            catalog,
+            table,
+            PartitionKeyIndex(0),
+            "eu",
         )
         .unwrap();
 
-        assert_eq!(
+        let ids = |rows: &[DataFileRow]| {
             rows.iter()
-                .map(|row| row.partition_value.as_str())
-                .collect::<Vec<_>>(),
-            vec!["apac", "eu"]
-        );
+                .map(|row| row.data_file_id.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&matched), [11]);
+        assert_eq!(ids(&scanned), [11, 13]);
     }
 
     #[test]
@@ -140,11 +68,10 @@ mod tests {
         let data_file_ids = [DataFileId(11), DataFileId(12)];
         let mut inner = FakeOrderedCatalogKv::new();
         for data_file_id in data_file_ids {
-            let data_file = data_file(data_file_id, table);
             let partition =
                 FilePartitionValueRow::new(data_file_id, table, PartitionKeyIndex(0), "eu");
             let mut batch = KvBatch::new();
-            stage_file_partition_value(&mut batch, catalog, &partition, &data_file);
+            stage_file_partition_value(&mut batch, catalog, &partition);
             inner.commit(batch).unwrap();
         }
         let kv = PartitionValueScanCountingKv::new(inner, catalog);
@@ -168,11 +95,10 @@ mod tests {
         let data_file_ids = [DataFileId(11), DataFileId(10_000)];
         let mut inner = FakeOrderedCatalogKv::new();
         for data_file_id in data_file_ids {
-            let data_file = data_file(data_file_id, table);
             let partition =
                 FilePartitionValueRow::new(data_file_id, table, PartitionKeyIndex(0), "eu");
             let mut batch = KvBatch::new();
-            stage_file_partition_value(&mut batch, catalog, &partition, &data_file);
+            stage_file_partition_value(&mut batch, catalog, &partition);
             inner.commit(batch).unwrap();
         }
         let kv = PartitionValueScanCountingKv::new(inner, catalog);
@@ -204,38 +130,6 @@ mod tests {
             &BTreeSet::from([DataFileId(11), DataFileId(10_000)]),
         );
         assert!(matches!(result, Err(crate::CatalogError::Decode(_))));
-    }
-
-    #[test]
-    fn given_sparse_partition_file_set_and_known_keys_when_loaded_then_uses_one_exact_batch() {
-        let catalog = CatalogId(126);
-        let table = TableId(7);
-        let data_file_ids = [DataFileId(11), DataFileId(10_000)];
-        let mut inner = FakeOrderedCatalogKv::new();
-        for data_file_id in data_file_ids {
-            let data_file = data_file(data_file_id, table);
-            let partition =
-                FilePartitionValueRow::new(data_file_id, table, PartitionKeyIndex(0), "eu");
-            let mut batch = KvBatch::new();
-            stage_file_partition_value(&mut batch, catalog, &partition, &data_file);
-            inner.commit(batch).unwrap();
-        }
-        let kv = PartitionValueScanCountingKv::new(inner, catalog);
-        let data_file_ids = data_file_ids.into_iter().collect();
-        let partition_key_indices = [PartitionKeyIndex(0)].into_iter().collect();
-
-        let rows = list_file_partition_values_for_data_files_and_keys(
-            &kv,
-            catalog,
-            &data_file_ids,
-            &partition_key_indices,
-        )
-        .unwrap();
-
-        assert_eq!(rows.len(), 2);
-        assert_eq!(kv.file_partition_value_batch_gets(), 1);
-        assert_eq!(kv.file_partition_value_prefix_scans(), 0);
-        assert_eq!(kv.file_partition_value_range_scans(), 0);
     }
 
     #[test]
@@ -271,7 +165,6 @@ mod tests {
         catalog: CatalogId,
         file_partition_value_prefix_scans: Cell<usize>,
         file_partition_value_range_scans: Cell<usize>,
-        file_partition_value_batch_gets: Cell<usize>,
         file_partition_value_prefix_batches: Cell<usize>,
     }
 
@@ -282,7 +175,6 @@ mod tests {
                 catalog,
                 file_partition_value_prefix_scans: Cell::new(0),
                 file_partition_value_range_scans: Cell::new(0),
-                file_partition_value_batch_gets: Cell::new(0),
                 file_partition_value_prefix_batches: Cell::new(0),
             }
         }
@@ -294,10 +186,6 @@ mod tests {
         fn file_partition_value_range_scans(&self) -> usize {
             self.file_partition_value_range_scans.get()
         }
-
-        fn file_partition_value_batch_gets(&self) -> usize {
-            self.file_partition_value_batch_gets.get()
-        }
     }
 
     impl OrderedCatalogKv for PartitionValueScanCountingKv {
@@ -306,15 +194,6 @@ mod tests {
         }
 
         fn batch_get(&self, keys: &[Vec<u8>]) -> crate::CatalogResult<Vec<Option<Vec<u8>>>> {
-            if keys.iter().any(|key| {
-                key.starts_with(&crate::keys::family_prefix(
-                    self.catalog,
-                    crate::keys::KeyFamily::FilePartitionValue,
-                ))
-            }) {
-                self.file_partition_value_batch_gets
-                    .set(self.file_partition_value_batch_gets.get().saturating_add(1));
-            }
             OrderedCatalogKv::batch_get(&self.inner, keys)
         }
 

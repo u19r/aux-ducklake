@@ -10,19 +10,18 @@ use crate::{
     FoundationDbErrorClass, RangeDirection, SnapshotRow, ValidityWindow,
     conflict::commit_attempt_key,
     conflict_watermarks::stage_fdb_conflict_watermarks_initialized,
-    fdb_data_mutation_staging::{
-        stage_data_file, stage_expired_data_file_after_partition_lookup_cleanup,
-        stage_partition_value_lookup_clears, stage_snapshot,
-    },
-    fdb_runtime::{classify_fdb_error, map_fdb_commit_error, map_fdb_error},
+    fdb_data_mutation_staging::{stage_data_file, stage_expired_data_file, stage_snapshot},
+    fdb_runtime::{classify_fdb_commit_error, map_fdb_commit_error, map_fdb_error},
     fdb_versionstamp::{
         committed_order, estimate_versionstamped_expire_bytes, incomplete_order,
         versionstamped_value,
     },
     keys::{
-        conflict_watermarks_initialized_key, data_file_key, file_partition_value_prefix,
+        conflict_watermarks_initialized_key, data_file_key, latest_snapshot_row_key,
         snapshot_prefix,
     },
+    runtime_metadata_ops::stored_table_stats::clear_table_stats,
+    store::decode_latest_snapshot_value,
 };
 
 pub(crate) const MAX_FDB_READ_RETRIES: usize = 8;
@@ -116,7 +115,18 @@ impl FdbOrderedCatalogKv {
             return Ok(AsyncCommitAttempt::Done(DataMutationCommit::default()));
         }
 
-        let latest = self.latest_snapshot_async(catalog).await?;
+        let trx = self.create_transaction()?;
+        // This read conflicts with every other commit, so two commits cannot
+        // publish the same snapshot id.
+        let latest = trx
+            .get(
+                &self.namespaced_key(&latest_snapshot_row_key(catalog)),
+                false,
+            )
+            .await
+            .map_err(map_fdb_error)?
+            .map(|value| decode_latest_snapshot_value(&value))
+            .transpose()?;
         let next_sequence = latest.map_or(crate::RawSnapshotSequence::initial(), |snapshot| {
             snapshot.sequence.next()
         });
@@ -126,7 +136,6 @@ impl FdbOrderedCatalogKv {
             row.validity = ValidityWindow::new(placeholder, None);
         }
 
-        let trx = self.create_transaction()?;
         if let Some(attempt_id) = attempt_id {
             let attempt = CommitAttemptRow::new(attempt_id, placeholder);
             trx.atomic_op(
@@ -141,6 +150,7 @@ impl FdbOrderedCatalogKv {
         stage_snapshot(self, &trx, catalog, &snapshot)?;
         for row in &data_files {
             stage_data_file(self, &trx, catalog, row)?;
+            clear_table_stats(self, &trx, catalog, row.table_id)?;
         }
 
         let versionstamp = trx.get_versionstamp();
@@ -215,16 +225,9 @@ impl FdbOrderedCatalogKv {
             )));
         }
 
-        let partition_values = self
-            .scan_prefix_async(
-                &file_partition_value_prefix(catalog, data_file_id),
-                RangeDirection::Forward,
-                usize::MAX,
-            )
-            .await?;
         let trx = self.create_transaction()?;
-        stage_partition_value_lookup_clears(self, &trx, catalog, &partition_values)?;
-        stage_expired_data_file_after_partition_lookup_cleanup(self, &trx, catalog, &row)?;
+        stage_expired_data_file(self, &trx, catalog, &row)?;
+        clear_table_stats(self, &trx, catalog, row.table_id)?;
         let versionstamp = trx.get_versionstamp();
         if let Err(error) = trx.commit().await {
             if is_retryable_async_commit_error(&error) {
@@ -360,7 +363,7 @@ enum AsyncExpireAttempt {
 }
 
 fn is_retryable_async_commit_error(error: &foundationdb::TransactionCommitError) -> bool {
-    let error_class = classify_fdb_error(**error);
+    let error_class = classify_fdb_commit_error(**error);
     match error_class {
         FoundationDbErrorClass::RetryableNotCommitted | FoundationDbErrorClass::Retryable => true,
         FoundationDbErrorClass::MaybeCommitted | FoundationDbErrorClass::NonRetryable => false,

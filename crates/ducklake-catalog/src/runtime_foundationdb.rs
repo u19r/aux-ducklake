@@ -3,46 +3,40 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     CatalogId, CatalogResult, RawSnapshotSequence, SchemaRow, SnapshotTimestampBound, TableId,
-    TableRow,
-    runtime_catalog_snapshot::CatalogSnapshotIdKind,
-    runtime_change_feed::ChangeFeedPayload,
-    runtime_cleanup::OldFilesCleanupRequest,
-    runtime_data_mutation_ops::RuntimeDataMutation,
-    runtime_file_listing::{
-        CurrentPartitionFilesBatchPayload, CurrentPartitionFilesPayload,
-        CurrentPartitionPruneFilesPayload, ListDataFilesAtPayload, PartitionFilesAtBatchPayload,
-        PartitionFilesAtPayload, PartitionPruneFilesAtPayload,
-    },
-    runtime_protocol::RuntimePayload,
-    runtime_snapshots::ListSnapshotsPayload,
+    TableRow, runtime_catalog_snapshot::CatalogSnapshotIdKind,
+    runtime_change_feed::ChangeFeedPayload, runtime_cleanup::OldFilesCleanupRequest,
+    runtime_data_mutation_ops::RuntimeDataMutation, runtime_file_listing::ListDataFilesAtPayload,
+    runtime_protocol::RuntimePayload, runtime_snapshots::ListSnapshotsPayload,
 };
 #[cfg(feature = "foundationdb")]
 use crate::{
     DataFileId, DataFileRow, DeleteFileRow, DuckLakeSnapshotId, FdbOrderedCatalogKv,
     FilePartitionValueRow,
-    fdb_tables::{current_table_name_value_id, table_metadata_recovery_attempt_id},
-    keys::{current_table_name_key, data_file_key},
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest, FdbCommitUnit, ProposedSequence},
+    fdb_data_mutations::{
+        FdbAppendPartitionExpectation, FdbMutationPlan, FdbMutationReadContext, StagedDataMutation,
+        stage_data_mutation,
+    },
+    fdb_tables::table_metadata_recovery_attempt_id,
+    keys::data_file_key,
     kv::OrderedCatalogKv,
-    latest_snapshot, list_schemas_at, list_tables_at, load_commit_attempt,
+    latest_snapshot,
     runtime_catalog_snapshot::{
         catalog_snapshot_payload_with_kind, conflict_snapshot_payload, public_snapshot_payload,
         snapshot_payload,
     },
     runtime_change_feed::{data_file_changes_payload, table_deletions_payload},
     runtime_cleanup::{known_files_cleanup_payload, old_files_cleanup_payload},
-    runtime_file_listing::{
-        foundationdb_current_partition_files_batch_payload,
-        foundationdb_current_partition_files_payload,
-        foundationdb_current_partition_prune_files_payload, foundationdb_data_files_at_payload,
-        foundationdb_partition_files_at_batch_payload, foundationdb_partition_files_at_payload,
-        foundationdb_partition_prune_files_at_payload,
-    },
-    runtime_snapshots::{
-        list_snapshots_payload, snapshot_by_public_sequence, snapshot_changes_after_payload,
-    },
+    runtime_file_listing::foundationdb_data_files_at_payload,
+    runtime_snapshots::list_snapshots_payload,
     runtime_trace::RuntimeSpan,
     snapshot_by_timestamp,
-    table_store::{load_current_table_row, load_current_table_rows},
+    table_store::load_current_table_rows,
+};
+#[cfg(feature = "foundationdb")]
+use crate::{
+    inline_data::{inline_live_rows_key, live_blocks_of},
+    keys::inline_next_row_id_key,
 };
 
 #[cfg(feature = "foundationdb")]
@@ -110,84 +104,12 @@ pub(crate) fn runtime_list_foundationdb_snapshots(
 }
 
 #[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_snapshot_changes_after(
-    catalog: CatalogId,
-    base_snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Vec<u8>> {
-    let kv = open_foundationdb_catalog()?;
-    snapshot_changes_after_payload(&kv, catalog, base_snapshot_id)
-}
-
-#[cfg(feature = "foundationdb")]
 pub(crate) fn runtime_list_foundationdb_data_files_at(
     catalog: CatalogId,
     payload: ListDataFilesAtPayload,
 ) -> CatalogResult<RuntimePayload> {
     let kv = open_foundationdb_catalog()?;
     foundationdb_data_files_at_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_current_partition_files(
-    catalog: CatalogId,
-    payload: CurrentPartitionFilesPayload,
-) -> CatalogResult<RuntimePayload> {
-    let kv = open_foundationdb_catalog()?;
-    foundationdb_current_partition_files_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_current_partition_files_batch(
-    catalog: CatalogId,
-    payload: CurrentPartitionFilesBatchPayload,
-) -> CatalogResult<RuntimePayload> {
-    let kv = open_foundationdb_catalog()?;
-    foundationdb_current_partition_files_batch_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_current_partition_prune_files(
-    catalog: CatalogId,
-    payload: CurrentPartitionPruneFilesPayload,
-) -> CatalogResult<RuntimePayload> {
-    let kv = open_foundationdb_catalog()?;
-    foundationdb_current_partition_prune_files_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_partition_files_at(
-    catalog: CatalogId,
-    payload: PartitionFilesAtPayload,
-) -> CatalogResult<RuntimePayload> {
-    let kv = open_foundationdb_catalog()?;
-    foundationdb_partition_files_at_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_partition_files_at_batch(
-    catalog: CatalogId,
-    payload: PartitionFilesAtBatchPayload,
-) -> CatalogResult<RuntimePayload> {
-    let kv = open_foundationdb_catalog()?;
-    foundationdb_partition_files_at_batch_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_partition_prune_files_at(
-    catalog: CatalogId,
-    payload: PartitionPruneFilesAtPayload,
-) -> CatalogResult<RuntimePayload> {
-    let kv = open_foundationdb_catalog()?;
-    foundationdb_partition_prune_files_at_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_list_foundationdb_removed_data_files_after(
-    catalog: CatalogId,
-    snapshot_id: u64,
-) -> CatalogResult<Vec<u8>> {
-    let kv = open_foundationdb_catalog()?;
-    crate::runtime_file_ops::removed_data_files_after_payload(&kv, catalog, snapshot_id)
 }
 
 #[cfg(feature = "foundationdb")]
@@ -256,41 +178,7 @@ pub(crate) fn runtime_foundationdb_create_schemas(
     commit_raw_snapshot: Option<RawSnapshotSequence>,
 ) -> CatalogResult<Vec<SchemaRow>> {
     let kv = open_foundationdb_catalog()?;
-    reject_current_schema_create_conflicts(&kv, catalog, &schemas)?;
     kv.create_schemas_versionstamped(catalog, schemas, commit_raw_snapshot)
-}
-
-#[cfg(feature = "foundationdb")]
-fn reject_current_schema_create_conflicts(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    schemas: &[SchemaRow],
-) -> CatalogResult<()> {
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(());
-    };
-    let current = list_schemas_at(kv, catalog, latest.order)?;
-    for schema in schemas {
-        if current
-            .iter()
-            .any(|existing| existing.schema_id == schema.schema_id)
-        {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict creating schema {}: schema id {} already exists",
-                schema.name, schema.schema_id.0
-            )));
-        }
-        if current
-            .iter()
-            .any(|existing| existing.name.eq_ignore_ascii_case(&schema.name))
-        {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict creating schema {}: schema name already exists",
-                schema.name
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(feature = "foundationdb")]
@@ -299,32 +187,7 @@ pub(crate) fn runtime_foundationdb_drop_schemas(
     schema_ids: &[crate::SchemaId],
 ) -> CatalogResult<Vec<SchemaRow>> {
     let kv = open_foundationdb_catalog()?;
-    reject_current_schema_drop_conflicts(&kv, catalog, schema_ids)?;
     kv.drop_schemas_versionstamped(catalog, schema_ids)
-}
-
-#[cfg(feature = "foundationdb")]
-fn reject_current_schema_drop_conflicts(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    schema_ids: &[crate::SchemaId],
-) -> CatalogResult<()> {
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(());
-    };
-    let current_tables = list_tables_at(kv, catalog, latest.order)?;
-    for schema_id in schema_ids {
-        if current_tables
-            .iter()
-            .any(|table| table.schema_id == *schema_id)
-        {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict dropping schema {}: schema contains a table",
-                schema_id.0
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(feature = "foundationdb")]
@@ -334,253 +197,137 @@ pub(crate) fn runtime_foundationdb_create_tables(
     commit_raw_snapshot: Option<RawSnapshotSequence>,
 ) -> CatalogResult<Vec<TableRow>> {
     let kv = open_foundationdb_catalog()?;
-    let recovery_id = table_metadata_recovery_attempt_id(1, commit_raw_snapshot, &[], &tables);
-    if !is_committed_recovery_attempt(&kv, catalog, recovery_id)? {
-        reject_current_table_create_conflicts(&kv, catalog, &tables)?;
-    }
-    let commit_raw_snapshot = fresh_commit_raw_snapshot(&kv, catalog, commit_raw_snapshot)?;
+    let recovery_id = table_metadata_recovery_attempt_id(1, &[], &tables);
     kv.create_tables_versionstamped(catalog, tables, commit_raw_snapshot, None, recovery_id)
 }
 
+/// The inline-row changes that commit together with a data mutation.
 #[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_foundationdb_replace_tables(
-    catalog: CatalogId,
-    table_ids: Vec<TableId>,
-    tables: Vec<TableRow>,
-    commit_raw_snapshot: Option<RawSnapshotSequence>,
-) -> CatalogResult<Vec<TableRow>> {
-    let kv = open_foundationdb_catalog()?;
-    let recovery_id =
-        table_metadata_recovery_attempt_id(2, commit_raw_snapshot, &table_ids, &tables);
-    let commit_raw_snapshot = fresh_commit_raw_snapshot(&kv, catalog, commit_raw_snapshot)?;
-    kv.replace_tables_versionstamped_recoverable(
-        catalog,
-        &table_ids,
-        tables,
-        commit_raw_snapshot,
-        recovery_id,
-    )
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeInlineMutations {
+    pub(crate) rows: Vec<crate::runtime_inline_ops::RuntimeInlineRows>,
+    pub(crate) deletes: Vec<crate::runtime_inline_ops::RuntimeInlineDelete>,
 }
 
+/// The most blocks of inline rows that a commit reads before it needs them.
 #[cfg(feature = "foundationdb")]
-fn is_committed_recovery_attempt(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    recovery_id: Option<crate::CommitAttemptId>,
-) -> CatalogResult<bool> {
-    let Some(recovery_id) = recovery_id else {
-        return Ok(false);
-    };
-    Ok(load_commit_attempt(kv, catalog, recovery_id)?.is_some())
-}
+const MAX_KNOWN_INLINE_BLOCKS: usize = 256;
 
 #[cfg(feature = "foundationdb")]
-fn fresh_commit_raw_snapshot(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    proposed: Option<RawSnapshotSequence>,
-) -> CatalogResult<Option<RawSnapshotSequence>> {
-    let Some(proposed) = proposed else {
-        return Ok(None);
-    };
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(Some(proposed));
-    };
-    Ok(Some(if proposed > latest.sequence {
-        proposed
-    } else {
-        latest.sequence.next()
-    }))
-}
-
-#[cfg(feature = "foundationdb")]
-fn reject_current_table_create_conflicts(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    tables: &[TableRow],
-) -> CatalogResult<()> {
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(());
-    };
-    let mut requested_names = std::collections::BTreeSet::new();
-    let current_schemas = if tables
-        .iter()
-        .any(|table| table.schema_id != crate::SchemaId(0))
-    {
-        Some(list_schemas_at(kv, catalog, latest.order)?)
-    } else {
-        None
-    };
-    for table in tables {
-        if table.schema_id != crate::SchemaId(0) {
-            let schema_exists = current_schemas.as_ref().is_some_and(|schemas| {
-                schemas
-                    .iter()
-                    .any(|schema| schema.schema_id == table.schema_id)
-            });
-            if !schema_exists {
-                return Err(crate::CatalogError::InvalidMutation(format!(
-                    "conflict creating table {}: schema {} no longer exists",
-                    table.name, table.schema_id.0
-                )));
-            }
-        }
-        if load_current_table_row(kv, catalog, table.table_id)?.is_some() {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict creating table {}: table id {} already exists",
-                table.name, table.table_id.0
-            )));
-        }
-        let normalized_name = table.name.to_ascii_lowercase();
-        if !requested_names.insert((table.schema_id, normalized_name)) {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict creating table {}: table name already exists in schema {}",
-                table.name, table.schema_id.0
-            )));
-        }
-        if let Some(existing) = kv.get(&current_table_name_key(
-            catalog,
-            table.schema_id,
-            &table.name,
-        ))? {
-            let existing_table_id = current_table_name_value_id(&existing)?;
-            if existing_table_id != table.table_id {
-                return Err(crate::CatalogError::InvalidMutation(format!(
-                    "conflict creating table {}: table name already exists in schema {}",
-                    table.name, table.schema_id.0
-                )));
-            }
-        }
+impl RuntimeInlineMutations {
+    pub(crate) fn table_ids(&self) -> impl Iterator<Item = crate::TableId> {
+        self.rows
+            .iter()
+            .map(|rows| rows.table_id)
+            .chain(self.delete_targets().map(|target| target.table_id))
     }
-    Ok(())
+
+    fn delete_targets(
+        &self,
+    ) -> impl Iterator<Item = &crate::runtime_inline_ops::RuntimeInlineDeleteTarget> {
+        self.deletes.iter().flat_map(|delete| &delete.targets)
+    }
+
+    pub(crate) fn build_read_keys(&self, catalog: CatalogId) -> Vec<Vec<u8>> {
+        let mut keys = self
+            .rows
+            .iter()
+            .map(|rows| {
+                let schema_id = crate::SchemaId(rows.schema_version);
+                inline_next_row_id_key(catalog, rows.table_id, schema_id)
+            })
+            .collect::<Vec<_>>();
+        for target in self.delete_targets() {
+            let Ok(Some((table_id, schema_id))) =
+                crate::runtime_inline_ops::generated_inline_table_ids(&target.table_name)
+            else {
+                continue;
+            };
+            keys.push(inline_next_row_id_key(catalog, table_id, schema_id));
+            keys.extend(
+                live_blocks_of(target.row_ids.iter().copied())
+                    .into_iter()
+                    .take(MAX_KNOWN_INLINE_BLOCKS)
+                    .map(|block| inline_live_rows_key(catalog, table_id, schema_id, block)),
+            );
+        }
+        keys
+    }
 }
 
 #[cfg(feature = "foundationdb")]
 pub(crate) fn runtime_foundationdb_commit_data_mutation(
     catalog: CatalogId,
-    mut mutation: RuntimeDataMutation,
+    mutation: &RuntimeDataMutation,
 ) -> CatalogResult<(crate::DataMutationCommit, Vec<crate::TableId>)> {
     let kv = open_foundationdb_catalog()?;
-    if let Some(commit) = crate::fdb_data_mutations::recover_committed_mutation(
-        &kv,
+    let request = FdbCommitRequest {
         catalog,
-        mutation.recovery_attempt_id,
-    )? {
-        return Ok((
-            commit,
-            crate::runtime_data_mutation_ops::affected_table_ids(&mutation)?,
-        ));
-    }
-    crate::runtime_data_mutation_ops::resolve_data_file_visibility(&kv, catalog, &mut mutation)?;
-    crate::runtime_data_mutation_ops::complete_inline_flushes_from_materialized_files(
-        &kv,
-        catalog,
-        &mut mutation,
-    )?;
-    let validated = reject_stale_data_mutation(&kv, catalog, &mutation)?;
-    let affected_table_ids = crate::runtime_data_mutation_ops::affected_table_ids(&mutation)?;
-    let materialized_delete_files = mutation.materialized_delete_files();
-    let commit = kv.commit_data_mutation_versionstamped_with_inline_file_deletions_and_stats(
-        catalog,
-        crate::fdb_data_mutations::FdbMutationAttempt {
-            proposed_snapshot: mutation
+        sequence: ProposedSequence::from_attempt_id(
+            mutation
                 .proposed_commit_snapshot
                 .map(crate::runtime_snapshot_range::ProposedCommitSnapshot::commit_attempt_id),
-            recovery: mutation.recovery_attempt_id,
-        },
-        mutation.commit_metadata,
-        crate::FdbDataMutation {
-            data_files: mutation.data_files,
-            delete_files: materialized_delete_files,
-            inline_flushes: mutation.inline_flushes,
-            partition_values: mutation.partition_values,
-            inline_file_deletions: mutation.inline_file_deletions,
-            file_column_stats: mutation.file_column_stats,
-            dropped_data_file_ids: mutation.dropped_data_file_ids,
-        },
-        validated,
-    )?;
+            ProposedSequence::Exactly,
+        )?,
+        commit_metadata: mutation.commit_metadata.clone(),
+        recovery_id: mutation.recovery_attempt_id,
+        known_keys: Vec::new(),
+        known_ranges: Vec::new(),
+    };
+    let outcome = kv.commit_unit(&request, |unit| {
+        stage_runtime_data_mutation(unit, mutation.clone(), RuntimeInlineMutations::default())
+    })?;
+    let commit = match outcome {
+        FdbCommitOutcome::Committed { staged, order } => staged.into_commit(&kv, catalog, order),
+        FdbCommitOutcome::Unchanged(_) | FdbCommitOutcome::AlreadyCommitted(_) => {
+            crate::DataMutationCommit::default()
+        }
+    };
+    let affected_table_ids = crate::runtime_data_mutation_ops::affected_table_ids(mutation)?;
     Ok((commit, affected_table_ids))
 }
 
+/// Resolves and validates a data mutation and its inline rows at the unit's
+/// read version, then stages them.
 #[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_foundationdb_commit_data_and_inline_mutation(
-    catalog: CatalogId,
+pub(crate) fn stage_runtime_data_mutation(
+    unit: &FdbCommitUnit,
     mut mutation: RuntimeDataMutation,
-    inline_rows: Vec<crate::runtime_inline_ops::RuntimeInlineRows>,
-    inline_deletes: Vec<crate::runtime_inline_ops::RuntimeInlineDelete>,
-    commit_snapshot: Option<DuckLakeSnapshotId>,
-) -> CatalogResult<(crate::DataMutationCommit, Vec<crate::TableId>)> {
-    let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.Open");
-    let kv = open_foundationdb_catalog()?;
-    if let Some(commit) = crate::fdb_data_mutations::recover_committed_mutation(
-        &kv,
-        catalog,
-        mutation.recovery_attempt_id,
-    )? {
-        stage.finish(true);
-        return Ok((
-            commit,
-            crate::runtime_data_mutation_ops::affected_table_ids(&mutation)?,
-        ));
-    }
-    stage.finish(true);
+    inline: RuntimeInlineMutations,
+) -> CatalogResult<StagedDataMutation> {
+    let kv = &unit.kv;
+    let catalog = unit.catalog;
     let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.ResolveVisibility");
-    crate::runtime_data_mutation_ops::resolve_data_file_visibility(&kv, catalog, &mut mutation)?;
-    stage.finish(true);
-    let stage =
-        RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.CompleteInlineFlushes");
-    crate::runtime_data_mutation_ops::complete_inline_flushes_from_materialized_files(
-        &kv,
-        catalog,
-        &mut mutation,
-    )?;
+    crate::runtime_data_mutation_ops::resolve_data_file_visibility(kv, catalog, &mut mutation)?;
     stage.finish(true);
     let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.RejectStale");
-    let validated = reject_stale_data_mutation(&kv, catalog, &mutation)?;
-    stage.finish(true);
-    let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.AffectedTables");
-    let affected_table_ids = crate::runtime_data_mutation_ops::affected_table_ids(&mutation)?;
+    let read_context = reject_stale_data_mutation(kv, catalog, &mutation)?;
     stage.finish(true);
     let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.PrepareInline");
-    let (inline_tables, inline_payloads, inline_deletes) =
+    let inline_mutation =
         crate::runtime_foundationdb_inline::prepare_foundationdb_inline_mutations(
-            &kv,
+            kv,
             catalog,
-            inline_rows,
-            inline_deletes,
-            commit_snapshot,
+            inline.rows,
+            inline.deletes,
         )?;
     stage.finish(true);
-    let materialized_delete_files = mutation.materialized_delete_files();
-    let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.Commit");
-    let commit = kv.commit_data_and_inline_mutation_versionstamped(
-        catalog,
-        crate::fdb_data_mutations::FdbMutationAttempt {
-            proposed_snapshot: mutation
-                .proposed_commit_snapshot
-                .map(crate::runtime_snapshot_range::ProposedCommitSnapshot::commit_attempt_id),
-            recovery: mutation.recovery_attempt_id,
-        },
-        mutation.commit_metadata,
-        crate::FdbDataMutation {
-            data_files: mutation.data_files,
-            delete_files: materialized_delete_files,
-            inline_flushes: mutation.inline_flushes,
-            partition_values: mutation.partition_values,
-            inline_file_deletions: mutation.inline_file_deletions,
-            file_column_stats: mutation.file_column_stats,
-            dropped_data_file_ids: mutation.dropped_data_file_ids,
-        },
-        crate::fdb_data_mutations::FdbInlineMutation {
-            tables: inline_tables,
-            payloads: inline_payloads,
-            deletes: inline_deletes,
-        },
-        validated,
-    )?;
-    stage.finish(true);
-    Ok((commit, affected_table_ids))
+    stage_data_mutation(
+        unit,
+        FdbMutationPlan::for_mutation(
+            crate::FdbDataMutation {
+                data_files: mutation.data_files,
+                delete_files: mutation.delete_files,
+                inline_flushes: mutation.inline_flushes,
+                partition_values: mutation.partition_values,
+                inline_file_deletions: mutation.inline_file_deletions,
+                file_column_stats: mutation.file_column_stats,
+                dropped_data_file_ids: mutation.dropped_data_file_ids,
+            },
+            inline_mutation,
+            read_context,
+        ),
+    )
 }
 
 #[cfg(feature = "foundationdb")]
@@ -588,11 +335,11 @@ fn reject_stale_data_mutation(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     mutation: &RuntimeDataMutation,
-) -> CatalogResult<crate::fdb_data_mutations::FdbMutationReadContext> {
+) -> CatalogResult<FdbMutationReadContext> {
     let stage =
         RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.RejectStaleResolveSnapshot");
     let read_snapshot = if let Some(read_snapshot) = mutation.read_snapshot {
-        snapshot_by_public_sequence(kv, catalog, read_snapshot)?
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(read_snapshot.0))?
     } else if let Some(flush_snapshot) = mutation
         .inline_flushes
         .iter()
@@ -613,24 +360,20 @@ fn reject_stale_data_mutation(
     let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.RejectStaleLatest");
     let latest = latest_snapshot(kv, catalog)?;
     stage.finish(true);
-    let proposed_sequence = mutation
-        .proposed_commit_snapshot
-        .and_then(|snapshot| u64::try_from(snapshot.commit_attempt_id().0).ok())
-        .map(crate::RawSnapshotSequence);
-    if !mutation.inline_flushes.is_empty()
-        && latest.as_ref().is_some_and(|latest| {
-            latest.order > read_snapshot.order && Some(latest.sequence) != proposed_sequence
-        })
-    {
-        return Err(crate::CatalogError::InvalidMutation(
-            "conflict flushing inline data: catalog changed after read snapshot".to_owned(),
-        ));
+    for flush in &mutation.inline_flushes {
+        reject_flushed_rows_changed_after_read(kv, catalog, flush, read_snapshot.order)?;
     }
     let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.RejectStaleAppend");
     let append_partitions = append_partition_expectations(
         &mutation.data_files,
         &mutation.partition_values,
         &mutation.file_partition_sets,
+        &mutation.transaction_partition_specs,
+        &mutation
+            .inline_flushes
+            .iter()
+            .map(|flush| flush.table_id)
+            .collect(),
     );
     stage.finish(true);
     let stage = RuntimeSpan::enter("method.runtime_foundationdb_data_mutation.RejectStaleDeletes");
@@ -640,7 +383,7 @@ fn reject_stale_data_mutation(
         read_snapshot.order,
         latest.as_ref().map(|snapshot| snapshot.order),
         &mutation.data_files,
-        &mutation.materialized_delete_files(),
+        &mutation.delete_files,
         &mutation.dropped_data_file_ids,
     )?;
     stage.finish(true);
@@ -652,27 +395,86 @@ fn reject_stale_data_mutation(
     })
 }
 
+/// A flushed file holds the rows that were live at `read_order`. A row deleted
+/// since then would come back to life with the file, and a row that another
+/// flush moved since then would appear twice.
+#[cfg(feature = "foundationdb")]
+fn reject_flushed_rows_changed_after_read(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    flush: &crate::InlineTableFlush,
+    read_order: crate::CatalogOrderId,
+) -> CatalogResult<()> {
+    if !flush.flush_inline_data {
+        return Ok(());
+    }
+    let conflict = |change: &str| {
+        crate::CatalogError::InvalidMutation(format!(
+            "conflict flushing inline data: rows of table {} were {change} after read snapshot",
+            flush.table_id.0
+        ))
+    };
+    if crate::inline_change_feed::has_inline_row_deletion_after(
+        kv,
+        catalog,
+        flush.table_id,
+        flush.schema_id,
+        read_order,
+    )? {
+        return Err(conflict("deleted"));
+    }
+    if crate::inline_data::has_inline_flush_after(
+        kv,
+        catalog,
+        flush.table_id,
+        flush.schema_id,
+        read_order,
+    )? {
+        return Err(conflict("flushed"));
+    }
+    if crate::file_history::has_reclaimed_after(kv, catalog, flush.table_id, read_order)? {
+        return Err(conflict("moved and cleaned up"));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "foundationdb")]
 fn append_partition_expectations(
     data_files: &[DataFileRow],
     partition_values: &[FilePartitionValueRow],
     file_partition_sets: &[crate::runtime_data_mutation_ops::RuntimeFilePartitionSet],
-) -> Vec<crate::fdb_data_mutations::FdbAppendPartitionExpectation> {
+    transaction_partition_specs: &BTreeSet<(TableId, u64)>,
+    flushed_tables: &BTreeSet<TableId>,
+) -> Vec<FdbAppendPartitionExpectation> {
+    let partition_sets = file_partition_sets
+        .iter()
+        .map(|set| (set.data_file_id, set))
+        .collect::<BTreeMap<_, _>>();
+    let mut value_counts = BTreeMap::<DataFileId, usize>::new();
+    for value in partition_values {
+        *value_counts.entry(value.data_file_id).or_default() += 1;
+    }
     data_files
         .iter()
         .map(|data_file| {
-            let partition_set = file_partition_sets
-                .iter()
-                .find(|set| set.data_file_id == data_file.data_file_id);
-            crate::fdb_data_mutations::FdbAppendPartitionExpectation {
+            let partition_set = partition_sets.get(&data_file.data_file_id);
+            let set_in_transaction = match data_file.partition_id {
+                Some(id) => transaction_partition_specs.contains(&(data_file.table_id, id)),
+                None => transaction_partition_specs
+                    .iter()
+                    .any(|(table_id, _)| *table_id == data_file.table_id),
+            };
+            FdbAppendPartitionExpectation {
                 data_file_id: data_file.data_file_id,
                 table_id: data_file.table_id,
                 partition_table_id: partition_set.map(|set| set.table_id),
                 partition_id: partition_set.map(|set| set.partition_id),
-                value_count: partition_values
-                    .iter()
-                    .filter(|value| value.data_file_id == data_file.data_file_id)
-                    .count(),
+                value_count: value_counts
+                    .get(&data_file.data_file_id)
+                    .copied()
+                    .unwrap_or_default(),
+                allows_other_specs: set_in_transaction
+                    || flushed_tables.contains(&data_file.table_id),
             }
         })
         .collect()
@@ -879,62 +681,6 @@ pub(crate) fn runtime_list_foundationdb_data_files_at(
 }
 
 #[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_current_partition_files(
-    _catalog: CatalogId,
-    _payload: CurrentPartitionFilesPayload,
-) -> CatalogResult<RuntimePayload> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_current_partition_files_batch(
-    _catalog: CatalogId,
-    _payload: CurrentPartitionFilesBatchPayload,
-) -> CatalogResult<RuntimePayload> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_current_partition_prune_files(
-    _catalog: CatalogId,
-    _payload: CurrentPartitionPruneFilesPayload,
-) -> CatalogResult<RuntimePayload> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_partition_files_at(
-    _catalog: CatalogId,
-    _payload: PartitionFilesAtPayload,
-) -> CatalogResult<RuntimePayload> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_partition_files_at_batch(
-    _catalog: CatalogId,
-    _payload: PartitionFilesAtBatchPayload,
-) -> CatalogResult<RuntimePayload> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_partition_prune_files_at(
-    _catalog: CatalogId,
-    _payload: PartitionPruneFilesAtPayload,
-) -> CatalogResult<RuntimePayload> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_list_foundationdb_removed_data_files_after(
-    _catalog: CatalogId,
-    _snapshot_id: u64,
-) -> CatalogResult<Vec<u8>> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
 pub(crate) fn runtime_list_foundationdb_data_file_changes(
     _catalog: CatalogId,
     _payload: ChangeFeedPayload,
@@ -1010,30 +756,9 @@ pub(crate) fn runtime_foundationdb_create_tables(
 }
 
 #[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_foundationdb_replace_tables(
-    _catalog: CatalogId,
-    _table_ids: Vec<TableId>,
-    _tables: Vec<TableRow>,
-    _commit_raw_snapshot: Option<RawSnapshotSequence>,
-) -> CatalogResult<Vec<TableRow>> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
 pub(crate) fn runtime_foundationdb_commit_data_mutation(
     _catalog: CatalogId,
-    _mutation: RuntimeDataMutation,
-) -> CatalogResult<(crate::DataMutationCommit, Vec<crate::TableId>)> {
-    foundationdb_runtime_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_foundationdb_commit_data_and_inline_mutation(
-    _catalog: CatalogId,
-    _mutation: RuntimeDataMutation,
-    _inline_rows: Vec<crate::runtime_inline_ops::RuntimeInlineRows>,
-    _inline_deletes: Vec<crate::runtime_inline_ops::RuntimeInlineDelete>,
-    _commit_snapshot: Option<crate::DuckLakeSnapshotId>,
+    _mutation: &RuntimeDataMutation,
 ) -> CatalogResult<(crate::DataMutationCommit, Vec<crate::TableId>)> {
     foundationdb_runtime_error()
 }

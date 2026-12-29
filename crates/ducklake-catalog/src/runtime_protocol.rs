@@ -1,17 +1,12 @@
 mod payload;
 pub(crate) use payload::RuntimePayload;
 mod request;
-use std::fmt::Write;
-
 pub(crate) use request::RuntimeRequestRef;
-use sha2::{Digest, Sha256};
 
 use crate::{CatalogError, CatalogId, CatalogResult};
 
-pub const RUNTIME_PROTOCOL_VERSION: u16 = 2;
+pub const RUNTIME_PROTOCOL_VERSION: u16 = 3;
 pub const MAX_RUNTIME_REQUEST_BYTES: usize = 6 * 1024 * 1024;
-pub const MAX_RUNTIME_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_RUNTIME_PAGE_PAYLOAD_BYTES: usize = 512 * 1024;
 pub const MAX_RUNTIME_PAYLOAD_BYTES: usize = MAX_RUNTIME_REQUEST_BYTES - 16 * 1024;
 pub const MAX_RUNTIME_OPERATION_BYTES: usize = 64;
 pub const MAX_RUNTIME_REQUEST_ID_BYTES: usize = 64;
@@ -49,8 +44,6 @@ pub struct RuntimeRequest {
     pub payload: Vec<u8>,
     pub read_context_id: Option<u64>,
     pub snapshot_fence: Option<crate::SnapshotFence>,
-    pub page_offset: usize,
-    pub page_etag: Option<String>,
 }
 
 impl RuntimeRequest {
@@ -68,8 +61,6 @@ impl RuntimeRequest {
             payload,
             read_context_id: None,
             snapshot_fence: None,
-            page_offset: 0,
-            page_etag: None,
         };
         request.validate()?;
         Ok(request)
@@ -77,13 +68,6 @@ impl RuntimeRequest {
 
     pub fn with_catalog_id(mut self, catalog_id: CatalogId) -> CatalogResult<Self> {
         self.catalog_id = catalog_id;
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub fn with_page(mut self, offset: usize, etag: impl Into<String>) -> CatalogResult<Self> {
-        self.page_offset = offset;
-        self.page_etag = Some(etag.into());
         self.validate()?;
         Ok(self)
     }
@@ -104,12 +88,6 @@ impl RuntimeRequest {
             self.operation,
             self.payload.len()
         );
-        if let Some(etag) = &self.page_etag {
-            header.push_str(&format!(
-                "page_offset={}\npage_etag={}\n",
-                self.page_offset, etag
-            ));
-        }
         if let Some(read_context_id) = self.read_context_id {
             header.push_str(&format!("read_context_id={read_context_id}\n"));
         }
@@ -138,8 +116,6 @@ pub struct RuntimeResponse<P = Vec<u8>> {
     pub request_id: String,
     pub status: RuntimeResponseStatus,
     pub payload: P,
-    pub next_page_offset: Option<usize>,
-    pub page_etag: Option<String>,
 }
 
 impl<P: AsRef<[u8]>> RuntimeResponse<P> {
@@ -148,8 +124,6 @@ impl<P: AsRef<[u8]>> RuntimeResponse<P> {
             request_id: request_id.into(),
             status: RuntimeResponseStatus::Ok,
             payload,
-            next_page_offset: None,
-            page_etag: None,
         };
         response.validate()?;
         Ok(response)
@@ -160,8 +134,6 @@ impl<P: AsRef<[u8]>> RuntimeResponse<P> {
             request_id: request_id.into(),
             status: RuntimeResponseStatus::Error,
             payload,
-            next_page_offset: None,
-            page_etag: None,
         };
         response.validate()?;
         Ok(response)
@@ -175,14 +147,10 @@ impl<P: AsRef<[u8]>> RuntimeResponse<P> {
             self.status.as_str(),
             self.payload.as_ref().len()
         );
-        if let (Some(offset), Some(etag)) = (self.next_page_offset, &self.page_etag) {
-            header.push_str(&format!("next_page_offset={offset}\npage_etag={etag}\n"));
-        }
         header.push('\n');
         let mut out = Vec::with_capacity(header.len().saturating_add(self.payload.as_ref().len()));
         out.extend_from_slice(header.as_bytes());
         out.extend_from_slice(self.payload.as_ref());
-        validate_frame_size(out.len(), MAX_RUNTIME_RESPONSE_BYTES, "runtime response")?;
         Ok(out)
     }
 
@@ -191,34 +159,17 @@ impl<P: AsRef<[u8]>> RuntimeResponse<P> {
             &self.request_id,
             MAX_RUNTIME_REQUEST_ID_BYTES,
             "runtime request_id",
-        )?;
-        validate_frame_size(
-            self.payload.as_ref().len(),
-            MAX_RUNTIME_RESPONSE_BYTES,
-            "runtime response payload",
-        )?;
-        match (self.next_page_offset, &self.page_etag) {
-            (None, None) => Ok(()),
-            (Some(offset), Some(etag)) if offset > 0 => {
-                validate_hex_token(etag, "runtime page_etag")
-            }
-            _ => Err(CatalogError::Decode(
-                "runtime paged response requires next_page_offset and page_etag".to_owned(),
-            )),
-        }
+        )
     }
 }
 
 impl RuntimeResponse {
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        validate_frame_size(bytes.len(), MAX_RUNTIME_RESPONSE_BYTES, "runtime response")?;
         let (header, payload) = split_frame(bytes)?;
         let mut version = None;
         let mut request_id = None;
         let mut status = None;
         let mut payload_len = None;
-        let mut next_page_offset = None;
-        let mut page_etag = None;
         for (index, line) in header.lines().enumerate() {
             if index == 0 {
                 version = Some(parse_magic(line)?);
@@ -229,10 +180,6 @@ impl RuntimeResponse {
                 "request_id" => request_id = Some(value.to_owned()),
                 "status" => status = Some(RuntimeResponseStatus::parse(value)?),
                 "payload_len" => payload_len = Some(parse_usize(value, "payload_len")?),
-                "next_page_offset" => {
-                    next_page_offset = Some(parse_usize(value, "next_page_offset")?)
-                }
-                "page_etag" => page_etag = Some(value.to_owned()),
                 _ => {
                     return Err(CatalogError::Decode(format!(
                         "unknown runtime response header {key}"
@@ -246,59 +193,10 @@ impl RuntimeResponse {
             request_id: required_header(request_id, "request_id")?,
             status: required_header(status, "status")?,
             payload: payload.to_vec(),
-            next_page_offset,
-            page_etag,
         };
         response.validate()?;
         Ok(response)
     }
-}
-
-pub(crate) fn paged_runtime_response<P: AsRef<[u8]> + From<Vec<u8>>>(
-    request_id: String,
-    payload: P,
-    page_offset: usize,
-    requested_etag: Option<&str>,
-) -> CatalogResult<RuntimeResponse<P>> {
-    if page_offset == 0
-        && payload.as_ref().len() <= MAX_RUNTIME_PAGE_PAYLOAD_BYTES
-        && requested_etag.is_none()
-    {
-        return RuntimeResponse::ok(request_id, payload);
-    }
-    let page_etag = runtime_payload_etag(payload.as_ref());
-    if requested_etag.is_some_and(|requested| requested != page_etag) {
-        return Err(CatalogError::InvalidMutation(
-            "conflict: runtime response changed during pagination".to_owned(),
-        ));
-    }
-    if page_offset > payload.as_ref().len() {
-        return Err(CatalogError::Decode(format!(
-            "runtime page offset {page_offset} exceeds payload length {}",
-            payload.as_ref().len()
-        )));
-    }
-    let page_end = page_offset
-        .saturating_add(MAX_RUNTIME_PAGE_PAYLOAD_BYTES)
-        .min(payload.as_ref().len());
-    let mut response = RuntimeResponse::ok(
-        request_id,
-        payload.as_ref()[page_offset..page_end].to_vec().into(),
-    )?;
-    if page_end < payload.as_ref().len() {
-        response.next_page_offset = Some(page_end);
-        response.page_etag = Some(page_etag);
-        response.validate()?;
-    }
-    Ok(response)
-}
-
-fn runtime_payload_etag(payload: &[u8]) -> String {
-    let mut etag = String::with_capacity(64);
-    for byte in Sha256::digest(payload) {
-        write!(etag, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    etag
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,15 +333,6 @@ fn validate_token(value: &str, limit: usize, label: &str) -> CatalogResult<()> {
     {
         return Err(CatalogError::InvalidMutation(format!(
             "{label} contains unsupported characters"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_hex_token(value: &str, label: &str) -> CatalogResult<()> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(CatalogError::Decode(format!(
-            "{label} must be a 64-character hexadecimal digest"
         )));
     }
     Ok(())

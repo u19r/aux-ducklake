@@ -1,31 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(not(test))]
-use std::sync::OnceLock;
 
 use super::{
-    inline_end_orders::{
-        InlineTableEndOrders, inline_chunk_visible_at, inline_table_all_end_orders,
-        inline_table_end_orders, inline_table_end_orders_at,
-    },
+    inline_end_orders::{inline_chunk_visible_at, inline_table_end_orders_at},
     inline_group_orders::assemble_inline_payload,
+    inline_payload_reads::{inline_payloads_between, orders_left_inline},
 };
-#[cfg(not(test))]
-use crate::CatalogCacheNamespace;
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 #[cfg(feature = "runtime-metrics")]
 use crate::runtime_metrics::record_runtime_method_elapsed;
 use crate::{
     CatalogError, CatalogId, CatalogResult, DuckLakeSnapshotId, KvBatch, MutableCatalogKv,
     OrderedCatalogKv, RangeDirection, SchemaId, SnapshotRow, TableId, TableRow, ValidityWindow,
     conflict_watermarks::{stage_max_catalog_id_watermark, stage_max_file_id_watermark},
-    ids::{CatalogOrderId, CatalogOrderKind, RawSnapshotSequence, incomplete_fdb_order},
-    inline_change_feed::{InlineRowChangeKind, stage_inline_row_changes_for_payload},
+    ids::{CatalogOrderId, CatalogOrderKind, RawSnapshotSequence},
+    inline_change_feed::stage_inline_insertion,
     inline_data::{
         INLINE_CHUNK_BYTES, chunk_bounds, chunk_count, decode_inline_end_order,
         encode_inline_end_order, validate_inline_table_rows_fit_fdb,
     },
-    keys::{InlineFlushWatermarkKey, KeyFamily, family_prefix, table_object_key},
+    keys::{InlineFlushWatermarkKey, KeyFamily, family_prefix, prefix_end, table_object_key},
     rows::{STORED_ORDER_LEN, decode_stored_order, encode_stored_order},
     runtime_metrics::RuntimeMetricStage,
     store::{
@@ -44,15 +36,12 @@ pub(super) fn record_inline_tables_stage(operation: &'static str, started: Runti
 #[inline]
 pub(super) fn record_inline_tables_stage(_operation: &'static str, _started: RuntimeMetricStage) {}
 
-fn incomplete_order() -> CatalogOrderId {
-    incomplete_fdb_order()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineTableChunkRow {
     pub table_id: TableId,
     pub schema_id: SchemaId,
     pub validity: ValidityWindow,
+    pub begin_sequence: RawSnapshotSequence,
     pub chunk_index: u32,
     pub chunk_count: u32,
     pub payload: Vec<u8>,
@@ -119,6 +108,7 @@ impl InlineTableChunkRow {
         table_id: TableId,
         schema_id: SchemaId,
         validity: ValidityWindow,
+        begin_sequence: RawSnapshotSequence,
         chunk_index: u32,
         chunk_count: u32,
         payload: Vec<u8>,
@@ -127,6 +117,7 @@ impl InlineTableChunkRow {
             table_id,
             schema_id,
             validity,
+            begin_sequence,
             chunk_index,
             chunk_count,
             payload,
@@ -136,12 +127,13 @@ impl InlineTableChunkRow {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out =
-            Vec::with_capacity(1 + 8 + 8 + STORED_ORDER_LEN * 2 + 10 + self.payload.len());
+            Vec::with_capacity(1 + 8 + 8 + STORED_ORDER_LEN * 2 + 22 + self.payload.len());
         out.push(Self::VERSION);
         out.extend_from_slice(&self.table_id.0.to_be_bytes());
         out.extend_from_slice(&self.schema_id.0.to_be_bytes());
         encode_stored_order(&mut out, self.validity.begin_order);
         encode_inline_end_order(&mut out, self.validity);
+        out.extend_from_slice(&self.begin_sequence.0.to_be_bytes());
         out.extend_from_slice(&self.chunk_index.to_be_bytes());
         out.extend_from_slice(&self.chunk_count.to_be_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
@@ -150,7 +142,8 @@ impl InlineTableChunkRow {
     }
 
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        const HEADER_LEN: usize = 1 + 8 + 8 + STORED_ORDER_LEN + 1 + STORED_ORDER_LEN + 4 + 4 + 4;
+        const HEADER_LEN: usize =
+            1 + 8 + 8 + STORED_ORDER_LEN + 1 + STORED_ORDER_LEN + 8 + 4 + 4 + 4;
         if bytes.len() < HEADER_LEN {
             return Err(CatalogError::Decode(format!(
                 "inline table chunk row is too short: {} bytes",
@@ -168,7 +161,8 @@ impl InlineTableChunkRow {
         let begin_start = schema_start + 8;
         let end_flag = begin_start + STORED_ORDER_LEN;
         let end_start = end_flag + 1;
-        let chunk_index_start = end_start + STORED_ORDER_LEN;
+        let sequence_start = end_start + STORED_ORDER_LEN;
+        let chunk_index_start = sequence_start + 8;
         let chunk_count_start = chunk_index_start + 4;
         let payload_len_start = chunk_count_start + 4;
         let payload_start = payload_len_start + 4;
@@ -196,8 +190,15 @@ impl InlineTableChunkRow {
             )),
             validity: ValidityWindow::new(
                 decode_stored_order(&bytes[begin_start..end_flag], "inline begin order")?,
-                decode_inline_end_order(bytes[end_flag], &bytes[end_start..chunk_index_start])?,
+                decode_inline_end_order(bytes[end_flag], &bytes[end_start..sequence_start])?,
             ),
+            begin_sequence: RawSnapshotSequence(u64::from_be_bytes(
+                bytes[sequence_start..chunk_index_start]
+                    .try_into()
+                    .map_err(|_| {
+                        CatalogError::Decode("inline begin sequence is truncated".to_owned())
+                    })?,
+            )),
             chunk_index: u32::from_be_bytes(
                 bytes[chunk_index_start..chunk_count_start]
                     .try_into()
@@ -231,16 +232,8 @@ pub fn register_inline_table_payload(
     let snapshot = snapshot_row_for_next_sequence(latest, begin_order);
     let mut batch = KvBatch::new();
     stage_snapshot(&mut batch, catalog, &snapshot);
-    stage_inline_row_changes_for_payload(
-        &mut batch,
-        catalog,
-        table_id,
-        schema_id,
-        begin_order,
-        InlineRowChangeKind::Inserted,
-        &payload,
-    )?;
-    let rows = inline_table_chunks(table_id, schema_id, begin_order, payload)?;
+    stage_inline_insertion(&mut batch, catalog, table_id, begin_order, &payload)?;
+    let rows = inline_table_chunks(table_id, schema_id, &snapshot, payload)?;
     for row in &rows {
         batch.put(
             inline_table_chunk_key(catalog, table_id, schema_id, begin_order, row.chunk_index),
@@ -291,16 +284,14 @@ pub fn register_inline_table_payload_with_table_at_snapshot(
     if target.stage_snapshot {
         stage_snapshot(&mut batch, catalog, &target.snapshot);
     }
-    stage_inline_row_changes_for_payload(
+    stage_inline_insertion(
         &mut batch,
         catalog,
         table.table_id,
-        schema_id,
         target.snapshot.order,
-        InlineRowChangeKind::Inserted,
         &payload,
     )?;
-    let rows = inline_table_chunks(table.table_id, schema_id, target.snapshot.order, payload)?;
+    let rows = inline_table_chunks(table.table_id, schema_id, &target.snapshot, payload)?;
     if previous_table.validity.begin_order == target.snapshot.order {
         batch.put(
             table_object_key(catalog, table.table_id, target.snapshot.order),
@@ -428,8 +419,17 @@ pub(crate) fn stage_flush_inline_table_payloads(
         crate::snapshot_operations::SnapshotOperationKind::InlineFlush,
         flush.table_id,
     );
-    let flushed = flush_inline_table_payload_rows(kv, catalog, flush, end_order)?;
-    if let Some(max_begin_order) = flushed.iter().map(|row| row.validity.begin_order).max() {
+    let Some(flush_snapshot) =
+        snapshot_by_raw_sequence(kv, catalog, flush.flush_snapshot_sequence)?
+    else {
+        return Err(CatalogError::InvalidMutation(format!(
+            "inline flush references missing snapshot {}",
+            flush.flush_snapshot_sequence
+        )));
+    };
+    if let Some(max_begin_order) =
+        last_order_to_flush(kv, catalog, flush, flush_snapshot.order, end_order)?
+    {
         batch.put(
             InlineFlushWatermarkKey {
                 table_id: flush.table_id,
@@ -445,79 +445,53 @@ pub(crate) fn stage_flush_inline_table_payloads(
     Ok(())
 }
 
-pub(crate) fn flush_inline_table_payload_rows(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    flush: InlineTableFlush,
-    end_order: CatalogOrderId,
-) -> CatalogResult<Vec<InlineTableChunkRow>> {
-    let Some(flush_snapshot) =
-        snapshot_by_raw_sequence(kv, catalog, flush.flush_snapshot_sequence)?
-    else {
-        return Err(CatalogError::InvalidMutation(format!(
-            "inline flush references missing snapshot {}",
-            flush.flush_snapshot_sequence
-        )));
-    };
-    flush_inline_table_payload_rows_at_snapshot_order(
-        kv,
-        catalog,
-        flush,
-        flush_snapshot.order,
-        end_order,
-    )
-}
-
-pub(crate) fn flush_inline_table_payload_rows_at_snapshot_order(
+/// The newest commit whose rows a flush of the rows at `flush_snapshot_order`
+/// moves, if it moves any. The caller has read the rows already, so this reads
+/// a single chunk of them.
+pub(crate) fn last_order_to_flush(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     flush: InlineTableFlush,
     flush_snapshot_order: CatalogOrderId,
     end_order: CatalogOrderId,
-) -> CatalogResult<Vec<InlineTableChunkRow>> {
-    let end_orders = if end_order == incomplete_order() {
-        inline_table_all_end_orders(
-            kv,
+) -> CatalogResult<Option<CatalogOrderId>> {
+    let InlineTableFlush {
+        table_id,
+        schema_id,
+        ..
+    } = flush;
+    let newest_chunk = kv.scan_range(
+        &inline_table_prefix(catalog, table_id, schema_id),
+        &prefix_end(&inline_table_payload_prefix(
             catalog,
-            flush.table_id,
-            flush.schema_id,
+            table_id,
+            schema_id,
             flush_snapshot_order,
-        )?
-    } else {
-        inline_table_end_orders_at(kv, catalog, flush.table_id, flush.schema_id, end_order)?
+        )),
+        RangeDirection::Reverse,
+        1,
+    )?;
+    let Some(newest_chunk) = newest_chunk.first() else {
+        return Ok(None);
     };
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(
-        &inline_table_prefix(catalog, flush.table_id, flush.schema_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = decode_inline_table_item(catalog, &item.key, &item.value)?;
-        if row.validity.begin_order > flush_snapshot_order {
-            continue;
-        }
-        if let Some(existing_end) = row
-            .validity
-            .end_order
-            .or_else(|| end_orders.end_order_for(row.validity.begin_order))
-        {
-            if existing_end > flush_snapshot_order {
-                return Err(CatalogError::InvalidMutation(format!(
-                    "inline flush for table {} schema {} at snapshot {} is stale; row beginning at {} was already ended at {}",
-                    flush.table_id.0,
-                    flush.schema_id.0,
-                    flush.flush_snapshot_sequence,
-                    row.validity.begin_order,
-                    existing_end
-                )));
-            }
-            continue;
-        }
-        let mut row = row;
-        row.validity.end_order = Some(end_order);
-        rows.push(row);
+    let newest_order = decode_inline_table_item(catalog, &newest_chunk.key, &newest_chunk.value)?
+        .validity
+        .begin_order;
+    let end_orders = inline_table_end_orders_at(kv, catalog, table_id, schema_id, end_order)?;
+    if let Some(later_flush) = end_orders.first_flush_after(flush_snapshot_order) {
+        return Err(CatalogError::InvalidMutation(format!(
+            "inline flush for table {} schema {} at snapshot {} is stale; its rows were already ended at {later_flush}",
+            table_id.0, schema_id.0, flush.flush_snapshot_sequence,
+        )));
     }
-    Ok(rows)
+    if end_orders.end_order_for(newest_order).is_none() {
+        return Ok(Some(newest_order));
+    }
+    Ok(
+        orders_left_inline(kv, catalog, flush, flush_snapshot_order, &end_orders)?
+            .last()
+            .copied(),
+    )
 }
 
 pub fn load_inline_table_payload_at(
@@ -560,14 +534,7 @@ pub fn list_inline_table_payloads_at(
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<InlineTablePayloadRow>> {
     let started = RuntimeMetricStage::start();
-    let rows = list_inline_table_payloads_for_visibility(
-        kv,
-        catalog,
-        table_id,
-        schema_id,
-        snapshot_order,
-        InlineTablePayloadVisibility::VisibleAtSnapshot,
-    );
+    let rows = list_inline_table_payloads(kv, catalog, table_id, schema_id, snapshot_order);
     record_inline_tables_stage(
         "method.inline_tables.list_inline_table_payloads_at",
         started,
@@ -575,201 +542,45 @@ pub fn list_inline_table_payloads_at(
     rows
 }
 
-pub(crate) fn list_unflushed_inline_table_payloads_at(
+fn list_inline_table_payloads(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<InlineTablePayloadRow>> {
-    let started = RuntimeMetricStage::start();
-    let rows = list_inline_table_payloads_for_visibility(
-        kv,
-        catalog,
-        table_id,
-        schema_id,
-        snapshot_order,
-        InlineTablePayloadVisibility::UnflushedAtSnapshot,
-    );
-    record_inline_tables_stage(
-        "method.inline_tables.list_unflushed_inline_table_payloads_at",
-        started,
-    );
-    rows
+    list_inline_table_payloads_uncached(kv, catalog, table_id, schema_id, snapshot_order)
 }
 
-fn list_inline_table_payloads_for_visibility(
+fn list_inline_table_payloads_uncached(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
     snapshot_order: CatalogOrderId,
-    visibility: InlineTablePayloadVisibility,
 ) -> CatalogResult<Vec<InlineTablePayloadRow>> {
-    // Unflushed membership changes when another process materializes this
-    // snapshot. Cache only historical visibility bounded by the snapshot.
-    if !visibility.only_ended_at_or_before_snapshot() {
-        return list_inline_table_payloads_for_visibility_uncached(
-            kv,
-            catalog,
-            table_id,
-            schema_id,
-            snapshot_order,
-            visibility,
-        );
-    }
-    #[cfg(test)]
-    {
-        list_inline_table_payloads_for_visibility_uncached(
-            kv,
-            catalog,
-            table_id,
-            schema_id,
-            snapshot_order,
-            visibility,
-        )
-    }
-    #[cfg(not(test))]
-    {
-        let key = InlineTablePayloadCacheKey {
-            namespace: kv.catalog_cache_namespace(),
-            catalog,
-            table_id,
-            schema_id,
-            snapshot_order,
-        };
-        let cache = inline_table_payload_cache();
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_inline_table_payloads_for_visibility_uncached(
-            kv,
-            catalog,
-            table_id,
-            schema_id,
-            snapshot_order,
-            visibility,
-        )?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
-}
-
-fn list_inline_table_payloads_for_visibility_uncached(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    schema_id: SchemaId,
-    snapshot_order: CatalogOrderId,
-    visibility: InlineTablePayloadVisibility,
-) -> CatalogResult<Vec<InlineTablePayloadRow>> {
-    let end_orders = inline_table_end_orders(
-        kv,
-        catalog,
-        table_id,
-        schema_id,
-        snapshot_order,
-        visibility.only_ended_at_or_before_snapshot(),
-    )?;
-    list_inline_table_payloads_for_visibility_from_end_orders(
-        kv,
-        catalog,
-        table_id,
-        schema_id,
-        snapshot_order,
-        &end_orders,
-    )
-}
-
-fn list_inline_table_payloads_for_visibility_from_end_orders(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    schema_id: SchemaId,
-    snapshot_order: CatalogOrderId,
-    end_orders: &InlineTableEndOrders,
-) -> CatalogResult<Vec<InlineTablePayloadRow>> {
-    let mut visible = BTreeMap::<CatalogOrderId, Vec<InlineTableChunkRow>>::new();
-    for item in kv.scan_prefix(
-        &inline_table_prefix(catalog, table_id, schema_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = decode_inline_table_item(catalog, &item.key, &item.value)?;
-        if inline_chunk_visible_at(&row, end_orders, snapshot_order) {
-            visible
-                .entry(row.validity.begin_order)
-                .or_default()
-                .push(row);
-        }
-    }
-
-    visible
-        .into_iter()
-        .map(|(begin_order, rows)| {
-            assemble_inline_payload(rows).map(|payload| InlineTablePayloadRow {
+    let oldest = CatalogOrderId::from_bytes(snapshot_order.kind(), [0; CatalogOrderId::LEN]);
+    Ok(
+        inline_payloads_between(kv, catalog, table_id, schema_id, oldest..=snapshot_order)?
+            .into_iter()
+            .map(|(begin_order, payload)| InlineTablePayloadRow {
                 table_id,
                 schema_id,
                 begin_order,
                 payload,
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum InlineTablePayloadVisibility {
-    VisibleAtSnapshot,
-    UnflushedAtSnapshot,
-}
-
-impl InlineTablePayloadVisibility {
-    const fn only_ended_at_or_before_snapshot(self) -> bool {
-        matches!(self, Self::VisibleAtSnapshot)
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct InlineTablePayloadCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    table_id: TableId,
-    schema_id: SchemaId,
-    snapshot_order: CatalogOrderId,
-}
-
-#[cfg(not(test))]
-static INLINE_TABLE_PAYLOAD_CACHE: OnceLock<
-    BoundedCache<InlineTablePayloadCacheKey, Vec<InlineTablePayloadRow>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-fn inline_table_payload_cache()
--> &'static BoundedCache<InlineTablePayloadCacheKey, Vec<InlineTablePayloadRow>> {
-    static_bounded_cache(&INLINE_TABLE_PAYLOAD_CACHE, 256)
-}
-
-#[cfg(not(test))]
-pub(crate) fn invalidate_inline_table_payload_read_context(catalog: CatalogId) {
-    if let Some(cache) = INLINE_TABLE_PAYLOAD_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog);
-    }
-    super::inline_end_orders::invalidate_inline_end_orders(catalog);
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn invalidate_inline_table_payload_read_context(_catalog: CatalogId) {}
 
 pub(crate) fn inline_table_chunks(
     table_id: TableId,
     schema_id: SchemaId,
-    begin_order: CatalogOrderId,
+    snapshot: &SnapshotRow,
     payload: Vec<u8>,
 ) -> CatalogResult<Vec<InlineTableChunkRow>> {
     let chunk_count = chunk_count(payload.len())?;
-    let validity = ValidityWindow::new(begin_order, None);
+    let validity = ValidityWindow::new(snapshot.order, None);
     let mut rows = Vec::with_capacity(chunk_count as usize);
     for chunk_index in 0..chunk_count {
         let (start, end) = chunk_bounds(payload.len(), chunk_index);
@@ -782,6 +593,7 @@ pub(crate) fn inline_table_chunks(
             table_id,
             schema_id,
             validity,
+            snapshot.sequence,
             chunk_index,
             chunk_count,
             chunk_payload,

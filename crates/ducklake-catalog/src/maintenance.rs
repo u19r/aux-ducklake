@@ -1,12 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     CatalogId, CatalogOrderId, CatalogResult, DataFileId, DataFileRow, DeleteFileId, DeleteFileRow,
     KvBatch, MutableCatalogKv, OrderedCatalogKv, RangeDirection, SchemaId, SnapshotRow, TableId,
-    data_file_store::{data_file_visible_at, delete_file_can_answer_snapshot},
-    file_partitions::{
-        delete_partition_values_for_data_file, list_file_partition_values_for_data_files,
-    },
+    file_history::{reclaimed_history_entry, reclaimed_history_value},
+    file_partitions::delete_partition_values_for_data_file,
     file_stats::remove_cached_file_column_stats_for_data_file,
     inline_data::{
         InlineTableChunkRow, decode_inline_flush_watermark, decode_inline_table_item,
@@ -16,14 +14,14 @@ use crate::{
         InlineFlushWatermarkKey, KeyFamily, current_data_file_key, current_table_row_key,
         data_file_begin_key, data_file_end_key, data_file_key, delete_file_end_key,
         delete_file_key, delete_file_timeline_key, delete_file_timeline_order_from_key,
-        delete_file_timeline_prefix, family_prefix, file_column_stats_lookup_key,
-        inline_table_end_key, order_delete_file_change_key, prefix_end,
+        delete_file_timeline_prefix, family_prefix, order_delete_file_change_key,
         scheduled_data_file_cleanup_key, scheduled_data_file_cleanup_prefix,
         scheduled_delete_file_cleanup_key, scheduled_delete_file_cleanup_prefix,
         table_delete_file_change_key, table_object_prefix, table_visibility_key,
     },
     rows::current_timestamp_micros,
-    store::{invalidate_runtime_read_context, list_snapshots},
+    snapshot_expiry::ExpiryHistory,
+    store::{invalidate_runtime_read_context, load_snapshots},
     table_store::list_table_rows,
 };
 
@@ -73,136 +71,214 @@ pub struct InlineTableCleanupRow {
     pub chunk_count: usize,
 }
 
-pub fn list_old_data_files_for_cleanup(
+/// Files that no longer belong to the catalog, as far as snapshots go.
+pub(crate) struct RemovableFiles {
+    pub(crate) data_files: Vec<Removable<DataFileRow>>,
+    pub(crate) delete_files: Vec<Removable<DeleteFileCleanupRow>>,
+}
+
+pub(crate) struct Removable<T> {
+    pub(crate) file: T,
+    /// When the last snapshot that used the file expired, or when a merge
+    /// replaced the file.
+    pub(crate) unused_since_micros: i64,
+    /// Whether a retained snapshot still lists the file, although a merged file
+    /// answers it.
+    pub(crate) is_listed: bool,
+}
+
+pub(crate) fn list_removable_files(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let snapshots = list_snapshots(kv, catalog)?;
-    let mut seen = BTreeSet::new();
-    let mut rows = Vec::new();
-    for row in list_scheduled_data_file_cleanup_rows(kv, catalog)? {
-        if !scheduled_data_file_is_safe_for_physical_cleanup(kv, catalog, &row, &snapshots)? {
-            continue;
-        }
-        seen.insert(row.data_file.data_file_id.0);
-        rows.push(row.data_file);
-    }
+) -> CatalogResult<RemovableFiles> {
+    let read_ahead = kv.read_ahead(&[
+        scheduled_data_file_cleanup_prefix(catalog),
+        scheduled_delete_file_cleanup_prefix(catalog),
+        family_prefix(catalog, KeyFamily::EndOrder),
+        crate::keys::snapshot_timestamp_prefix(catalog),
+        crate::snapshot_expiry::expired_run_prefix(catalog),
+    ])?;
+    let kv = read_ahead.as_ref().unwrap_or(kv);
+    let schedules = scheduled_data_files(kv, catalog)?;
+    let mut data_file_ids = schedules.keys().copied().collect::<BTreeSet<_>>();
+    let mut delete_file_tables = scheduled_delete_files(kv, catalog)?;
     for item in kv.scan_prefix(
         &family_prefix(catalog, KeyFamily::EndOrder),
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        let Some(EndOrderEntry::DataFile { data_file_id, .. }) =
-            decode_end_order_entry(catalog, &item.key)?
-        else {
-            continue;
-        };
-        if !seen.insert(data_file_id.0) {
-            continue;
-        }
-        let Some(value) = kv.get(&data_file_key(catalog, data_file_id))? else {
-            continue;
-        };
-        let row = DataFileRow::decode(&value)?;
-        if row_is_unreachable(&row, &snapshots) {
-            rows.push(row);
+        match decode_end_order_entry(catalog, &item.key)? {
+            Some(EndOrderEntry::DataFile { data_file_id }) => {
+                data_file_ids.insert(data_file_id);
+            }
+            Some(EndOrderEntry::DeleteFile {
+                table_id,
+                delete_file_id,
+            }) => {
+                delete_file_tables
+                    .entry(delete_file_id)
+                    .or_insert((table_id, 0));
+            }
+            None => {}
         }
     }
-    Ok(rows)
+    let mut data_files = kv.batch_get(
+        &data_file_ids
+            .iter()
+            .map(|id| data_file_key(catalog, *id))
+            .chain(
+                delete_file_tables
+                    .keys()
+                    .map(|id| delete_file_key(catalog, *id)),
+            )
+            .collect::<Vec<_>>(),
+    )?;
+    let delete_files = data_files.split_off(data_file_ids.len());
+    let usage = SnapshotUsage {
+        snapshots: load_snapshots(kv, catalog)?,
+        expiries: ExpiryHistory::load(kv, catalog)?,
+    };
+    let mut removable = RemovableFiles {
+        data_files: Vec::new(),
+        delete_files: Vec::new(),
+    };
+    for value in data_files.into_iter().flatten() {
+        let row = DataFileRow::decode(&value)?;
+        if !row_is_unreachable(&row, &usage.snapshots) {
+            continue;
+        }
+        let schedule = schedules.get(&row.data_file_id);
+        let scheduled_at = schedule.map_or(0, |(_, micros)| *micros);
+        removable.data_files.push(Removable {
+            unused_since_micros: if row.replaced {
+                scheduled_at
+            } else {
+                usage.unused_since(row.validity).unwrap_or(scheduled_at)
+            },
+            is_listed: false,
+            file: row,
+        });
+    }
+    for (value, (table_id, scheduled_at)) in delete_files
+        .into_iter()
+        .zip(delete_file_tables.into_values())
+    {
+        let Some(value) = value else {
+            continue;
+        };
+        let row = DeleteFileRow::decode(&value)?;
+        let replaced_at = schedules
+            .get(&row.data_file_id)
+            .filter(|(kind, _)| *kind == ScheduledDataFileCleanupKind::CompactionReplacement)
+            .map(|(_, micros)| *micros);
+        let decision = delete_file_physical_cleanup_decision(&row, &usage.snapshots);
+        let is_removable = match decision {
+            DeleteFilePhysicalCleanupDecision::NotCleanupCandidate => false,
+            DeleteFilePhysicalCleanupDecision::CleanupCandidateStillNeededByRetainedSnapshot => {
+                replaced_at.is_some()
+            }
+            DeleteFilePhysicalCleanupDecision::SafeToRemove => true,
+        };
+        if is_removable {
+            removable.delete_files.push(Removable {
+                unused_since_micros: replaced_at
+                    .or_else(|| usage.unused_since(row.validity))
+                    .unwrap_or(scheduled_at),
+                is_listed: decision != DeleteFilePhysicalCleanupDecision::SafeToRemove,
+                file: DeleteFileCleanupRow {
+                    delete_file: row,
+                    table_id,
+                },
+            });
+        }
+    }
+    Ok(removable)
+}
+
+struct SnapshotUsage {
+    snapshots: Vec<SnapshotRow>,
+    expiries: ExpiryHistory,
+}
+
+impl SnapshotUsage {
+    fn unused_since(&self, validity: crate::ValidityWindow) -> Option<i64> {
+        self.expiries
+            .last_expiry_between(validity.begin_order, validity.end_order?)
+    }
+}
+
+fn scheduled_data_files(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+) -> CatalogResult<BTreeMap<DataFileId, (ScheduledDataFileCleanupKind, i64)>> {
+    let prefix = scheduled_data_file_cleanup_prefix(catalog);
+    kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)?
+        .iter()
+        .map(|item| {
+            let id = scheduled_file_id(&prefix, &item.key)?;
+            Ok((
+                DataFileId(id),
+                decode_scheduled_data_cleanup_value(&item.value)?,
+            ))
+        })
+        .collect()
+}
+
+fn scheduled_delete_files(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+) -> CatalogResult<BTreeMap<DeleteFileId, (TableId, i64)>> {
+    let prefix = scheduled_delete_file_cleanup_prefix(catalog);
+    kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)?
+        .iter()
+        .map(|item| {
+            let id = scheduled_file_id(&prefix, &item.key)?;
+            Ok((
+                DeleteFileId(id),
+                decode_scheduled_delete_cleanup_value(&item.value)?,
+            ))
+        })
+        .collect()
+}
+
+fn scheduled_file_id(prefix: &[u8], key: &[u8]) -> CatalogResult<u64> {
+    key.strip_prefix(prefix)
+        .and_then(|id| id.try_into().ok())
+        .map(u64::from_be_bytes)
+        .ok_or_else(|| {
+            crate::CatalogError::InvalidKey("scheduled cleanup key has no file id".to_owned())
+        })
+}
+
+pub fn list_old_data_files_for_cleanup(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+) -> CatalogResult<Vec<DataFileRow>> {
+    Ok(list_removable_files(kv, catalog)?
+        .data_files
+        .into_iter()
+        .map(|removable| removable.file)
+        .collect())
 }
 
 pub fn list_old_delete_files_for_cleanup(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<DeleteFileCleanupRow>> {
-    let snapshots = list_snapshots(kv, catalog)?;
-    let mut seen = BTreeSet::new();
-    let mut rows = Vec::new();
-    for row in list_scheduled_delete_file_cleanup_rows(kv, catalog)? {
-        if row.delete_file.validity.end_order.is_none() {
-            continue;
-        }
-        if !delete_file_cleanup_is_allowed(kv, catalog, &row.delete_file, &snapshots)? {
-            continue;
-        }
-        seen.insert(row.delete_file.delete_file_id.0);
-        rows.push(DeleteFileCleanupRow {
-            delete_file: row.delete_file,
-            table_id: row.table_id,
-        });
-    }
-    for item in kv.scan_prefix(
-        &family_prefix(catalog, KeyFamily::EndOrder),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let Some(EndOrderEntry::DeleteFile {
-            table_id,
-            delete_file_id,
-        }) = decode_end_order_entry(catalog, &item.key)?
-        else {
-            continue;
-        };
-        if !seen.insert(delete_file_id.0) {
-            continue;
-        }
-        let Some(value) = kv.get(&delete_file_key(catalog, delete_file_id))? else {
-            continue;
-        };
-        let row = DeleteFileRow::decode(&value)?;
-        if row.validity.end_order.is_some()
-            && delete_file_cleanup_is_allowed(kv, catalog, &row, &snapshots)?
-        {
-            rows.push(DeleteFileCleanupRow {
-                delete_file: row,
-                table_id,
-            });
-        }
-    }
-    Ok(rows)
+    Ok(list_removable_files(kv, catalog)?
+        .delete_files
+        .into_iter()
+        .map(|removable| removable.file)
+        .collect())
 }
 
 pub fn list_old_inline_table_payloads_for_cleanup(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<InlineTableCleanupRow>> {
-    let snapshots = list_snapshots(kv, catalog)?;
+    let snapshots = load_snapshots(kv, catalog)?;
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
-    for item in kv.scan_prefix(
-        &family_prefix(catalog, KeyFamily::EndOrder),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let Some(EndOrderEntry::InlineTable {
-            table_id,
-            schema_id,
-            begin_order,
-            end_order,
-        }) = decode_end_order_entry(catalog, &item.key)?
-        else {
-            continue;
-        };
-        let id = InlineTableCleanupId {
-            table_id,
-            schema_id,
-            begin_order,
-        };
-        if !seen.insert(id) {
-            continue;
-        }
-        let mut chunks = inline_table_payload_chunks(kv, catalog, id)?;
-        for chunk in &mut chunks {
-            chunk.validity.end_order = Some(end_order);
-        }
-        if inline_chunks_are_unreachable(&chunks, &snapshots) {
-            rows.push(InlineTableCleanupRow {
-                id,
-                chunk_count: chunks.len(),
-            });
-        }
-    }
-
     let order_kind = snapshots
         .last()
         .map_or_else(|| CatalogOrderId::uuid_v7(0), |snapshot| snapshot.order);
@@ -233,6 +309,7 @@ pub fn list_old_inline_table_payloads_for_cleanup(
             table_id,
             schema_id,
             validity: crate::ValidityWindow::new(min_begin_order, Some(end_order)),
+            begin_sequence: crate::RawSnapshotSequence(0),
             chunk_index: 0,
             chunk_count: 1,
             payload: Vec::new(),
@@ -263,7 +340,7 @@ pub fn remove_old_data_files(
         return Ok(Vec::new());
     }
     let cleanup_rows = list_old_data_files_for_cleanup(kv, catalog)?;
-    let snapshots = list_snapshots(kv, catalog)?;
+    let snapshots = load_snapshots(kv, catalog)?;
     let requested: BTreeSet<u64> = data_file_ids.iter().map(|id| id.0).collect();
     let rows: Vec<_> = cleanup_rows
         .into_iter()
@@ -272,13 +349,8 @@ pub fn remove_old_data_files(
     let affected_tables = rows.iter().map(|row| row.table_id).collect::<BTreeSet<_>>();
     let mut batch = KvBatch::new();
     for row in &rows {
-        let scheduled = is_scheduled_data_file_cleanup(kv, catalog, row.data_file_id)?;
-        if scheduled {
-            batch.delete(scheduled_data_file_cleanup_key(catalog, row.data_file_id));
-        }
-        if row_is_unreachable(row, &snapshots) {
-            stage_remove_data_file_metadata(kv, &mut batch, catalog, row)?;
-        }
+        batch.delete(scheduled_data_file_cleanup_key(catalog, row.data_file_id));
+        stage_remove_data_file_metadata(kv, &mut batch, catalog, row)?;
     }
     for table_id in affected_tables {
         stage_remove_unreachable_table_metadata(kv, &mut batch, catalog, table_id, &snapshots)?;
@@ -297,26 +369,18 @@ pub fn remove_old_delete_files(
         return Ok(Vec::new());
     }
     let cleanup_rows = list_old_delete_files_for_cleanup(kv, catalog)?;
-    let snapshots = list_snapshots(kv, catalog)?;
+    let snapshots = load_snapshots(kv, catalog)?;
     let requested: BTreeSet<u64> = delete_file_ids.iter().map(|id| id.0).collect();
-    let mut rows = Vec::new();
-    for row in cleanup_rows {
-        if requested.contains(&row.delete_file.delete_file_id.0)
-            && delete_file_cleanup_is_allowed(kv, catalog, &row.delete_file, &snapshots)?
-        {
-            rows.push(row);
-        }
-    }
+    let rows = cleanup_rows
+        .into_iter()
+        .filter(|row| requested.contains(&row.delete_file.delete_file_id.0))
+        .collect::<Vec<_>>();
     let affected_tables = rows.iter().map(|row| row.table_id).collect::<BTreeSet<_>>();
     let mut batch = KvBatch::new();
     for row in &rows {
-        if is_scheduled_delete_file_cleanup(kv, catalog, row.delete_file.delete_file_id)? {
-            batch.delete(scheduled_delete_file_cleanup_key(
-                catalog,
-                row.delete_file.delete_file_id,
-            ));
+        for key in delete_file_metadata_keys(kv, catalog, row)? {
+            batch.delete(key);
         }
-        stage_remove_delete_file_metadata(&mut batch, catalog, row);
     }
     for table_id in affected_tables {
         stage_remove_unreachable_table_metadata(kv, &mut batch, catalog, table_id, &snapshots)?;
@@ -439,6 +503,7 @@ pub(crate) fn stage_scheduled_delete_file_cleanup(
     );
 }
 
+#[cfg(test)]
 pub(crate) fn list_scheduled_data_file_cleanup_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -462,43 +527,7 @@ pub(crate) fn list_scheduled_data_file_cleanup_rows(
     Ok(rows)
 }
 
-pub(crate) fn load_scheduled_data_file_cleanup_rows(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    data_file_ids: &[DataFileId],
-) -> CatalogResult<Vec<ScheduledDataFileCleanupRow>> {
-    let values = kv.batch_get(
-        &data_file_ids
-            .iter()
-            .flat_map(|data_file_id| {
-                [
-                    scheduled_data_file_cleanup_key(catalog, *data_file_id),
-                    data_file_key(catalog, *data_file_id),
-                ]
-            })
-            .collect::<Vec<_>>(),
-    )?;
-    let mut rows = Vec::new();
-    for (data_file_id, pair) in data_file_ids.iter().zip(values.as_chunks::<2>().0) {
-        let [Some(scheduled), Some(data_file)] = pair else {
-            continue;
-        };
-        let (cleanup_kind, schedule_start_micros) = decode_scheduled_data_cleanup_value(scheduled)?;
-        let data_file = DataFileRow::decode(data_file)?;
-        if data_file.data_file_id != *data_file_id {
-            return Err(crate::CatalogError::Decode(
-                "scheduled cleanup data file id does not match requested id".to_owned(),
-            ));
-        }
-        rows.push(ScheduledDataFileCleanupRow {
-            data_file,
-            schedule_start_micros,
-            cleanup_kind,
-        });
-    }
-    Ok(rows)
-}
-
+#[cfg(test)]
 pub(crate) fn list_scheduled_delete_file_cleanup_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -511,56 +540,14 @@ pub(crate) fn list_scheduled_delete_file_cleanup_rows(
     for joined in kv.scan_index_rows(&join)? {
         if let Some(primary) = joined.primary {
             let delete_file = DeleteFileRow::decode(&primary.value)?;
-            let (table_id, schedule_start_micros) = decode_scheduled_delete_cleanup_value(
-                kv,
-                catalog,
-                &joined.index.value,
-                &delete_file,
-            )?;
+            let (table_id, schedule_start_micros) =
+                decode_scheduled_delete_cleanup_value(&joined.index.value)?;
             rows.push(ScheduledDeleteFileCleanupRow {
                 delete_file,
                 table_id,
                 schedule_start_micros,
             });
         }
-    }
-    Ok(rows)
-}
-
-pub(crate) fn load_scheduled_delete_file_cleanup_rows(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    delete_file_ids: &[DeleteFileId],
-) -> CatalogResult<Vec<ScheduledDeleteFileCleanupRow>> {
-    let values = kv.batch_get(
-        &delete_file_ids
-            .iter()
-            .flat_map(|delete_file_id| {
-                [
-                    scheduled_delete_file_cleanup_key(catalog, *delete_file_id),
-                    delete_file_key(catalog, *delete_file_id),
-                ]
-            })
-            .collect::<Vec<_>>(),
-    )?;
-    let mut rows = Vec::new();
-    for (delete_file_id, pair) in delete_file_ids.iter().zip(values.as_chunks::<2>().0) {
-        let [Some(scheduled), Some(delete_file)] = pair else {
-            continue;
-        };
-        let delete_file = DeleteFileRow::decode(delete_file)?;
-        if delete_file.delete_file_id != *delete_file_id {
-            return Err(crate::CatalogError::Decode(
-                "scheduled cleanup delete file id does not match requested id".to_owned(),
-            ));
-        }
-        let (table_id, schedule_start_micros) =
-            decode_scheduled_delete_cleanup_value(kv, catalog, scheduled, &delete_file)?;
-        rows.push(ScheduledDeleteFileCleanupRow {
-            delete_file,
-            table_id,
-            schedule_start_micros,
-        });
     }
     Ok(rows)
 }
@@ -628,76 +615,18 @@ pub(crate) fn encode_scheduled_delete_cleanup_value(
     value
 }
 
-fn decode_scheduled_delete_cleanup_value(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    scheduled_value: &[u8],
-    delete_file: &DeleteFileRow,
-) -> CatalogResult<(TableId, i64)> {
-    match scheduled_value.len() {
-        16 => Ok((
-            TableId(u64::from_be_bytes(
-                scheduled_value[0..8].try_into().map_err(|_| {
-                    crate::CatalogError::Decode(
-                        "scheduled delete cleanup table id is truncated".to_owned(),
-                    )
-                })?,
-            )),
-            i64::from_be_bytes(scheduled_value[8..16].try_into().map_err(|_| {
-                crate::CatalogError::Decode(
-                    "scheduled delete cleanup timestamp is truncated".to_owned(),
-                )
-            })?),
-        )),
-        8 => Ok((
-            TableId(u64::from_be_bytes(scheduled_value.try_into().map_err(
-                |_| {
-                    crate::CatalogError::Decode(
-                        "scheduled delete cleanup table id is truncated".to_owned(),
-                    )
-                },
-            )?)),
-            0,
-        )),
-        0 => Ok((
-            scheduled_delete_cleanup_table_id(kv, catalog, delete_file)?,
-            0,
-        )),
-        other => Err(crate::CatalogError::Decode(format!(
-            "scheduled delete cleanup value has {other} bytes"
-        ))),
-    }
-}
-
-fn scheduled_delete_cleanup_table_id(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    delete_file: &DeleteFileRow,
-) -> CatalogResult<TableId> {
-    let Some(value) = kv.get(&data_file_key(catalog, delete_file.data_file_id))? else {
-        return Err(crate::CatalogError::NotFound("delete file data file"));
+fn decode_scheduled_delete_cleanup_value(value: &[u8]) -> CatalogResult<(TableId, i64)> {
+    let invalid = || {
+        crate::CatalogError::Decode(format!(
+            "scheduled delete cleanup value has {} bytes",
+            value.len()
+        ))
     };
-    Ok(DataFileRow::decode(&value)?.table_id)
-}
-
-fn is_scheduled_data_file_cleanup(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    data_file_id: DataFileId,
-) -> CatalogResult<bool> {
-    Ok(kv
-        .get(&scheduled_data_file_cleanup_key(catalog, data_file_id))?
-        .is_some())
-}
-
-fn is_scheduled_delete_file_cleanup(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    delete_file_id: DeleteFileId,
-) -> CatalogResult<bool> {
-    Ok(kv
-        .get(&scheduled_delete_file_cleanup_key(catalog, delete_file_id))?
-        .is_some())
+    let (table_id, micros) = value.split_first_chunk::<8>().ok_or_else(invalid)?;
+    Ok((
+        TableId(u64::from_be_bytes(*table_id)),
+        i64::from_be_bytes(micros.try_into().map_err(|_| invalid())?),
+    ))
 }
 
 fn stage_remove_unreachable_table_metadata(
@@ -736,216 +665,41 @@ fn stage_remove_unreachable_table_metadata(
 }
 
 pub(crate) fn row_is_unreachable(row: &DataFileRow, snapshots: &[SnapshotRow]) -> bool {
-    row.validity.end_order.is_some()
-        && !snapshots
-            .iter()
-            .any(|snapshot| data_file_visible_at(row, snapshot.order))
+    row.validity.end_order.is_some() && (row.replaced || !is_in_use(row.validity, snapshots))
 }
 
-pub(crate) fn data_file_is_safe_for_physical_cleanup(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    row: &DataFileRow,
-    snapshots: &[SnapshotRow],
-) -> CatalogResult<bool> {
-    if row.validity.end_order.is_none() {
-        return Ok(false);
-    }
-    for snapshot in snapshots
-        .iter()
-        .filter(|snapshot| data_file_visible_at(row, snapshot.order))
-    {
-        if !has_covering_data_file(kv, catalog, row, snapshot.order)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-pub(crate) fn scheduled_data_file_is_safe_for_physical_cleanup(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    row: &ScheduledDataFileCleanupRow,
-    snapshots: &[SnapshotRow],
-) -> CatalogResult<bool> {
-    if row.data_file.validity.end_order.is_none() {
-        return Ok(false);
-    }
-    if matches!(
-        row.cleanup_kind,
-        ScheduledDataFileCleanupKind::CompactionReplacement
-    ) {
-        return Ok(true);
-    }
-    data_file_is_safe_for_physical_cleanup(kv, catalog, &row.data_file, snapshots)
-}
-
-fn has_covering_data_file(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    row: &DataFileRow,
-    snapshot_order: CatalogOrderId,
-) -> CatalogResult<bool> {
-    for item in kv.scan_prefix(
-        &family_prefix(catalog, KeyFamily::DataFile),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let candidate = DataFileRow::decode(&item.value)?;
-        if candidate.data_file_id == row.data_file_id
-            || candidate.validity.begin_order > snapshot_order
-        {
-            continue;
-        }
-        if data_file_covers(&candidate, row)
-            || partition_replacement_covers(kv, catalog, &candidate, row, snapshot_order)?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn data_file_covers(candidate: &DataFileRow, row: &DataFileRow) -> bool {
-    if candidate.table_id != row.table_id
-        || !candidate.row_id_start_known
-        || !row.row_id_start_known
-        || row.record_count == 0
-    {
-        return false;
-    }
-    let candidate_end = candidate
-        .row_id_start
-        .saturating_add(candidate.record_count);
-    let row_end = row.row_id_start.saturating_add(row.record_count);
-    candidate.row_id_start <= row.row_id_start && row_end <= candidate_end
-}
-
-fn partition_replacement_covers(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    candidate: &DataFileRow,
-    row: &DataFileRow,
-    snapshot_order: CatalogOrderId,
-) -> CatalogResult<bool> {
-    if candidate.table_id != row.table_id
-        || candidate.record_count == 0
-        || candidate.record_count <= row.record_count
-        || candidate.validity.begin_order > snapshot_order
-    {
-        return Ok(false);
-    }
-    let candidate_key = data_file_partition_key(kv, catalog, candidate.data_file_id)?;
-    Ok(!candidate_key.is_empty()
-        && candidate_key == data_file_partition_key(kv, catalog, row.data_file_id)?)
-}
-
-fn data_file_partition_key(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    data_file_id: DataFileId,
-) -> CatalogResult<Vec<(u32, String)>> {
-    let data_file_ids = BTreeSet::from([data_file_id]);
-    let mut values = list_file_partition_values_for_data_files(kv, catalog, &data_file_ids)?
-        .into_iter()
-        .map(|row| (row.partition_key_index.0, row.partition_value))
-        .collect::<Vec<_>>();
-    values.sort();
-    Ok(values)
-}
-
-pub(crate) fn delete_file_is_safe_for_physical_cleanup(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    row: &DeleteFileRow,
-    snapshots: &[SnapshotRow],
-) -> CatalogResult<bool> {
-    Ok(matches!(
-        delete_file_physical_cleanup_decision(kv, catalog, row, snapshots)?,
-        DeleteFilePhysicalCleanupDecision::SafeToRemove
-    ))
+/// Whether a retained snapshot lies in the window. `snapshots` are in order.
+pub(crate) fn is_in_use(validity: crate::ValidityWindow, snapshots: &[SnapshotRow]) -> bool {
+    let next = snapshots.partition_point(|snapshot| snapshot.order < validity.begin_order);
+    snapshots
+        .get(next)
+        .is_some_and(|snapshot| validity.is_visible_at(snapshot.order))
 }
 
 pub(crate) fn delete_file_physical_cleanup_decision(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
     row: &DeleteFileRow,
     snapshots: &[SnapshotRow],
-) -> CatalogResult<DeleteFilePhysicalCleanupDecision> {
+) -> DeleteFilePhysicalCleanupDecision {
     if row.validity.end_order.is_none() {
-        return Ok(DeleteFilePhysicalCleanupDecision::NotCleanupCandidate);
+        return DeleteFilePhysicalCleanupDecision::NotCleanupCandidate;
     }
-    if delete_file_answers_any_retained_snapshot(kv, catalog, row, snapshots)? {
-        return Ok(
-            DeleteFilePhysicalCleanupDecision::CleanupCandidateStillNeededByRetainedSnapshot,
-        );
+    if is_in_use(row.validity, snapshots) {
+        return DeleteFilePhysicalCleanupDecision::CleanupCandidateStillNeededByRetainedSnapshot;
     }
-    Ok(DeleteFilePhysicalCleanupDecision::SafeToRemove)
+    DeleteFilePhysicalCleanupDecision::SafeToRemove
 }
 
-pub(crate) fn delete_file_cleanup_is_allowed(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    row: &DeleteFileRow,
-    snapshots: &[SnapshotRow],
-) -> CatalogResult<bool> {
-    Ok(
-        delete_file_is_safe_for_physical_cleanup(kv, catalog, row, snapshots)?
-            || source_data_file_has_compaction_replacement_cleanup(kv, catalog, row.data_file_id)?,
-    )
-}
-
-fn source_data_file_has_compaction_replacement_cleanup(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    data_file_id: DataFileId,
-) -> CatalogResult<bool> {
-    let Some(value) = kv.get(&scheduled_data_file_cleanup_key(catalog, data_file_id))? else {
-        return Ok(false);
-    };
-    let (cleanup_kind, _) = decode_scheduled_data_cleanup_value(&value)?;
-    Ok(matches!(
-        cleanup_kind,
-        ScheduledDataFileCleanupKind::CompactionReplacement
-    ))
-}
-
-fn delete_file_answers_any_retained_snapshot(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    row: &DeleteFileRow,
-    snapshots: &[SnapshotRow],
-) -> CatalogResult<bool> {
-    for timeline_order in delete_file_timeline_orders(kv, catalog, row)? {
-        if snapshots
-            .iter()
-            .any(|snapshot| delete_file_can_answer_snapshot(row, timeline_order, snapshot.order))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(snapshots
-        .iter()
-        .any(|snapshot| row.validity.is_visible_at(snapshot.order)))
-}
-
-fn delete_file_timeline_orders(
+/// The orders under which reads find a delete file. A replacement keeps the
+/// begin of the delete file before it, so its row does not tell them.
+pub(crate) fn delete_file_timeline_orders(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     row: &DeleteFileRow,
 ) -> CatalogResult<Vec<CatalogOrderId>> {
     let mut orders = Vec::new();
     let prefix = delete_file_timeline_prefix(catalog, row.data_file_id);
-    for item in kv.scan_range(
-        &prefix,
-        &prefix_end(&prefix),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let delete_file_id = match DeleteFileRow::decode(&item.value) {
-            Ok(existing) => existing.delete_file_id,
-            Err(_) => decode_delete_file_id(&item.value)?,
-        };
+    for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
+        let delete_file_id = DeleteFileRow::decode(&item.value)?.delete_file_id;
         if delete_file_id == row.delete_file_id {
             orders.push(delete_file_timeline_order_from_key(
                 catalog,
@@ -958,11 +712,35 @@ fn delete_file_timeline_orders(
     Ok(orders)
 }
 
-fn decode_delete_file_id(value: &[u8]) -> CatalogResult<DeleteFileId> {
-    let bytes: [u8; 8] = value.try_into().map_err(|_| {
-        crate::CatalogError::Decode("delete file id value must be 8 bytes".to_owned())
-    })?;
-    Ok(DeleteFileId(u64::from_be_bytes(bytes)))
+/// The keys that describe an ended delete file.
+pub(crate) fn delete_file_metadata_keys(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    row: &DeleteFileCleanupRow,
+) -> CatalogResult<Vec<Vec<u8>>> {
+    let file = &row.delete_file;
+    let id = file.delete_file_id;
+    let mut keys = vec![
+        delete_file_key(catalog, id),
+        scheduled_delete_file_cleanup_key(catalog, id),
+    ];
+    let mut orders = delete_file_timeline_orders(kv, catalog, file)?;
+    orders.push(file.validity.begin_order);
+    // Changes are recorded at the commit that published the file.
+    if let Some(value) = kv.get(&data_file_key(catalog, file.data_file_id))? {
+        orders.extend(DataFileRow::decode(&value)?.published_order);
+    }
+    for order in orders {
+        keys.extend([
+            delete_file_timeline_key(catalog, file.data_file_id, order, id),
+            table_delete_file_change_key(catalog, row.table_id, order, id),
+            order_delete_file_change_key(catalog, order, row.table_id, id),
+        ]);
+    }
+    if let Some(end_order) = file.validity.end_order {
+        keys.push(delete_file_end_key(catalog, row.table_id, end_order, id));
+    }
+    Ok(keys)
 }
 
 fn inline_chunks_are_unreachable(
@@ -989,6 +767,12 @@ fn stage_remove_data_file_metadata(
         catalog,
         row.data_file_id,
     );
+    if let Some((key, end_order)) = reclaimed_history_entry(catalog, row) {
+        let value = reclaimed_history_value(end_order);
+        if kv.get(&key)?.is_none_or(|reclaimed| reclaimed < value) {
+            batch.put(key, value);
+        }
+    }
     batch.delete(data_file_key(catalog, row.data_file_id));
     batch.delete(data_file_begin_key(
         catalog,
@@ -1019,8 +803,6 @@ fn stage_remove_inline_table_payload(
     catalog: CatalogId,
     id: InlineTableCleanupId,
 ) -> CatalogResult<()> {
-    let chunks = inline_table_payload_chunks(kv, catalog, id)?;
-    let mut end_order = None;
     for item in kv.scan_prefix(
         &inline_table_payload_prefix(catalog, id.table_id, id.schema_id, id.begin_order),
         RangeDirection::Forward,
@@ -1028,69 +810,7 @@ fn stage_remove_inline_table_payload(
     )? {
         batch.delete(item.key);
     }
-    for chunk in chunks {
-        end_order = chunk.validity.end_order;
-    }
-    if let Some(order) = end_order {
-        batch.delete(inline_table_end_key(
-            catalog,
-            id.table_id,
-            order,
-            id.schema_id,
-            id.begin_order,
-        ));
-    }
     Ok(())
-}
-
-fn stage_remove_delete_file_metadata(
-    batch: &mut KvBatch,
-    catalog: CatalogId,
-    row: &DeleteFileCleanupRow,
-) {
-    let delete_file = &row.delete_file;
-    batch.delete(delete_file_key(catalog, delete_file.delete_file_id));
-    batch.delete(delete_file_timeline_key(
-        catalog,
-        delete_file.data_file_id,
-        delete_file.validity.begin_order,
-        delete_file.delete_file_id,
-    ));
-    batch.delete(table_delete_file_change_key(
-        catalog,
-        row.table_id,
-        delete_file.validity.begin_order,
-        delete_file.delete_file_id,
-    ));
-    batch.delete(order_delete_file_change_key(
-        catalog,
-        delete_file.validity.begin_order,
-        row.table_id,
-        delete_file.delete_file_id,
-    ));
-    if let Some(end_order) = delete_file.validity.end_order {
-        batch.delete(delete_file_end_key(
-            catalog,
-            row.table_id,
-            end_order,
-            delete_file.delete_file_id,
-        ));
-    }
-}
-
-fn inline_table_payload_chunks(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    id: InlineTableCleanupId,
-) -> CatalogResult<Vec<InlineTableChunkRow>> {
-    kv.scan_prefix(
-        &inline_table_payload_prefix(catalog, id.table_id, id.schema_id, id.begin_order),
-        RangeDirection::Forward,
-        usize::MAX,
-    )?
-    .into_iter()
-    .map(|item| decode_inline_table_item(catalog, &item.key, &item.value))
-    .collect()
 }
 
 fn stage_remove_file_column_stats(
@@ -1104,14 +824,7 @@ fn stage_remove_file_column_stats(
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        let row = crate::FileColumnStatsRow::decode(&item.value)?;
         batch.delete(item.key);
-        batch.delete(file_column_stats_lookup_key(
-            catalog,
-            row.table_id,
-            row.column_id,
-            row.data_file_id,
-        ));
     }
     remove_cached_file_column_stats_for_data_file(kv, catalog, data_file_id);
     Ok(())
@@ -1132,12 +845,6 @@ enum EndOrderEntry {
     DeleteFile {
         table_id: TableId,
         delete_file_id: DeleteFileId,
-    },
-    InlineTable {
-        table_id: TableId,
-        schema_id: SchemaId,
-        begin_order: CatalogOrderId,
-        end_order: CatalogOrderId,
     },
 }
 
@@ -1183,150 +890,8 @@ fn decode_end_order_entry(catalog: CatalogId, key: &[u8]) -> CatalogResult<Optio
             )?)),
         }));
     }
-    let inline_len = 2 + 8 + 1 + CatalogOrderId::LEN;
-    if object.len() == inline_len && object[0] == b'i' && object[1] == b'/' {
-        let begin_start = 2 + 8 + 1;
-        if object[10] != b'/' {
-            return Err(crate::CatalogError::InvalidKey(
-                "end-order inline table separators are invalid".to_owned(),
-            ));
-        }
-        let begin_order = CatalogOrderId::uuid_v7(u128::from_be_bytes(
-            object[begin_start..].try_into().map_err(|_| {
-                crate::CatalogError::InvalidKey("end-order inline begin is truncated".to_owned())
-            })?,
-        ));
-        return Ok(Some(EndOrderEntry::InlineTable {
-            table_id,
-            schema_id: SchemaId(u64::from_be_bytes(object[2..10].try_into().map_err(
-                |_| {
-                    crate::CatalogError::InvalidKey(
-                        "end-order inline schema is truncated".to_owned(),
-                    )
-                },
-            )?)),
-            begin_order,
-            end_order: CatalogOrderId::from_bytes(
-                CatalogOrderId::uuid_v7(0).kind(),
-                tail[order_start..order_start + CatalogOrderId::LEN]
-                    .try_into()
-                    .map_err(|_| {
-                        crate::CatalogError::InvalidKey(
-                            "end-order inline marker order is truncated".to_owned(),
-                        )
-                    })?,
-            ),
-        }));
-    }
     Err(crate::CatalogError::InvalidKey(format!(
         "end-order object tail has unsupported shape: {} bytes",
         object.len()
     )))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::data_file_partition_key;
-    use crate::{
-        CatalogId, CatalogOrderId, CatalogResult, DataFileId, DataFileRow, FakeOrderedCatalogKv,
-        FilePartitionValueRow, OrderedCatalogKv, PartitionKeyIndex, RangeDirection, RangeItem,
-        TableId, commit_append_data_files, register_file_partition_value,
-    };
-
-    #[test]
-    fn given_cleanup_partition_key_loaded_twice_then_second_load_uses_partition_cache() {
-        let catalog = CatalogId(131);
-        let table = TableId(7);
-        let data_file_id = DataFileId(11);
-        let mut inner = FakeOrderedCatalogKv::new();
-        commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![DataFileRow::new(
-                data_file_id,
-                table,
-                "main/table/file.parquet",
-                10,
-                128,
-                CatalogOrderId::uuid_v7(0),
-            )],
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut inner,
-            catalog,
-            FilePartitionValueRow::new(data_file_id, table, PartitionKeyIndex(0), "eu"),
-        )
-        .unwrap();
-        let kv = PartitionValueScanCountingKv::new(inner, catalog);
-
-        let first = data_file_partition_key(&kv, catalog, data_file_id).unwrap();
-        let second = data_file_partition_key(&kv, catalog, data_file_id).unwrap();
-
-        assert_eq!(first, vec![(0, "eu".to_owned())]);
-        assert_eq!(first, second);
-        assert_eq!(kv.partition_value_scans(), 1);
-    }
-
-    struct PartitionValueScanCountingKv {
-        inner: FakeOrderedCatalogKv,
-        catalog: CatalogId,
-        partition_value_scans: Cell<usize>,
-    }
-
-    impl PartitionValueScanCountingKv {
-        fn new(inner: FakeOrderedCatalogKv, catalog: CatalogId) -> Self {
-            Self {
-                inner,
-                catalog,
-                partition_value_scans: Cell::new(0),
-            }
-        }
-
-        fn partition_value_scans(&self) -> usize {
-            self.partition_value_scans.get()
-        }
-    }
-
-    impl OrderedCatalogKv for PartitionValueScanCountingKv {
-        fn get(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>> {
-            OrderedCatalogKv::get(&self.inner, key)
-        }
-
-        fn batch_get(&self, keys: &[Vec<u8>]) -> CatalogResult<Vec<Option<Vec<u8>>>> {
-            OrderedCatalogKv::batch_get(&self.inner, keys)
-        }
-
-        fn scan_prefix(
-            &self,
-            prefix: &[u8],
-            direction: RangeDirection,
-            limit: usize,
-        ) -> CatalogResult<Vec<RangeItem>> {
-            if prefix.starts_with(&crate::keys::family_prefix(
-                self.catalog,
-                crate::keys::KeyFamily::FilePartitionValue,
-            )) {
-                self.partition_value_scans
-                    .set(self.partition_value_scans.get().saturating_add(1));
-            }
-            OrderedCatalogKv::scan_prefix(&self.inner, prefix, direction, limit)
-        }
-
-        fn scan_range(
-            &self,
-            start: &[u8],
-            end: &[u8],
-            direction: RangeDirection,
-            limit: usize,
-        ) -> CatalogResult<Vec<RangeItem>> {
-            OrderedCatalogKv::scan_range(&self.inner, start, end, direction, limit)
-        }
-
-        fn read_conflict_fence(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>> {
-            OrderedCatalogKv::read_conflict_fence(&self.inner, key)
-        }
-    }
 }

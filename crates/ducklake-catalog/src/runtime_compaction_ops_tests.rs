@@ -15,7 +15,7 @@ mod tests {
     fn given_compaction_file_has_empty_row_id_when_parsed_then_row_id_is_unknown() {
         let parsed = compaction_payload_values(
             MERGE_ADJACENT_FILES,
-            b"source_file\t10\t1\nfile\t3\t10\tmain/table/merged.parquet\t2\t512\t\n",
+            b"source_file\t10\t1\nfile\t3\t10\tmain/table/merged.parquet\t2\t512\t\t\t\t\t\t\n",
         )
         .unwrap();
 
@@ -29,7 +29,7 @@ mod tests {
      {
         let parsed = compaction_payload_values(
             super::super::REWRITE_DELETE_FILES,
-            b"source_file\t10\t1\nsource_file\t20\t2\nfile\t3\t10\tmain/a/rewrite.parquet\t9\t512\t\nfile\t4\t20\tmain/b/rewrite.parquet\t8\t512\t\nfile_column_stats\t3\t10\t1\t9\t0\t2\t10\t\nfile_column_stats\t4\t20\t1\t8\t0\t3\t10\t\n",
+            b"source_file\t10\t1\nsource_file\t20\t2\nfile\t3\t10\tmain/a/rewrite.parquet\t9\t512\t\t\t\t\t\t\nfile\t4\t20\tmain/b/rewrite.parquet\t8\t512\t\t\t\t\t\t\nfile_column_stats\t3\t10\t1\t9\t0\t2\t10\t\t\t\t\nfile_column_stats\t4\t20\t1\t8\t0\t3\t10\t\t\t\t\n",
         )
         .unwrap();
 
@@ -50,7 +50,7 @@ mod tests {
      {
         let parsed = compaction_payload_values(
             MERGE_ADJACENT_FILES,
-            b"source_file\t10\t1\nsource_file\t20\t2\nfile\t3\t10\tmain/a/merged.parquet\t9\t512\t0\nfile\t4\t20\tmain/b/merged.parquet\t8\t512\t9\nfile_column_stats\t3\t10\t1\t9\t0\t2\t10\t\nfile_column_stats\t4\t20\t1\t8\t0\t3\t10\t\n",
+            b"source_file\t10\t1\nsource_file\t20\t2\nfile\t3\t10\tmain/a/merged.parquet\t9\t512\t0\t\t\t\t\t\nfile\t4\t20\tmain/b/merged.parquet\t8\t512\t9\t\t\t\t\t\nfile_column_stats\t3\t10\t1\t9\t0\t2\t10\t\t\t\t\nfile_column_stats\t4\t20\t1\t8\t0\t3\t10\t\t\t\t\n",
         )
         .unwrap();
 
@@ -83,7 +83,7 @@ mod tests {
         let mut payload = String::new();
         for table_id in 1..=100 {
             payload.push_str(&format!(
-                "source_file\t{table_id}\t{}\nfile\t{}\t{table_id}\tmain/table-{table_id}/merged.parquet\t2\t512\t0\nfile_partition\t{}\t{table_id}\t0\ttenant-{table_id}\nfile_column_stats\t{}\t{table_id}\t1\t2\t0\t1\t2\t\n",
+                "source_file\t{table_id}\t{}\nfile\t{}\t{table_id}\tmain/table-{table_id}/merged.parquet\t2\t512\t0\t\t\t\t\t\nfile_partition\t{}\t{table_id}\t0\ttenant-{table_id}\nfile_column_stats\t{}\t{table_id}\t1\t2\t0\t1\t2\t\t\t\t\n",
                 table_id + 1_000,
                 table_id + 2_000,
                 table_id + 2_000,
@@ -149,7 +149,7 @@ mod tests {
         let parsed = compaction_payload_values(
             MERGE_ADJACENT_FILES,
             format!(
-                "source_file\t10\t1\nfile\t3\t10\tmain/orders/merged.parquet\t2\t512\t0\t\t{}\t{}\n",
+                "source_file\t10\t1\nfile\t3\t10\tmain/orders/merged.parquet\t2\t512\t0\t\t{}\t{}\t\t\n",
                 create_snapshot.sequence.0, append_snapshot.sequence.0
         )
         .as_bytes(),

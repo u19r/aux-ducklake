@@ -224,7 +224,6 @@ mod tests {
         assert_eq!(compare_typed_scalars(decimal, "bad", "1"), None);
         assert_eq!(compare_typed_scalars(hugeint, "1.0", "1"), None);
         assert_eq!(compare_typed_scalars(double, "NaN", "1"), None);
-        assert_eq!(compare_typed_scalars(double, "inf", "1"), None);
         assert_eq!(compare_typed_scalars(double, "1", "not-a-number"), None);
     }
 
@@ -254,7 +253,7 @@ mod tests {
         assert!(!typed_extrema_are_invalid(
             normalize_catalog_scalar_type("BIGINT"),
             Some(0),
-            0,
+            3,
             None,
             None,
         ));
@@ -270,21 +269,21 @@ mod tests {
     }
 
     #[test]
-    fn given_text_values_when_compared_then_only_text_uses_lexical_order() {
+    fn given_values_of_ordered_types_when_compared_then_the_order_of_the_type_is_used() {
         assert_eq!(compare("VARCHAR", "10", "9"), Ordering::Less);
+        assert_eq!(compare("TIME", "09:30:00", "10:00:00"), Ordering::Less);
+        assert_eq!(compare("DATE", "2024-01-01", "2024-01-02"), Ordering::Less);
         assert_eq!(
-            compare_typed_scalars(
-                normalize_catalog_scalar_type("DATE"),
-                "2024-01-01",
-                "2024-01-02"
-            ),
-            None
+            compare("DATE", "0044-03-15 (BC)", "0044-03-15"),
+            Ordering::Less
         );
+        assert_eq!(compare("DOUBLE", "inf", "1"), Ordering::Greater);
         assert_eq!(
             normalize_catalog_scalar_type("VARCHAR[]"),
             CatalogScalarType::Unsupported
         );
     }
+
     #[test]
     fn given_zero_and_fractional_decimals_when_compared_then_numeric_order_is_preserved() {
         for (left, right, expected) in [

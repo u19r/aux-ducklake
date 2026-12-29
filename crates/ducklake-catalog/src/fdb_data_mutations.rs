@@ -1,13 +1,11 @@
 use crate::{
-    CommitAttemptId, DataFileId, DataFileRow, DeleteFileRow, FdbOrderedCatalogKv,
-    FileColumnStatsRow, FilePartitionValueRow, InlineFileDeletionRow, InlineTableFlush,
+    DataFileId, DataFileRow, DeleteFileRow, FdbOrderedCatalogKv, FileColumnStatsRow,
+    FilePartitionValueRow, InlineFileDeletionRow, InlineTableFlush,
     conflict_watermarks::stage_fdb_max_file_id_watermark,
     fdb_inline_tables::{InlineTableDeletePayload, InlineTablePayload},
     maintenance::ScheduledDataFileCleanupKind,
     snapshot_operations::SnapshotOperationKind,
 };
-
-const MAX_MUTATION_COMMIT_RETRIES: usize = 3;
 
 #[derive(Debug, Default)]
 struct FdbFileIdWatermark {
@@ -77,9 +75,12 @@ impl FdbDataMutation {
     }
 
     fn is_empty(&self) -> bool {
+        self.inline_flushes.is_empty() && self.has_only_inline_flushes()
+    }
+
+    fn has_only_inline_flushes(&self) -> bool {
         self.data_files.is_empty()
             && self.delete_files.is_empty()
-            && self.inline_flushes.is_empty()
             && self.partition_values.is_empty()
             && self.inline_file_deletions.is_empty()
             && self.file_column_stats.is_empty()
@@ -102,12 +103,25 @@ pub(crate) struct FdbAppendPartitionExpectation {
     pub(crate) partition_table_id: Option<crate::TableId>,
     pub(crate) partition_id: Option<u64>,
     pub(crate) value_count: usize,
+    /// The transaction gave the table this spec, or flushes inline rows, which
+    /// keep the spec that they were written under.
+    pub(crate) allows_other_specs: bool,
 }
 
 impl FdbAppendPartitionExpectation {
-    pub(crate) fn matches_current_table(self, table: &crate::TableRow) -> bool {
+    /// Only a writer that has not seen the current table must match its spec.
+    pub(crate) fn is_valid_for(
+        self,
+        table: &crate::TableRow,
+        read_order: Option<crate::CatalogOrderId>,
+    ) -> bool {
         if table.table_id != self.table_id {
             return false;
+        }
+        let writer_saw_table =
+            read_order.is_some_and(|read_order| table.validity.begin_order <= read_order);
+        if self.allows_other_specs || writer_saw_table {
+            return true;
         }
         match &table.partition {
             Some(partition) => {
@@ -125,9 +139,7 @@ impl FdbAppendPartitionExpectation {
 }
 
 #[derive(Debug, Clone)]
-struct FdbMutationPlan {
-    attempt: FdbMutationAttempt,
-    commit_metadata: crate::SnapshotCommitMetadata,
+pub(crate) struct FdbMutationPlan {
     mutation: FdbDataMutation,
     expired_delete_files: Vec<FdbExpiredDeleteFile>,
     snapshot_operations: Vec<(SnapshotOperationKind, crate::TableId)>,
@@ -137,10 +149,12 @@ struct FdbMutationPlan {
     inline_mutation: FdbInlineMutation,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct FdbMutationAttempt {
-    pub(crate) proposed_snapshot: Option<CommitAttemptId>,
-    pub(crate) recovery: Option<CommitAttemptId>,
+impl FdbMutationPlan {
+    fn is_empty(&self) -> bool {
+        self.mutation.is_empty()
+            && self.expired_delete_files.is_empty()
+            && self.inline_mutation.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -177,13 +191,11 @@ pub(crate) struct FdbRewriteDeleteMutation {
 
 mod commit;
 mod entrypoints;
-mod recovery;
 mod sizing;
 mod validation;
 
-use recovery::*;
+pub(crate) use commit::{StagedDataMutation, stage_data_mutation};
 use sizing::*;
-pub(crate) use validation::recover_committed_mutation;
 use validation::*;
 #[cfg(test)]
 #[path = "fdb_data_mutations_tests.rs"]

@@ -45,8 +45,7 @@ fn given_fenced_request_when_nonatomic_mutation_then_rejects_before_catalog_acce
         "ChangeViewComment",
         "CreateMacros",
         "DropMacros",
-        "SetConfigOption",
-        "ExpireSnapshots",
+        "CommitWithoutSnapshot",
         "RegisterInlineRows",
         "CommitDataMutation",
         "RemoveCleanupFiles",
@@ -218,6 +217,11 @@ fn given_native_catalog_when_fenced_effect_retries_or_races_then_publication_is_
 thread_local! {
     static BEFORE_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "foundationdb")]
+pub(crate) fn set_before_commit(action: Box<dyn FnOnce()>) {
+    BEFORE_COMMIT.replace(Some(action));
 }
 
 #[cfg(feature = "foundationdb")]

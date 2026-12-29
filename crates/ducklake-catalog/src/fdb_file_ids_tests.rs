@@ -30,6 +30,7 @@ fn given_mixed_file_mutation_when_ids_are_reserved_then_all_new_references_are_r
         partition_table_id: None,
         partition_id: None,
         value_count: 0,
+        allows_other_specs: false,
     };
     expectation.data_file_id = DataFileId(remap_file_id(&remaps, expectation.data_file_id.0));
     assert_eq!(expectation.data_file_id, DataFileId(100));

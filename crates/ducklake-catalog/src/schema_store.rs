@@ -1,10 +1,3 @@
-#[cfg(not(test))]
-use std::sync::OnceLock;
-
-#[cfg(not(test))]
-use crate::CatalogCacheNamespace;
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
     CatalogError, CatalogId, CatalogResult, KvBatch, MutableCatalogKv, OrderedCatalogKv,
     RangeDirection, SchemaId, SchemaRow, ValidityWindow,
@@ -14,11 +7,6 @@ use crate::{
     schema_version_state::stage_next_schema_version,
     store::{latest_snapshot, snapshot_row_for_next_sequence, stage_snapshot},
 };
-
-#[cfg(not(test))]
-static SCHEMA_ROWS_CACHE: OnceLock<
-    BoundedCache<(CatalogCacheNamespace, CatalogId, CatalogOrderId), Vec<SchemaRow>>,
-> = OnceLock::new();
 
 pub fn commit_create_schema_rows(
     kv: &mut impl MutableCatalogKv,
@@ -94,47 +82,15 @@ pub(crate) fn list_schema_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<SchemaRow>> {
-    #[cfg(test)]
-    {
-        list_schema_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let Some(latest) = latest_snapshot(kv, catalog)? else {
-            return list_schema_rows_uncached(kv, catalog);
-        };
-        let key = (kv.catalog_cache_namespace(), catalog, latest.order);
-        let cache = static_bounded_cache(&SCHEMA_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_schema_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_schema_rows_uncached(kv, catalog)
 }
 
 pub(crate) fn list_schema_rows_for_snapshot_cache(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
+    _snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<SchemaRow>> {
-    #[cfg(test)]
-    {
-        let _ = snapshot_order;
-        list_schema_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let key = (kv.catalog_cache_namespace(), catalog, snapshot_order);
-        let cache = static_bounded_cache(&SCHEMA_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_schema_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_schema_rows_uncached(kv, catalog)
 }
 
 pub(crate) fn list_schema_rows_uncached(

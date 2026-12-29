@@ -10,109 +10,163 @@ pub(super) fn accumulate_child_inline_stats(
     if column.children.is_empty() {
         return Ok(());
     }
-    let value = match decode_inline_stats_value(encoded)? {
+    match decode_inline_stats_value(encoded)? {
         InlineStatsValue::Null => {
-            for child in &column.children {
-                stats
-                    .entry(child.column_id)
-                    .or_insert_with(|| LiveColumnStats::new(child.scalar_type))
-                    .accumulate_null();
-            }
-            return Ok(());
+            accumulate_nested(stats, column, &LiveColumnStats::accumulate_null)
         }
         InlineStatsValue::Opaque => {
-            for child in &column.children {
-                stats
-                    .entry(child.column_id)
-                    .or_insert_with(|| LiveColumnStats::new(child.scalar_type))
-                    .accumulate_unknown();
-            }
-            return Ok(());
+            accumulate_nested(stats, column, &LiveColumnStats::accumulate_unknown);
         }
-        InlineStatsValue::Comparable(value) => value,
-    };
-    let type_name = column.column_type.to_ascii_lowercase();
-    if type_name == "list" || type_name.ends_with("[]") {
-        if let Some(child) = column.children.first() {
-            for item in parse_inline_list_values(&value) {
-                accumulate_inline_text_value(stats, child, item);
-            }
-        }
-        return Ok(());
-    }
-    if type_name == "struct" || type_name.starts_with("struct(") {
-        let fields = parse_inline_struct_values(&value);
-        for child in &column.children {
-            match fields.iter().find(|(name, _)| name == &child.name) {
-                Some((_, value)) => accumulate_inline_text_value(stats, child, value),
-                None => stats
-                    .entry(child.column_id)
-                    .or_insert_with(|| LiveColumnStats::new(child.scalar_type))
-                    .accumulate_null(),
-            }
-        }
+        InlineStatsValue::Comparable(value) => accumulate_nested_text(stats, column, &value),
     }
     Ok(())
 }
 
-pub(super) fn accumulate_inline_text_value(
+/// Applies one observation to every field below a column.
+fn accumulate_nested(
     stats: &mut BTreeMap<u64, LiveColumnStats>,
-    column: &InlineStatsChildColumn,
-    value: &str,
+    column: &InlineStatsColumn,
+    observe: &impl Fn(&mut LiveColumnStats),
 ) {
-    let value = value.trim();
-    if value.eq_ignore_ascii_case("NULL") {
-        stats
-            .entry(column.column_id)
-            .or_insert_with(|| LiveColumnStats::new(column.scalar_type))
-            .accumulate_null();
-        return;
+    for child in &column.children {
+        observe(column_stats(stats, child));
+        accumulate_nested(stats, child, observe);
     }
+}
+
+fn column_stats<'a>(
+    stats: &'a mut BTreeMap<u64, LiveColumnStats>,
+    column: &InlineStatsColumn,
+) -> &'a mut LiveColumnStats {
     stats
         .entry(column.column_id)
         .or_insert_with(|| LiveColumnStats::new(column.scalar_type))
-        .accumulate_comparable(unquote_inline_scalar(value));
 }
 
-pub(super) fn parse_inline_list_values(value: &str) -> Vec<&str> {
-    let trimmed = value.trim();
-    let Some(inner) = trimmed
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-    else {
-        return Vec::new();
+/// Observes the fields of a nested value from DuckDB's text of it. Text that
+/// does not have the expected form leaves the fields without bounds.
+fn accumulate_nested_text(
+    stats: &mut BTreeMap<u64, LiveColumnStats>,
+    column: &InlineStatsColumn,
+    value: &str,
+) {
+    let type_name = column.column_type.to_ascii_lowercase();
+    let is_observed = if type_name == "list" || type_name.ends_with(']') {
+        accumulate_list_text(stats, column, value)
+    } else if type_name == "map" || type_name.starts_with("map(") {
+        accumulate_map_text(stats, column, value)
+    } else if type_name == "struct" || type_name.starts_with("struct(") {
+        accumulate_struct_text(stats, column, value)
+    } else {
+        None
     };
-    split_inline_top_level(inner)
+    if is_observed.is_none() {
+        accumulate_nested(stats, column, &LiveColumnStats::accumulate_unknown);
+    }
 }
 
-pub(super) fn parse_inline_struct_values(value: &str) -> Vec<(String, &str)> {
-    let trimmed = value.trim();
-    let Some(inner) = trimmed
-        .strip_prefix('{')
-        .and_then(|value| value.strip_suffix('}'))
-    else {
-        return Vec::new();
+fn accumulate_list_text(
+    stats: &mut BTreeMap<u64, LiveColumnStats>,
+    column: &InlineStatsColumn,
+    value: &str,
+) -> Option<()> {
+    let [child] = column.children.as_slice() else {
+        return None;
     };
-    split_inline_top_level(inner)
+    for item in parse_inline_list_values(value)? {
+        accumulate_inline_text_value(stats, child, item);
+    }
+    Some(())
+}
+
+fn accumulate_map_text(
+    stats: &mut BTreeMap<u64, LiveColumnStats>,
+    column: &InlineStatsColumn,
+    value: &str,
+) -> Option<()> {
+    let [key_column, value_column] = column.children.as_slice() else {
+        return None;
+    };
+    for (key, value) in parse_inline_entries(value, '=')? {
+        accumulate_inline_text_value(stats, key_column, key);
+        accumulate_inline_text_value(stats, value_column, value);
+    }
+    Some(())
+}
+
+fn accumulate_struct_text(
+    stats: &mut BTreeMap<u64, LiveColumnStats>,
+    column: &InlineStatsColumn,
+    value: &str,
+) -> Option<()> {
+    let fields = parse_inline_entries(value, ':')?
         .into_iter()
-        .filter_map(|field| {
-            let (name, value) = field.split_once(':')?;
-            Some((unquote_inline_scalar(name.trim()), value.trim()))
+        .map(|(name, value)| (unquote_inline_scalar(name), value))
+        .collect::<Vec<_>>();
+    for child in &column.children {
+        let text = fields
+            .iter()
+            .find(|(name, _)| name == &child.name)
+            .map_or("NULL", |(_, value)| *value);
+        accumulate_inline_text_value(stats, child, text);
+    }
+    Some(())
+}
+
+fn accumulate_inline_text_value(
+    stats: &mut BTreeMap<u64, LiveColumnStats>,
+    column: &InlineStatsColumn,
+    value: &str,
+) {
+    if value.eq_ignore_ascii_case("NULL") {
+        column_stats(stats, column).accumulate_null();
+        accumulate_nested(stats, column, &LiveColumnStats::accumulate_null);
+        return;
+    }
+    let text = unquote_inline_scalar(value);
+    if column.children.is_empty() {
+        column_stats(stats, column).accumulate_comparable(text);
+    } else {
+        column_stats(stats, column).accumulate_opaque();
+        accumulate_nested_text(stats, column, &text);
+    }
+}
+
+fn parse_inline_list_values(value: &str) -> Option<Vec<&str>> {
+    let inner = value.trim().strip_prefix('[')?.strip_suffix(']')?;
+    Some(split_inline_top_level(inner, ','))
+}
+
+/// The names and values of a STRUCT, or the keys and values of a MAP.
+fn parse_inline_entries(value: &str, separator: char) -> Option<Vec<(&str, &str)>> {
+    let inner = value.trim().strip_prefix('{')?.strip_suffix('}')?;
+    split_inline_top_level(inner, ',')
+        .into_iter()
+        .map(|entry| {
+            let name = split_inline_top_level(entry, separator).first().copied()?;
+            let value = entry[name.len()..].trim_start().strip_prefix(separator)?;
+            Some((name, value.trim()))
         })
         .collect()
 }
 
-pub(super) fn split_inline_top_level(value: &str) -> Vec<&str> {
+/// Splits DuckDB's text of a nested value at the separators outside of quotes
+/// and brackets. Inside quotes a backslash escapes the next character.
+fn split_inline_top_level(value: &str, separator: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut quote = false;
     let mut depth = 0u32;
-    for (index, ch) in value.char_indices() {
+    let mut characters = value.char_indices();
+    while let Some((index, ch)) = characters.next() {
         match ch {
+            '\\' if quote => {
+                characters.next();
+            }
             '\'' => quote = !quote,
             '[' | '{' if !quote => depth += 1,
             ']' | '}' if !quote && depth > 0 => depth -= 1,
-            ',' if !quote && depth == 0 => {
+            _ if ch == separator && !quote && depth == 0 => {
                 parts.push(value[start..index].trim());
                 start = index + ch.len_utf8();
             }
@@ -126,10 +180,18 @@ pub(super) fn split_inline_top_level(value: &str) -> Vec<&str> {
     parts
 }
 
-pub(super) fn unquote_inline_scalar(value: &str) -> String {
+fn unquote_inline_scalar(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        trimmed[1..trimmed.len() - 1].replace("''", "'")
+        let mut text = String::with_capacity(trimmed.len());
+        let mut characters = trimmed[1..trimmed.len() - 1].chars();
+        while let Some(ch) = characters.next() {
+            match ch {
+                '\\' => text.extend(characters.next()),
+                _ => text.push(ch),
+            }
+        }
+        text
     } else {
         trimmed.to_owned()
     }

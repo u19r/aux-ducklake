@@ -1,449 +1,79 @@
-#[cfg(debug_assertions)]
-use std::sync::Mutex;
-use std::{collections::BTreeSet, ops::Deref};
-
-use foundationdb::options::MutationType;
+use std::collections::BTreeSet;
 
 use crate::{
-    CatalogError, CatalogResult, CommitAttemptRow, DataMutationCommit, FdbOrderedCatalogKv,
-    FoundationDbErrorClass, SnapshotRow, ValidityWindow,
-    conflict::commit_attempt_key,
+    CatalogError, CatalogId, CatalogOrderId, CatalogResult, DataFileId, DataFileRow,
+    DataMutationCommit, FdbOrderedCatalogKv, FileColumnStatsRow, FilePartitionValueRow,
+    OrderedCatalogKv, ValidityWindow,
     data_file_store::{
         data_file_next_row_id, reject_current_data_file_row_id_overlaps_except_with_latest_order,
         reject_proposed_data_file_row_id_overlaps,
     },
-    data_mutation_intents::DeleteFileMaterialization,
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest, FdbCommitUnit},
     fdb_data_mutation_staging::{
-        DeleteFileCommitOrders, stage_catalog_file_stats_version,
-        stage_data_file_without_watermark, stage_delete_file_without_watermark,
+        CurrentDeleteFile, stage_data_file_without_watermark, stage_delete_file_without_watermark,
         stage_expired_data_file, stage_expired_delete_file, stage_file_column_stats,
-        stage_file_partition_value, stage_inline_file_deletion, stage_snapshot,
-        stage_snapshot_operation, stage_table_file_stats_version,
+        stage_file_partition_value, stage_inline_file_deletions, stage_snapshot_operation,
+        stage_table_file_stats_version, stage_table_version,
     },
     fdb_data_mutations::*,
+    fdb_file_ids::claim_mutation_file_ids,
     fdb_inline_flushes::{prepare_inline_flushes, stage_prepared_inline_flushes},
     fdb_inline_tables::{prepare_inline_table_mutation, stage_prepared_inline_mutation},
-    fdb_runtime::{classify_fdb_error, map_fdb_error},
-    fdb_versionstamp::{committed_order, incomplete_order, versionstamped_value},
+    fdb_versionstamp::incomplete_order,
     file_partitions::remove_cached_file_partition_values,
     file_stats::remove_cached_file_column_stats_rows,
-    keys::{scheduled_data_file_cleanup_key, scheduled_delete_file_cleanup_key},
+    keys::{
+        current_delete_file_key, scheduled_data_file_cleanup_key, scheduled_delete_file_cleanup_key,
+    },
     maintenance::{encode_scheduled_data_cleanup_value, encode_scheduled_delete_cleanup_value},
     rows::current_timestamp_micros,
-    store::latest_snapshot,
+    runtime_metadata_ops::stored_table_stats::TableStatsChange,
+    runtime_trace::RuntimeSpan,
 };
 
-#[cfg(debug_assertions)]
-static LAST_COMMIT_UNKNOWN_INJECTION: Mutex<Option<String>> = Mutex::new(None);
-
-use crate::runtime_trace::RuntimeSpan;
-
 impl FdbOrderedCatalogKv {
-    pub(super) fn commit_planned_data_mutation(
+    /// Publishes the data mutation that `plan` builds at the unit's read
+    /// version. A repeated request that already committed returns no rows.
+    pub(crate) fn commit_data_mutation_plan(
         &self,
-        catalog: crate::CatalogId,
-        plan: FdbMutationPlan,
+        request: &FdbCommitRequest,
+        mut plan: impl FnMut(&FdbCommitUnit) -> CatalogResult<FdbMutationPlan>,
     ) -> CatalogResult<DataMutationCommit> {
-        if plan.mutation.is_empty()
-            && plan.expired_delete_files.is_empty()
-            && plan.inline_mutation.is_empty()
-        {
-            return Ok(DataMutationCommit::default());
-        }
-        let recovery_id = plan.attempt.recovery.or_else(|| {
-            mutation_recovery_attempt_id(
-                plan.attempt.proposed_snapshot,
-                &plan.commit_metadata,
-                &plan.mutation,
-                &plan.expired_delete_files,
-                &plan.snapshot_operations,
-                &plan.inline_mutation,
-            )
-        });
-        let mut last_retry_error = None;
-        for attempt_index in 0..=MAX_MUTATION_COMMIT_RETRIES {
-            match self.try_commit_data_mutation_versionstamped(
-                catalog,
-                plan.clone(),
-                attempt_index,
-                recovery_id,
-            )? {
-                MutationCommitAttempt::Done(result) => {
-                    crate::store::invalidate_runtime_read_context(catalog);
-                    return Ok(result);
-                }
-                MutationCommitAttempt::Retry(error) => {
-                    crate::runtime_metrics::record_runtime_measurement("fdb.mutation.retry", 1, 0);
-                    last_retry_error = Some(error);
-                }
+        match self.commit_unit(request, |unit| stage_data_mutation(unit, plan(unit)?))? {
+            FdbCommitOutcome::Committed { staged, order } => {
+                Ok(staged.into_commit(self, request.catalog, order))
+            }
+            FdbCommitOutcome::Unchanged(_) | FdbCommitOutcome::AlreadyCommitted(_) => {
+                Ok(DataMutationCommit::default())
             }
         }
-        Err(last_retry_error.unwrap_or_else(|| {
-            CatalogError::InvalidMutation(
-                "foundationdb data mutation retry loop did not run".to_owned(),
-            )
-        }))
     }
+}
 
-    pub(super) fn try_commit_data_mutation_versionstamped(
-        &self,
-        catalog: crate::CatalogId,
-        mut plan: FdbMutationPlan,
-        attempt_index: usize,
-        recovery_id: Option<crate::CommitAttemptId>,
-    ) -> CatalogResult<MutationCommitAttempt> {
-        let recovery_span = RuntimeSpan::enter("method.fdb_data_mutation.Recovery");
-        if let Some(result) = recover_committed_mutation(self, catalog, recovery_id)? {
-            recovery_span.finish(true);
-            return Ok(MutationCommitAttempt::Done(result));
-        }
-        recovery_span.finish(true);
-        let reserve_span = RuntimeSpan::enter("method.fdb_data_mutation.ReserveFileIds");
-        self.reserve_mutation_file_ids(
-            catalog,
-            &mut plan.mutation,
-            &mut plan.read_context.append_partitions,
-        )?;
-        reserve_span.finish(true);
-        let FdbMutationPlan {
-            attempt,
-            commit_metadata,
-            mutation,
-            expired_delete_files,
-            snapshot_operations,
-            row_id_overlap_policy,
-            expired_object_cleanup_policy,
-            read_context,
-            inline_mutation,
-        } = plan;
-        let attempt_id = attempt.proposed_snapshot;
-        let FdbDataMutation {
-            mut data_files,
-            delete_files,
-            inline_flushes,
-            partition_values,
-            mut inline_file_deletions,
-            file_column_stats,
-            dropped_data_file_ids,
-        } = mutation;
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.Preflight");
-        let mut delete_file_materializations = delete_files
-            .into_iter()
-            .map(DeleteFileMaterialization::historical_delete_file)
-            .collect::<Vec<_>>();
-        let latest = latest_snapshot(self, catalog)?;
-        let prepared_inline_mutation = if inline_mutation.is_empty() {
-            None
-        } else {
-            let commit_snapshot = attempt_id
-                .map(|attempt_id| u64::try_from(attempt_id.0))
-                .transpose()
-                .map_err(|_| CatalogError::Decode("commit snapshot exceeds u64".to_owned()))?
-                .map(crate::DuckLakeSnapshotId);
-            Some(prepare_inline_table_mutation(
-                self,
-                catalog,
-                inline_mutation.tables,
-                inline_mutation.payloads,
-                inline_mutation.deletes,
-                crate::InlineTableCommitContext {
-                    commit_snapshot,
-                    read_snapshot: None,
-                    commit_metadata: Some(&commit_metadata),
-                },
-            )?)
-        };
-        if should_reject_current_row_id_overlaps(row_id_overlap_policy, &inline_flushes) {
-            let dropped_data_file_id_set = dropped_data_file_ids
-                .iter()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            if dropped_data_file_id_set.is_empty() {
-                reject_proposed_data_file_row_id_overlaps(&data_files)?;
-            } else {
-                reject_current_data_file_row_id_overlaps_except_with_latest_order(
-                    self,
-                    catalog,
-                    &data_files,
-                    &dropped_data_file_id_set,
-                    latest.as_ref().map(|row| row.order),
-                )?;
-            }
-        }
+/// The rows of a staged data mutation. Orders that the commit assigns still
+/// hold the unit's placeholder.
+#[derive(Default)]
+pub(crate) struct StagedDataMutation {
+    data_files: Vec<DataFileRow>,
+    delete_files: Vec<DeleteFileRow>,
+    partition_values: Vec<FilePartitionValueRow>,
+    file_column_stats: Vec<FileColumnStatsRow>,
+    flushed_inline_count: usize,
+    inline_file_deletion_count: usize,
+    dropped_data_file_count: usize,
+}
 
-        let next_sequence = mutation_snapshot_sequence_from_latest(latest.as_ref(), attempt_id)?;
+impl StagedDataMutation {
+    pub(crate) fn into_commit(
+        mut self,
+        kv: &FdbOrderedCatalogKv,
+        catalog: CatalogId,
+        order: CatalogOrderId,
+    ) -> DataMutationCommit {
         let placeholder = incomplete_order();
-        let snapshot = SnapshotRow::new(placeholder, next_sequence)
-            .with_optional_commit_metadata(Some(&commit_metadata));
-        for row in &mut data_files {
-            if row.max_partial_order.is_some() {
-                row.validity.end_order = None;
-            } else {
-                row.validity = ValidityWindow::new(placeholder, None);
-            }
-        }
-        for materialization in &mut delete_file_materializations {
-            prepare_delete_file_for_versionstamped_commit(materialization.row_mut(), placeholder);
-        }
-        stage.finish(true);
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.DataContext");
-        let mut data_file_context = MutationDataFileContext::load(
-            self,
-            catalog,
-            &data_files,
-            &read_context.data_files,
-            materialized_inline_delete_file_data_file_ids(&delete_file_materializations),
-        )?;
-        let materialized_inline_file_deletions = materialized_inline_file_deletions(
-            self,
-            catalog,
-            &data_file_context,
-            &delete_file_materializations,
-            latest.as_ref(),
-        )?;
-        complete_materialized_delete_file_visibility(
-            &mut delete_file_materializations,
-            &materialized_inline_file_deletions,
-        );
-        for row in &mut inline_file_deletions {
-            row.validity = ValidityWindow::new(placeholder, None);
-        }
-        stage.finish(true);
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.Validation");
-        let prepared_inline_flushes = prepare_inline_flushes(self, catalog, &inline_flushes)?;
-        data_file_context.load_missing(
-            self,
-            catalog,
-            mutation_data_file_reference_ids(
-                &partition_values,
-                &delete_file_materializations,
-                &dropped_data_file_ids,
-            ),
-        )?;
-        stage.finish(true);
-
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.ConflictValidation");
-        let trx = self.create_transaction()?;
-        if let Some(fence) = read_context.snapshot_fence {
-            fence.stage(self, &trx, catalog)?;
-        }
-        let validates_with_row_id_watermark =
-            should_reject_current_row_id_overlaps(row_id_overlap_policy, &inline_flushes)
-                && dropped_data_file_ids.is_empty();
-        if validates_with_row_id_watermark {
-            reject_allocated_table_row_id_reuse_in_transaction(self, &trx, catalog, &data_files)?;
-        }
-        if reject_stale_data_file_targets_in_transaction(
-            self,
-            &trx,
-            catalog,
-            DataFileTargetValidation {
-                recovery_id,
-                read_order: read_context.order,
-                data_file_context: &data_file_context,
-                proposed_data_files: &data_files,
-                append_partitions: &read_context.append_partitions,
-                delete_files: &delete_file_materializations,
-                dropped_data_file_ids: &dropped_data_file_ids,
-            },
-        )? {
-            stage.finish(true);
-            return Ok(MutationCommitAttempt::Done(DataMutationCommit::default()));
-        }
-        stage.finish(true);
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.StageTransaction");
-        let staged_inline_flush_items =
-            match stage_prepared_inline_flushes(self, &trx, catalog, &prepared_inline_flushes) {
-                Ok(staged) => staged,
-                Err(CatalogError::ConflictFenceChanged { .. })
-                    if read_context.snapshot_fence.is_none() =>
-                {
-                    return Ok(MutationCommitAttempt::Done(DataMutationCommit::default()));
-                }
-                Err(error) => return Err(error),
-            };
-        if !inline_flushes.is_empty() && staged_inline_flush_items == 0 {
-            if read_context.snapshot_fence.is_some() {
-                return Err(CatalogError::InvalidMutation(
-                    "conflict committing fenced mutation: inline flush staged no rows".to_owned(),
-                ));
-            }
-            return Ok(MutationCommitAttempt::Done(DataMutationCommit::default()));
-        }
-        reject_existing_file_ids(
-            self,
-            &trx,
-            catalog,
-            &data_files,
-            &delete_file_materializations,
-        )?;
-        if !validates_with_row_id_watermark {
-            stage_current_data_file_conflicts(self, &trx, catalog, &data_files)?;
-        }
-        if let Some(recovery_id) = recovery_id {
-            let attempt = CommitAttemptRow::new(recovery_id, placeholder);
-            trx.atomic_op(
-                &self.namespaced_key(&commit_attempt_key(catalog, recovery_id)),
-                &versionstamped_value(
-                    &attempt.encode(),
-                    CommitAttemptRow::COMMIT_ORDER_BYTES_OFFSET,
-                )?,
-                MutationType::SetVersionstampedValue,
-            );
-        }
-        stage_snapshot(self, &trx, catalog, &snapshot)?;
-        if let Some(prepared) = &prepared_inline_mutation {
-            stage_prepared_inline_mutation(self, &trx, catalog, prepared)?;
-        }
-        for (kind, table_id) in snapshot_operations {
-            stage_snapshot_operation(self, &trx, catalog, placeholder, kind, table_id)?;
-        }
-        let mut file_watermark = FdbFileIdWatermark::default();
-        for row in &data_files {
-            stage_data_file_without_watermark(self, &trx, catalog, row)?;
-            if let Some(next_row_id) = data_file_next_row_id(row) {
-                crate::conflict_watermarks::stage_fdb_table_next_row_id(
-                    self,
-                    &trx,
-                    catalog,
-                    row.table_id,
-                    next_row_id,
-                );
-            }
-            file_watermark.observe(row.data_file_id.0);
-        }
-        let proposed_data_file_ids =
-            proposed_data_file_ids_for_delete_timeline(&data_files, &delete_file_materializations);
-        for row in &partition_values {
-            let data_file = data_file_context.get(row.data_file_id)?;
-            stage_file_partition_value(self, &trx, catalog, row, data_file);
-        }
-        for row in &file_column_stats {
-            stage_file_column_stats(self, &trx, catalog, row);
-        }
-        if !file_column_stats.is_empty() {
-            stage_catalog_file_stats_version(self, &trx, catalog)?;
-        }
-        for table_id in file_column_stats
-            .iter()
-            .map(|row| row.table_id)
-            .collect::<BTreeSet<_>>()
-        {
-            stage_table_file_stats_version(self, &trx, catalog, table_id)?;
-        }
-        for materialization in &delete_file_materializations {
-            let row = materialization.row();
-            let data_file = data_file_context.get(row.data_file_id)?;
-            let timeline_order =
-                delete_file_timeline_order_for_commit(&proposed_data_file_ids, row, placeholder);
-            stage_delete_file_without_watermark(
-                self,
-                &trx,
-                catalog,
-                data_file,
-                row,
-                DeleteFileCommitOrders {
-                    begin: row.validity.begin_order,
-                    timeline: timeline_order,
-                    table_change: placeholder,
-                },
-            )?;
-            file_watermark.observe(row.delete_file_id.0);
-        }
-        for row in &materialized_inline_file_deletions {
-            stage_materialized_inline_file_deletion(self, &trx, catalog, row)?;
-        }
-        for row in &inline_file_deletions {
-            stage_inline_file_deletion(self, &trx, catalog, row)?;
-        }
-        if !inline_file_deletions.is_empty() {
-            file_watermark.observe(snapshot.sequence.0);
-        }
-        file_watermark.stage(self, &trx, catalog);
-        let cleanup_schedule_start_micros = current_timestamp_micros();
-        let dropped_data_files = dropped_data_file_ids
-            .iter()
-            .map(|data_file_id| data_file_context.get(*data_file_id).cloned())
-            .collect::<CatalogResult<Vec<_>>>()?;
-        for mut row in dropped_data_files {
-            let data_file_id = row.data_file_id;
-            row.validity.end_order = Some(placeholder);
-            stage_expired_data_file(self, &trx, catalog, &row)?;
-            if let ExpiredObjectCleanupPolicy::Schedule(cleanup_kind) =
-                expired_object_cleanup_policy
-            {
-                let key = scheduled_data_file_cleanup_key(catalog, data_file_id);
-                let value = encode_scheduled_data_cleanup_value(
-                    cleanup_kind,
-                    cleanup_schedule_start_micros,
-                );
-                self.stage_transaction_value(&trx, &key, &value)?;
-            }
-        }
-        for expired in expired_delete_files {
-            let mut row = expired.delete_file.clone();
-            row.validity.end_order = Some(placeholder);
-            stage_expired_delete_file(self, &trx, catalog, expired.table_id, &row)?;
-            if matches!(
-                expired_object_cleanup_policy,
-                ExpiredObjectCleanupPolicy::Schedule(_)
-            ) {
-                let key = scheduled_delete_file_cleanup_key(catalog, row.delete_file_id);
-                let value = encode_scheduled_delete_cleanup_value(
-                    expired.table_id,
-                    cleanup_schedule_start_micros,
-                );
-                self.stage_transaction_value(&trx, &key, &value)?;
-            }
-        }
-        stage.finish(true);
-        reject_oversized_staged_data_mutation(&trx)?;
-
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.CommitTransaction");
-        let versionstamp = trx.get_versionstamp();
-        // A maybe-committed result must not reuse the preparation's absent
-        // receipt.
-        crate::catalog_request_read_set::invalidate_after_mutation(catalog);
-        if let Err(error) = commit_transaction(trx, attempt_id) {
-            let error_class = classify_fdb_error(error);
-            if read_context.snapshot_fence.is_none()
-                && !inline_flushes.is_empty()
-                && error_class == FoundationDbErrorClass::RetryableNotCommitted
-            {
-                return Ok(MutationCommitAttempt::Done(DataMutationCommit::default()));
-            }
-            match mutation_failure_action(error_class, attempt_index) {
-                MutationFailureAction::RecoverMaybeCommitted => {
-                    let recovery_span = RuntimeSpan::enter("method.fdb_data_mutation.Recovery");
-                    if let Some(result) = recover_committed_mutation(self, catalog, recovery_id)? {
-                        recovery_span.finish(true);
-                        return Ok(MutationCommitAttempt::Done(result));
-                    }
-                    recovery_span.finish(true);
-                }
-                MutationFailureAction::Retry => {
-                    return Ok(MutationCommitAttempt::Retry(map_fdb_error(error)));
-                }
-                MutationFailureAction::ReturnError => {}
-            }
-            let catalog_error = map_fdb_error(error);
-            return Err(mutation_final_error(
-                catalog_error,
-                error_class,
-                attempt_index,
-            ));
-        }
-
-        let order = committed_order(
-            crate::fdb_runtime::wait_for_fdb("wait.fdb.versionstamp", versionstamp)
-                .map_err(map_fdb_error)?
-                .deref(),
-        )?;
-        stage.finish(true);
-        let stage = RuntimeSpan::enter("method.fdb_data_mutation.Finalize");
-        for row in &mut data_files {
-            if row.max_partial_order.is_some() {
-                row.validity.end_order = None;
+        for row in &mut self.data_files {
+            if row.published_order.is_some() {
+                row.published_order = Some(order);
                 if row.max_partial_order == Some(placeholder) {
                     row.max_partial_order = Some(order);
                 }
@@ -451,114 +81,360 @@ impl FdbOrderedCatalogKv {
                 row.validity = ValidityWindow::new(order, None);
             }
         }
-        for materialization in &mut delete_file_materializations {
-            if materialization.row().validity.begin_order == placeholder {
-                materialization.row_mut().validity = ValidityWindow::new(order, None);
+        for row in &mut self.delete_files {
+            if row.validity.begin_order == placeholder {
+                row.validity = ValidityWindow::new(order, None);
             }
-            if materialization.row().max_partial_order == Some(placeholder) {
-                materialization.row_mut().max_partial_order = Some(order);
+            if row.max_partial_order == Some(placeholder) {
+                row.max_partial_order = Some(order);
             }
         }
-        for row in &mut inline_file_deletions {
-            row.validity = ValidityWindow::new(order, None);
+        for row in &self.partition_values {
+            remove_cached_file_partition_values(kv, catalog, row.data_file_id);
         }
-        for row in &partition_values {
-            remove_cached_file_partition_values(self, catalog, row.data_file_id);
+        remove_cached_file_column_stats_rows(kv, catalog, &self.file_column_stats);
+        DataMutationCommit {
+            data_files: self.data_files,
+            delete_files: self.delete_files,
+            partition_value_count: self.partition_values.len(),
+            file_column_stats_count: self.file_column_stats.len(),
+            flushed_inline_count: self.flushed_inline_count,
+            inline_file_deletion_count: self.inline_file_deletion_count,
+            dropped_data_file_count: self.dropped_data_file_count,
         }
-        remove_cached_file_column_stats_rows(self, catalog, &file_column_stats);
-        stage.finish(true);
-        Ok(MutationCommitAttempt::Done(DataMutationCommit {
-            data_files,
-            delete_files: DeleteFileMaterialization::rows(&delete_file_materializations),
-            partition_value_count: partition_values.len(),
-            file_column_stats_count: file_column_stats.len(),
-            flushed_inline_count: inline_flushes.len(),
-            inline_file_deletion_count: inline_file_deletions.len(),
-            dropped_data_file_count: dropped_data_file_ids.len(),
-        }))
     }
 }
 
-fn reject_oversized_staged_data_mutation(
-    transaction: &foundationdb::Transaction,
-) -> CatalogResult<()> {
-    let approximate_size =
-        crate::fdb_runtime::wait_for_fdb("wait.fdb.size", transaction.get_approximate_size())
-            .map_err(map_fdb_error)?;
-    let approximate_size = usize::try_from(approximate_size).map_err(|_| {
-        CatalogError::InvalidMutation(
-            "foundationdb returned a negative staged data mutation size".to_owned(),
-        )
-    })?;
-    if approximate_size <= FdbOrderedCatalogKv::MAX_COMMIT_BYTES {
-        return Ok(());
+/// Adds the current delete files of the dropped data files. A delete file does
+/// not outlive its data file.
+fn with_delete_files_of_dropped(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    mut expired: Vec<FdbExpiredDeleteFile>,
+    data_files: &MutationDataFileContext,
+    dropped_data_file_ids: &[DataFileId],
+) -> CatalogResult<Vec<FdbExpiredDeleteFile>> {
+    let covered = expired
+        .iter()
+        .map(|row| row.delete_file.data_file_id)
+        .collect::<BTreeSet<_>>();
+    let keys = dropped_data_file_ids
+        .iter()
+        .filter(|id| !covered.contains(id))
+        .map(|id| current_delete_file_key(catalog, *id))
+        .collect::<Vec<_>>();
+    for value in kv.batch_get(&keys)?.into_iter().flatten() {
+        let delete_file = DeleteFileRow::decode(&value)?;
+        expired.push(FdbExpiredDeleteFile {
+            table_id: data_files.get(delete_file.data_file_id)?.table_id,
+            delete_file,
+        });
     }
-    Err(CatalogError::InvalidMutation(format!(
-        "staged foundationdb data mutation is {approximate_size} bytes, over {} byte limit",
-        FdbOrderedCatalogKv::MAX_COMMIT_BYTES
-    )))
+    Ok(expired)
 }
 
-fn commit_transaction(
-    transaction: foundationdb::Transaction,
-    attempt_id: Option<crate::CommitAttemptId>,
-) -> Result<(), foundationdb::FdbError> {
-    #[cfg(test)]
-    crate::snapshot_fence::snapshot_fence_tests::invoke_before_commit();
-    inject_commit_unknown("before", attempt_id)?;
-    crate::fdb_runtime::record_transaction_usage(&transaction);
-    crate::fdb_runtime::wait_for_fdb("wait.fdb.commit", transaction.commit())
-        .map(|_| ())
-        .map_err(|error| *error)?;
-    inject_commit_unknown("after", attempt_id)
-}
-
-#[cfg(debug_assertions)]
-fn inject_commit_unknown(
-    stage: &str,
-    attempt_id: Option<crate::CommitAttemptId>,
-) -> Result<(), foundationdb::FdbError> {
-    let Ok(request) = std::env::var("AUX_DUCKLAKE_TEST_FDB_COMMIT_UNKNOWN_ONCE") else {
-        return Ok(());
-    };
-    let Some((requested_stage, requested_attempt)) = request.split_once(':') else {
-        return Ok(());
-    };
-    let Some(attempt_id) = attempt_id else {
-        return Ok(());
-    };
-    let receipt = std::env::var_os("AUX_DUCKLAKE_TEST_FDB_COMMIT_UNKNOWN_RECEIPT");
-    let matches_attempt = if requested_attempt == "any" {
-        // The caller arms this receipt after schema setup, so startup commits
-        // cannot consume the fault intended for the first data mutation.
-        receipt.as_ref().is_some_and(|path| {
-            std::fs::read_to_string(path).is_ok_and(|contents| contents == "armed")
-        })
+/// Validates a data mutation at the unit's read version and stages it.
+pub(crate) fn stage_data_mutation(
+    unit: &FdbCommitUnit,
+    mut plan: FdbMutationPlan,
+) -> CatalogResult<StagedDataMutation> {
+    if plan.is_empty() {
+        return Ok(StagedDataMutation::default());
+    }
+    let FdbCommitUnit {
+        kv,
+        trx,
+        catalog,
+        latest,
+        snapshot,
+        ..
+    } = unit;
+    let catalog = *catalog;
+    let placeholder = snapshot.order;
+    claim_mutation_file_ids(
+        unit,
+        &mut plan.mutation,
+        &mut plan.read_context.append_partitions,
+    )?;
+    let FdbMutationPlan {
+        mutation,
+        expired_delete_files,
+        snapshot_operations,
+        row_id_overlap_policy,
+        expired_object_cleanup_policy,
+        read_context,
+        inline_mutation,
+        ..
+    } = plan;
+    let is_only_inline_flush = mutation.has_only_inline_flushes() && inline_mutation.is_empty();
+    let FdbDataMutation {
+        mut data_files,
+        mut delete_files,
+        inline_flushes,
+        partition_values,
+        mut inline_file_deletions,
+        file_column_stats,
+        dropped_data_file_ids,
+    } = mutation;
+    let stage = RuntimeSpan::enter("method.fdb_data_mutation.Preflight");
+    let prepared_inline_flushes = prepare_inline_flushes(kv, catalog, &inline_flushes)?;
+    let prepared_inline_mutation = if inline_mutation.is_empty() {
+        None
     } else {
-        requested_attempt.parse::<u128>().ok() == Some(attempt_id.0)
+        Some(prepare_inline_table_mutation(
+            unit,
+            inline_mutation,
+            &prepared_inline_flushes,
+        )?)
     };
-    if requested_stage != stage || !matches_attempt {
-        return Ok(());
+    if should_reject_current_row_id_overlaps(row_id_overlap_policy, &inline_flushes) {
+        let dropped_data_file_id_set = dropped_data_file_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if dropped_data_file_id_set.is_empty() {
+            reject_proposed_data_file_row_id_overlaps(&data_files)?;
+        } else {
+            reject_current_data_file_row_id_overlaps_except_with_latest_order(
+                kv,
+                catalog,
+                &data_files,
+                &dropped_data_file_id_set,
+                latest.as_ref().map(|row| row.order),
+            )?;
+        }
     }
-    let Ok(mut last_request) = LAST_COMMIT_UNKNOWN_INJECTION.lock() else {
-        return Ok(());
-    };
-    if last_request.as_ref() == Some(&request) {
-        return Ok(());
-    }
-    if let Some(path) = receipt
-        && std::fs::write(path, format!("{stage}:{}", attempt_id.0)).is_err()
-    {
-        return Ok(());
-    }
-    *last_request = Some(request);
-    Err(foundationdb::FdbError::from_code(1021))
-}
 
-#[cfg(not(debug_assertions))]
-const fn inject_commit_unknown(
-    _stage: &str,
-    _attempt_id: Option<crate::CommitAttemptId>,
-) -> Result<(), foundationdb::FdbError> {
-    Ok(())
+    for row in &mut data_files {
+        if row.max_partial_order.is_some() {
+            row.published_order = Some(placeholder);
+        }
+        if row.published_order.is_some() {
+            row.validity.end_order = None;
+        } else {
+            row.validity = ValidityWindow::new(placeholder, None);
+        }
+    }
+    for row in &mut delete_files {
+        prepare_delete_file_for_versionstamped_commit(row, placeholder);
+    }
+    stage.finish(true);
+    let stage = RuntimeSpan::enter("method.fdb_data_mutation.DataContext");
+    let mut data_file_context = MutationDataFileContext::new(&data_files, &read_context.data_files);
+    for row in &mut inline_file_deletions {
+        row.validity = ValidityWindow::new(placeholder, None);
+    }
+    stage.finish(true);
+    let stage = RuntimeSpan::enter("method.fdb_data_mutation.Validation");
+    data_file_context.load_missing(
+        kv,
+        catalog,
+        mutation_data_file_reference_ids(
+            &partition_values,
+            &delete_files,
+            &inline_file_deletions,
+            &dropped_data_file_ids,
+        ),
+    )?;
+    stage.finish(true);
+
+    let stage = RuntimeSpan::enter("method.fdb_data_mutation.ConflictValidation");
+    if let Some(fence) = read_context.snapshot_fence {
+        fence.stage(kv, trx, catalog)?;
+    }
+    let validates_with_row_id_watermark =
+        should_reject_current_row_id_overlaps(row_id_overlap_policy, &inline_flushes)
+            && dropped_data_file_ids.is_empty();
+    if validates_with_row_id_watermark {
+        reject_allocated_table_row_id_reuse_in_transaction(kv, trx, catalog, &data_files)?;
+    }
+    reject_stale_data_file_targets_in_transaction(
+        kv,
+        trx,
+        catalog,
+        DataFileTargetValidation {
+            read_order: read_context.order,
+            data_file_context: &data_file_context,
+            proposed_data_files: &data_files,
+            append_partitions: &read_context.append_partitions,
+            delete_files: &delete_files,
+            inline_file_deletions: &inline_file_deletions,
+            dropped_data_file_ids: &dropped_data_file_ids,
+        },
+    )?;
+    stage.finish(true);
+    let stage = RuntimeSpan::enter("method.fdb_data_mutation.StageTransaction");
+    let staged_inline_flush_items =
+        stage_prepared_inline_flushes(kv, trx, catalog, &prepared_inline_flushes)?;
+    if !inline_flushes.is_empty() && staged_inline_flush_items == 0 {
+        if read_context.snapshot_fence.is_some() || read_context.order.is_none() {
+            return Err(CatalogError::InvalidMutation(
+                "conflict flushing inline data: the inline rows were already flushed".to_owned(),
+            ));
+        }
+        if is_only_inline_flush {
+            return Ok(StagedDataMutation::default());
+        }
+    }
+    reject_existing_file_ids(kv, trx, catalog, &data_files, &delete_files)?;
+    if !validates_with_row_id_watermark {
+        stage_current_data_file_conflicts(kv, trx, catalog, &data_files)?;
+    }
+    if let Some(prepared) = &prepared_inline_mutation {
+        stage_prepared_inline_mutation(unit, prepared)?;
+    }
+    let mut stats = TableStatsChange::default();
+    for (kind, table_id) in snapshot_operations {
+        if kind == SnapshotOperationKind::RewriteDelete {
+            stats.rewrite_rows(table_id);
+        }
+        stage_snapshot_operation(kv, trx, catalog, placeholder, kind, table_id)?;
+    }
+    let mut file_watermark = FdbFileIdWatermark::default();
+    for row in &data_files {
+        stage_data_file_without_watermark(kv, trx, catalog, row)?;
+        // A file that stores earlier rows again allocates no row ids.
+        if row.published_order.is_none()
+            && let Some(next_row_id) = data_file_next_row_id(row)
+        {
+            crate::conflict_watermarks::stage_fdb_table_next_row_id(
+                kv,
+                trx,
+                catalog,
+                row.table_id,
+                next_row_id,
+            );
+        }
+        file_watermark.observe(row.data_file_id.0);
+    }
+    for row in &partition_values {
+        data_file_context.get(row.data_file_id)?;
+        stage_file_partition_value(kv, trx, catalog, row);
+    }
+    for row in &file_column_stats {
+        stage_file_column_stats(kv, trx, catalog, row);
+    }
+    file_column_stats.is_empty();
+    for table_id in file_column_stats
+        .iter()
+        .map(|row| row.table_id)
+        .collect::<BTreeSet<_>>()
+    {
+        stage_table_file_stats_version(kv, trx, catalog, table_id)?;
+    }
+    let current_delete_files = CurrentDeleteFile::fetch(
+        kv,
+        trx,
+        catalog,
+        &delete_files.iter().map(|row| row.data_file_id).collect(),
+    )?;
+    let mut deleted_from = BTreeSet::new();
+    for row in &delete_files {
+        let data_file = data_file_context.get(row.data_file_id)?;
+        if deleted_from.insert(data_file.table_id) {
+            stage_table_version(kv, trx, catalog, data_file.table_id)?;
+        }
+        let current = current_delete_files.get(&row.data_file_id);
+        stage_delete_file_without_watermark(kv, trx, catalog, data_file, row, current)?;
+        file_watermark.observe(row.delete_file_id.0);
+    }
+    stage_inline_file_deletions(kv, trx, catalog, &inline_file_deletions)?;
+    if !inline_file_deletions.is_empty() {
+        file_watermark.observe(snapshot.sequence.0);
+    }
+    file_watermark.stage(kv, trx, catalog);
+    let cleanup_schedule_start_micros = current_timestamp_micros();
+    let dropped_data_files = dropped_data_file_ids
+        .iter()
+        .map(|data_file_id| data_file_context.get(*data_file_id).cloned())
+        .collect::<CatalogResult<Vec<_>>>()?;
+    for table_id in inline_file_deletions
+        .iter()
+        .map(|row| row.table_id)
+        .chain(expired_delete_files.iter().map(|row| row.table_id))
+        .collect::<BTreeSet<_>>()
+    {
+        stage_table_version(kv, trx, catalog, table_id)?;
+    }
+    let files_are_replaced = expired_object_cleanup_policy
+        == ExpiredObjectCleanupPolicy::Schedule(
+            ScheduledDataFileCleanupKind::CompactionReplacement,
+        );
+    for file in &dropped_data_files {
+        if files_are_replaced {
+            stats.move_file(file);
+        } else {
+            stats.remove_file(file);
+        }
+    }
+    for flush in &prepared_inline_flushes {
+        stats.flush_inline_rows(flush.table_id(), flush.flushed_rows().count() as u64);
+    }
+    if let Some(prepared) = &prepared_inline_mutation {
+        prepared.record_stats(&mut stats);
+    }
+    stats.add_files(&data_files, &file_column_stats);
+    for mut row in dropped_data_files {
+        let data_file_id = row.data_file_id;
+        row.validity.end_order = Some(placeholder);
+        row.replaced = files_are_replaced;
+        stage_expired_data_file(kv, trx, catalog, &row)?;
+        if let ExpiredObjectCleanupPolicy::Schedule(cleanup_kind) = expired_object_cleanup_policy {
+            let key = scheduled_data_file_cleanup_key(catalog, data_file_id);
+            let value =
+                encode_scheduled_data_cleanup_value(cleanup_kind, cleanup_schedule_start_micros);
+            kv.stage_transaction_value(trx, &key, &value)?;
+        }
+    }
+    let expired_delete_files = with_delete_files_of_dropped(
+        kv,
+        catalog,
+        expired_delete_files,
+        &data_file_context,
+        &dropped_data_file_ids,
+    )?;
+    let expired_delete_file_tables = expired_delete_files
+        .iter()
+        .map(|expired| expired.table_id)
+        .collect::<Vec<_>>();
+    let expired_delete_files = CurrentDeleteFile::with_timeline_keys(
+        kv,
+        catalog,
+        expired_delete_files
+            .into_iter()
+            .map(|expired| {
+                let mut row = expired.delete_file;
+                row.validity.end_order = Some(placeholder);
+                row
+            })
+            .collect(),
+    )?;
+    for (table_id, expired) in expired_delete_file_tables
+        .into_iter()
+        .zip(&expired_delete_files)
+    {
+        stage_expired_delete_file(kv, trx, catalog, table_id, expired)?;
+        if matches!(
+            expired_object_cleanup_policy,
+            ExpiredObjectCleanupPolicy::Schedule(_)
+        ) {
+            let key = scheduled_delete_file_cleanup_key(catalog, expired.row.delete_file_id);
+            let value =
+                encode_scheduled_delete_cleanup_value(table_id, cleanup_schedule_start_micros);
+            kv.stage_transaction_value(trx, &key, &value)?;
+        }
+    }
+    stats.stage(unit)?;
+    kv.forget_known_rows();
+    stage.finish(true);
+    unit.mark_changed();
+    Ok(StagedDataMutation {
+        data_files,
+        delete_files,
+        partition_values,
+        file_column_stats,
+        flushed_inline_count: inline_flushes.len(),
+        inline_file_deletion_count: inline_file_deletions.len(),
+        dropped_data_file_count: dropped_data_file_ids.len(),
+    })
 }

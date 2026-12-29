@@ -1,7 +1,7 @@
 #[cfg(debug_assertions)]
 use std::sync::{Barrier, Mutex, OnceLock};
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     ops::Deref,
     sync::Arc,
@@ -13,26 +13,23 @@ use foundationdb::{
 };
 
 use crate::{
-    CatalogCacheNamespace, CatalogError, CatalogResult, DataFileChangeKind, DataFileRow,
-    MetadataSettingRow, SnapshotRow, ValidityWindow,
+    CatalogCacheNamespace, CatalogError, CatalogResult, DataFileRow, MetadataSettingRow,
+    SnapshotRow, ValidityWindow,
     conflict_watermarks::stage_fdb_conflict_watermarks_initialized,
-    fdb_data_mutation_staging::stage_data_file,
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest},
+    fdb_data_mutation_staging::{stage_data_file, stage_expired_data_file},
     fdb_runtime::{map_fdb_commit_error, map_fdb_error, shared_foundationdb_database},
     fdb_versionstamp::{
-        append_versionstamp_offset, committed_order, data_file_end_key_order_offset,
-        estimate_versionstamped_append_bytes, estimate_versionstamped_expire_bytes,
-        incomplete_order, snapshot_data_file_change_key_order_offset, snapshot_key_order_offset,
-        snapshot_timestamp_key_order_offset, table_data_file_change_key_order_offset,
-        versionstamped_value,
+        append_versionstamp_offset, committed_order, incomplete_order, snapshot_key_order_offset,
+        snapshot_timestamp_key_order_offset,
     },
     keys::{
-        conflict_watermarks_initialized_key, current_data_file_key, data_file_begin_key,
-        data_file_end_key, data_file_key, snapshot_data_file_change_key, snapshot_key,
-        snapshot_timestamp_key, table_data_file_change_key,
+        conflict_watermarks_initialized_key, data_file_key, snapshot_key, snapshot_timestamp_key,
     },
     kv::OrderedCatalogKv,
     metadata_settings::metadata_setting_key,
-    store::{latest_snapshot, latest_snapshot_uncached, stage_fdb_snapshot_indexes},
+    runtime_metadata_ops::stored_table_stats::clear_table_stats,
+    store::{latest_snapshot_uncached, stage_fdb_snapshot_indexes},
 };
 
 #[derive(Clone)]
@@ -40,6 +37,19 @@ pub struct FdbOrderedCatalogKv {
     db: Arc<Database>,
     key_prefix: Vec<u8>,
     read_version: Option<i64>,
+    // The rows of an open commit unit. FoundationDB refuses to read back a key
+    // that the same transaction wrote with a versionstamp.
+    unit_rows: Option<Arc<std::sync::Mutex<UnitRows>>>,
+    pub(crate) read_ahead: Option<Arc<crate::fdb_read_ahead::ReadAhead>>,
+}
+
+type RowsByKey = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+#[derive(Default)]
+struct UnitRows {
+    staged: RowsByKey,
+    /// Rows that the unit read together before it needed them.
+    known: RowsByKey,
 }
 
 impl FdbOrderedCatalogKv {
@@ -71,6 +81,129 @@ impl FdbOrderedCatalogKv {
             db,
             key_prefix: key_prefix.into(),
             read_version: None,
+            unit_rows: None,
+            read_ahead: None,
+        }
+    }
+
+    /// Reads at a version newer than any this process already observed, even
+    /// inside a runtime read context.
+    pub(crate) fn with_fresh_read_version(&self) -> CatalogResult<Self> {
+        Ok(Self {
+            db: Arc::clone(&self.db),
+            key_prefix: self.key_prefix.clone(),
+            read_version: Some(self.fetch_fresh_read_version()?),
+            unit_rows: None,
+            read_ahead: None,
+        })
+    }
+
+    pub(crate) fn with_unit_rows(mut self) -> Self {
+        self.unit_rows = Some(Arc::default());
+        self
+    }
+
+    fn unit_rows(&self) -> Option<std::sync::MutexGuard<'_, UnitRows>> {
+        self.unit_rows.as_ref().map(|rows| {
+            rows.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+    }
+
+    pub(crate) fn remember_staged_row(&self, key: Vec<u8>, value: Option<Vec<u8>>) {
+        if let Some(mut rows) = self.unit_rows() {
+            rows.staged.insert(key, value);
+        }
+    }
+
+    pub(crate) fn has_staged_row(&self, key: &[u8]) -> bool {
+        self.unit_rows()
+            .is_some_and(|rows| rows.staged.contains_key(key))
+    }
+
+    /// Keeps rows that the unit's transaction read, so that no later step of
+    /// the unit reads them again.
+    pub(crate) fn remember_known_rows(
+        &self,
+        known: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>)>,
+    ) {
+        if let Some(mut rows) = self.unit_rows() {
+            rows.known.extend(known);
+        }
+    }
+
+    /// Forgets those rows once the unit staged changes to them.
+    pub(crate) fn forget_known_rows(&self) {
+        if let Some(mut rows) = self.unit_rows() {
+            rows.known.clear();
+        }
+    }
+
+    /// What the unit staged or this view already read of each key, if anything.
+    fn find_unit_rows(&self, keys: &[Vec<u8>]) -> Option<Vec<Option<Option<Vec<u8>>>>> {
+        let rows = self
+            .unit_rows()
+            .filter(|rows| !rows.staged.is_empty() || !rows.known.is_empty());
+        let read_ahead = self.read_ahead.as_deref();
+        if rows.is_none() && read_ahead.is_none() {
+            return None;
+        }
+        // A staged row replaces what was read before.
+        let find_row = |key: &Vec<u8>| {
+            rows.as_ref()
+                .and_then(|rows| rows.staged.get(key).or_else(|| rows.known.get(key)))
+                .or_else(|| read_ahead?.find_row(key))
+                .cloned()
+        };
+        Some(keys.iter().map(find_row).collect())
+    }
+
+    /// Reads `keys` with `fetch`, except those that the unit staged or knows.
+    pub(crate) fn fetch_unknown_rows(
+        &self,
+        keys: &[Vec<u8>],
+        fetch: impl FnOnce(&[Vec<u8>]) -> CatalogResult<Vec<Option<Vec<u8>>>>,
+    ) -> CatalogResult<Vec<Option<Vec<u8>>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(found) = self.find_unit_rows(keys) else {
+            return fetch(keys);
+        };
+        let unknown = keys
+            .iter()
+            .zip(&found)
+            .filter(|(_, found)| found.is_none())
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        let fetched = if unknown.is_empty() {
+            Vec::new()
+        } else {
+            fetch(&unknown)?
+        };
+        let mut fetched = fetched.into_iter();
+        found
+            .into_iter()
+            .map(|found| {
+                found.or_else(|| fetched.next()).ok_or_else(|| {
+                    CatalogError::Backend("catalog batch has wrong key count".to_owned())
+                })
+            })
+            .collect()
+    }
+
+    /// Replaces the values of keys that the open commit unit has staged.
+    pub(crate) fn overlay_staged_rows(&self, keys: &[Vec<u8>], values: &mut [Option<Vec<u8>>]) {
+        let Some(rows) = self.unit_rows() else {
+            return;
+        };
+        if rows.staged.is_empty() {
+            return;
+        }
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(staged) = rows.staged.get(key) {
+                value.clone_from(staged);
+            }
         }
     }
 
@@ -83,6 +216,8 @@ impl FdbOrderedCatalogKv {
             db: Arc::clone(&self.db),
             key_prefix: self.key_prefix.clone(),
             read_version: Some(read_version),
+            unit_rows: self.unit_rows.clone(),
+            read_ahead: self.read_ahead.clone(),
         })
     }
 
@@ -182,8 +317,9 @@ impl FdbOrderedCatalogKv {
         metadata: &[MetadataSettingRow],
     ) -> CatalogResult<SyncInitializeAttempt> {
         let placeholder = incomplete_order();
-        let row = SnapshotRow::initial(placeholder);
+        let read_version = self.fetch_fresh_read_version()?;
         let trx = self.create_transaction()?;
+        trx.set_read_version(read_version);
         if crate::fdb_runtime::wait_for_fdb(
             "wait.fdb.get",
             trx.get(
@@ -196,6 +332,7 @@ impl FdbOrderedCatalogKv {
         {
             return Ok(SyncInitializeAttempt::AlreadyInitialized);
         }
+        let row = SnapshotRow::initial(placeholder);
         trx.atomic_op(
             &self.versionstamped_key(
                 &snapshot_key(catalog, placeholder),
@@ -327,60 +464,28 @@ impl FdbOrderedCatalogKv {
     pub fn append_data_files_versionstamped(
         &self,
         catalog: crate::CatalogId,
-        mut rows: Vec<DataFileRow>,
+        rows: Vec<DataFileRow>,
     ) -> CatalogResult<Vec<DataFileRow>> {
         if rows.is_empty() {
             return Ok(rows);
         }
-        let latest = latest_snapshot(self, catalog)?;
-        let next_sequence = latest.map_or(crate::RawSnapshotSequence::initial(), |snapshot| {
-            snapshot.sequence.next()
-        });
-        let placeholder = incomplete_order();
-        let snapshot = SnapshotRow::new(placeholder, next_sequence);
-        let estimated_bytes = estimate_versionstamped_append_bytes(catalog, &snapshot, &rows);
-        if estimated_bytes > Self::MAX_COMMIT_BYTES {
-            return Err(CatalogError::InvalidMutation(format!(
-                "foundationdb versionstamped append is {estimated_bytes} bytes, over {} byte limit",
-                Self::MAX_COMMIT_BYTES
-            )));
-        }
-
-        let trx = self.create_transaction()?;
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_key(catalog, placeholder),
-                snapshot_key_order_offset(catalog),
-            )?,
-            &snapshot.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_timestamp_key(catalog, snapshot.created_at_micros, placeholder),
-                snapshot_timestamp_key_order_offset(catalog, snapshot.created_at_micros),
-            )?,
-            &snapshot.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        stage_fdb_snapshot_indexes(self, &trx, catalog, &snapshot)?;
-        for row in &mut rows {
-            row.validity = ValidityWindow::new(placeholder, None);
-            stage_data_file(self, &trx, catalog, row)?;
-        }
-        let versionstamp = trx.get_versionstamp();
-        crate::fdb_runtime::record_transaction_usage(&trx);
-        crate::fdb_runtime::wait_for_fdb("wait.fdb.commit", trx.commit())
-            .map_err(map_fdb_commit_error)?;
-        let order = committed_order(
-            crate::fdb_runtime::wait_for_fdb("wait.fdb.versionstamp", versionstamp)
-                .map_err(map_fdb_error)?
-                .deref(),
-        )?;
-        for row in &mut rows {
+        let outcome = self.commit_unit(&FdbCommitRequest::standalone(catalog, None), |unit| {
+            let mut staged = rows.clone();
+            for row in &mut staged {
+                row.validity = ValidityWindow::new(unit.snapshot.order, None);
+                stage_data_file(&unit.kv, &unit.trx, catalog, row)?;
+                clear_table_stats(&unit.kv, &unit.trx, catalog, row.table_id)?;
+            }
+            unit.mark_changed();
+            Ok(staged)
+        })?;
+        let FdbCommitOutcome::Committed { mut staged, order } = outcome else {
+            return Ok(Vec::new());
+        };
+        for row in &mut staged {
             row.validity = ValidityWindow::new(order, None);
         }
-        Ok(rows)
+        Ok(staged)
     }
 
     pub fn expire_data_file_versionstamped(
@@ -388,92 +493,32 @@ impl FdbOrderedCatalogKv {
         catalog: crate::CatalogId,
         data_file_id: crate::DataFileId,
     ) -> CatalogResult<DataFileRow> {
-        let Some(value) = self.get(&data_file_key(catalog, data_file_id))? else {
-            return Err(CatalogError::NotFound("data file"));
+        let request = FdbCommitRequest::standalone(catalog, None);
+        let outcome = self.commit_unit(&request, |unit| {
+            let value = unit
+                .kv
+                .get(&data_file_key(catalog, data_file_id))?
+                .ok_or(CatalogError::NotFound("data file"))?;
+            let mut row = DataFileRow::decode(&value)?;
+            if row.validity.end_order.is_some() {
+                return Err(CatalogError::InvalidMutation(format!(
+                    "data file {} is already expired",
+                    data_file_id.0
+                )));
+            }
+            row.validity.end_order = Some(unit.snapshot.order);
+            stage_expired_data_file(&unit.kv, &unit.trx, catalog, &row)?;
+            clear_table_stats(&unit.kv, &unit.trx, catalog, row.table_id)?;
+            unit.mark_changed();
+            Ok(row)
+        })?;
+        let FdbCommitOutcome::Committed {
+            staged: mut row,
+            order,
+        } = outcome
+        else {
+            return Err(CatalogError::NotFound("expired data file"));
         };
-        let mut row = DataFileRow::decode(&value)?;
-        if row.validity.end_order.is_some() {
-            return Err(CatalogError::InvalidMutation(format!(
-                "data file {} is already expired",
-                data_file_id.0
-            )));
-        }
-        let placeholder = incomplete_order();
-        row.validity.end_order = Some(placeholder);
-        let estimated_bytes = estimate_versionstamped_expire_bytes(catalog, &row);
-        if estimated_bytes > Self::MAX_COMMIT_BYTES {
-            return Err(CatalogError::InvalidMutation(format!(
-                "foundationdb versionstamped data-file expiration is {estimated_bytes} bytes, over {} byte limit",
-                Self::MAX_COMMIT_BYTES
-            )));
-        }
-
-        let trx = self.create_transaction()?;
-        trx.clear(&self.namespaced_key(&current_data_file_key(
-            catalog,
-            row.table_id,
-            row.data_file_id,
-        )));
-        trx.atomic_op(
-            &self.namespaced_key(&data_file_key(catalog, row.data_file_id)),
-            &versionstamped_value(&row.encode(), DataFileRow::END_ORDER_BYTES_OFFSET)?,
-            MutationType::SetVersionstampedValue,
-        );
-        trx.atomic_op(
-            &self.namespaced_key(&data_file_begin_key(
-                catalog,
-                row.table_id,
-                row.validity.begin_order,
-                row.data_file_id,
-            )),
-            &versionstamped_value(&row.encode(), DataFileRow::END_ORDER_BYTES_OFFSET)?,
-            MutationType::SetVersionstampedValue,
-        );
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &data_file_end_key(catalog, row.table_id, placeholder, row.data_file_id),
-                data_file_end_key_order_offset(catalog, row.table_id, row.data_file_id),
-            )?,
-            &row.data_file_id.0.to_be_bytes(),
-            MutationType::SetVersionstampedKey,
-        );
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &table_data_file_change_key(
-                    catalog,
-                    row.table_id,
-                    placeholder,
-                    DataFileChangeKind::Removed,
-                    row.data_file_id,
-                ),
-                table_data_file_change_key_order_offset(catalog, row.table_id),
-            )?,
-            &[],
-            MutationType::SetVersionstampedKey,
-        );
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_data_file_change_key(
-                    catalog,
-                    row.table_id,
-                    placeholder,
-                    DataFileChangeKind::Removed,
-                    row.data_file_id,
-                ),
-                snapshot_data_file_change_key_order_offset(catalog),
-            )?,
-            &[],
-            MutationType::SetVersionstampedKey,
-        );
-        let versionstamp = trx.get_versionstamp();
-        crate::fdb_runtime::record_transaction_usage(&trx);
-        crate::fdb_runtime::wait_for_fdb("wait.fdb.commit", trx.commit())
-            .map_err(map_fdb_commit_error)?;
-        let order = committed_order(
-            crate::fdb_runtime::wait_for_fdb("wait.fdb.versionstamp", versionstamp)
-                .map_err(map_fdb_error)?
-                .deref(),
-        )?;
         row.validity.end_order = Some(order);
         Ok(row)
     }

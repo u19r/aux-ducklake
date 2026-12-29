@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::super::table_metadata_recovery_attempt_id;
-    use crate::{CatalogOrderId, ColumnId, RawSnapshotSequence, TableColumnRow, TableId, TableRow};
+    use crate::{CatalogOrderId, ColumnId, TableColumnRow, TableId, TableRow};
 
     #[test]
     fn table_metadata_recovery_attempt_id_ignores_uncommitted_validity() {
@@ -11,8 +11,8 @@ mod tests {
         second.validity = crate::ValidityWindow::new(CatalogOrderId::uuid_v7(22), None);
 
         assert_eq!(
-            table_metadata_recovery_attempt_id(1, Some(RawSnapshotSequence(42)), &[], &[first]),
-            table_metadata_recovery_attempt_id(1, Some(RawSnapshotSequence(42)), &[], &[second])
+            table_metadata_recovery_attempt_id(1, &[], &[first]),
+            table_metadata_recovery_attempt_id(1, &[], &[second])
         );
     }
 
@@ -29,8 +29,8 @@ mod tests {
         ));
 
         assert_ne!(
-            table_metadata_recovery_attempt_id(1, Some(RawSnapshotSequence(42)), &[], &[first]),
-            table_metadata_recovery_attempt_id(1, Some(RawSnapshotSequence(42)), &[], &[second])
+            table_metadata_recovery_attempt_id(1, &[], &[first]),
+            table_metadata_recovery_attempt_id(1, &[], &[second])
         );
     }
 
@@ -40,8 +40,8 @@ mod tests {
         let second = table(TableId(8), "events");
 
         assert_eq!(
-            table_metadata_recovery_attempt_id(1, Some(RawSnapshotSequence(42)), &[], &[first]),
-            table_metadata_recovery_attempt_id(1, Some(RawSnapshotSequence(43)), &[], &[second])
+            table_metadata_recovery_attempt_id(1, &[], &[first]),
+            table_metadata_recovery_attempt_id(1, &[], &[second])
         );
     }
 

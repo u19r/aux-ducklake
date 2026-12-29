@@ -4,7 +4,7 @@ mod tests {
     use super::super::prepare_foundationdb_inline_mutations;
     use super::super::same_user_visible_table_for_inline_insert;
     #[cfg(feature = "foundationdb")]
-    use crate::{CatalogCacheNamespace, CatalogId, DuckLakeSnapshotId};
+    use crate::{CatalogId, DuckLakeSnapshotId};
     use crate::{
         CatalogOrderId, ColumnId, InlinedTableRow, TableColumnRow, TableId, TablePartitionFieldRow,
         TablePartitionRow, TableRow, ValidityWindow,
@@ -38,38 +38,6 @@ mod tests {
             &read_table,
             &current_table
         ));
-    }
-
-    #[cfg(feature = "foundationdb")]
-    #[test]
-    fn ending_runtime_context_evicts_only_its_global_stats_batch_cache_entries() {
-        let catalog = CatalogId(8_401);
-        let context_id = 8_402;
-        let other_context_id = context_id + 1;
-        let namespace = CatalogCacheNamespace::foundationdb(8_403, 8_404);
-        let key = |read_context_id| super::super::InlineGlobalStatsBatchCacheKey {
-            namespace: namespace.with_read_context(Some(read_context_id)),
-            catalog,
-            requests: vec![(
-                "ducklake_inlined_data_1_0".to_owned(),
-                Some(DuckLakeSnapshotId(7)),
-            )],
-        };
-        let cache = super::super::inline_global_stats_batch_cache();
-        let context_key = key(context_id);
-        let other_key = key(other_context_id);
-        cache.insert(context_key.clone(), b"context".to_vec());
-        cache.insert(other_key.clone(), b"other".to_vec());
-
-        super::super::end_inline_global_stats_batch_read_context(namespace, catalog, context_id);
-
-        assert_eq!(cache.get_ref(&context_key), None);
-        assert_eq!(cache.get_ref(&other_key), Some(b"other".to_vec()));
-
-        cache.insert(context_key.clone(), b"reused".to_vec());
-        assert_eq!(cache.get_ref(&context_key), Some(b"reused".to_vec()));
-        super::super::end_inline_global_stats_batch_read_context(namespace, catalog, context_id);
-        assert_eq!(cache.get_ref(&context_key), None);
     }
 
     #[cfg(feature = "foundationdb")]
@@ -128,7 +96,7 @@ mod tests {
         )
         .unwrap();
 
-        let (tables, payloads, deletes) = prepare_foundationdb_inline_mutations(
+        let mutation = prepare_foundationdb_inline_mutations(
             &kv,
             catalog,
             vec![crate::runtime_inline_ops::RuntimeInlineRows {
@@ -141,13 +109,12 @@ mod tests {
                 payload: "row\t2\ttwo\n".to_owned(),
             }],
             Vec::new(),
-            None,
         )
         .unwrap();
 
-        assert!(tables.is_empty());
-        assert_eq!(payloads.len(), 1);
-        assert!(deletes.is_empty());
+        assert!(mutation.tables.is_empty());
+        assert_eq!(mutation.payloads.len(), 1);
+        assert!(mutation.deletes.is_empty());
     }
 
     #[cfg(feature = "foundationdb")]
@@ -166,29 +133,29 @@ mod tests {
         );
         crate::table_store::stage_current_table_row(&mut batch, catalog, &table);
         kv.commit(batch).unwrap();
-        let (tables, payloads, deletes) = super::super::prepare_foundationdb_inline_mutations(
+        let mutation = super::super::prepare_foundationdb_inline_mutations(
             &kv,
             catalog,
             vec![inline_request(Some(DuckLakeSnapshotId(2)))],
             Vec::new(),
-            None,
         )
         .unwrap();
-        assert_eq!(tables.len(), 1);
-        assert_eq!(tables[0].table_id, table.table_id);
-        assert_eq!(payloads.len(), 1);
-        assert!(deletes.is_empty());
+        assert_eq!(mutation.tables.len(), 1);
+        assert_eq!(mutation.tables[0].table_id, table.table_id);
+        assert_eq!(mutation.payloads.len(), 1);
+        assert!(mutation.deletes.is_empty());
     }
 
     #[cfg(feature = "foundationdb")]
     #[test]
-    fn given_table_renamed_after_read_when_preparing_inline_rows_then_stale_metadata_is_rejected() {
+    fn given_column_renamed_after_read_when_preparing_inline_rows_then_stale_metadata_is_rejected()
+    {
         use crate::{FakeOrderedCatalogKv, KvBatch, RawSnapshotSequence, SnapshotRow};
         let catalog = CatalogId(8_410);
         let mut kv = FakeOrderedCatalogKv::new();
         let original = table_with_column(CatalogOrderId::uuid_v7(1));
         let mut current = original.clone();
-        current.name = "renamed".to_owned();
+        current.columns[0].name = "renamed".to_owned();
         current.validity.begin_order = CatalogOrderId::uuid_v7(3);
         let mut batch = KvBatch::new();
         crate::store::stage_snapshot(
@@ -211,7 +178,6 @@ mod tests {
             catalog,
             vec![inline_request(Some(DuckLakeSnapshotId(2)))],
             Vec::new(),
-            None,
         )
         .err()
         .unwrap();

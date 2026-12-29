@@ -39,7 +39,7 @@ mod storage_contract_tests {
         let error = register_inline_tables_with_catalog(
             &mut kv,
             catalog,
-            InlineMaterializationRequest {
+            &InlineMaterializationRequest {
                 commit_snapshot: None,
                 materialization_files: vec![InlineMaterializationFile {
                     table_id: TableId(8),
@@ -141,7 +141,6 @@ mod tests {
 
         assert_eq!(payload.table_name, "ducklake_inlined_data_1_1");
         assert_eq!(payload.snapshot.unwrap().public_id(), DuckLakeSnapshotId(3));
-        assert!(payload.include_flushed);
         assert!(payload.include_deleted);
     }
 
@@ -227,15 +226,15 @@ mod tests {
         assert!(text.contains("inline_file_deletion_count=2\n"), "{text}");
         assert!(
             text.contains(
-                "inline_file_delete\t42\tmain/t/file.parquet\tfalse\t10\t3\t9\tmain/t/delete.\
-                 parquet\tfalse\t2\tbase64-key\tPARQUET\n"
+                "inline_file_delete\t42\tmain/t/file.parquet\t10\t3\t9\tmain/t/delete.\
+                 parquet\t2\tbase64-key\tparquet\n"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "inline_file_delete\t42\tmain/t/file.parquet\tfalse\t11\t3\t9\tmain/t/delete.\
-                 parquet\tfalse\t2\tbase64-key\tPARQUET\n"
+                "inline_file_delete\t42\tmain/t/file.parquet\t11\t3\t9\tmain/t/delete.\
+                 parquet\t2\tbase64-key\tparquet\n"
             ),
             "{text}"
         );

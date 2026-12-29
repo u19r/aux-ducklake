@@ -8,7 +8,6 @@ use crate::{
     CatalogId, CatalogResult, DuckLakeSnapshotId, OrderedCatalogKv,
     inline_column_types::inline_columns_payload, inline_data::InlineTablePayloadRow,
     latest_snapshot, runtime_inline_rows::*, runtime_snapshot_range::ReadSnapshot,
-    snapshot_by_ducklake_sequence, snapshot_by_public_sequence,
 };
 
 pub(super) fn read_inline_rows_payload_with_stats_request(
@@ -35,7 +34,7 @@ pub(super) fn read_inline_rows_payload_with_stats_request_and_mode(
 ) -> CatalogResult<Vec<u8>> {
     let metric_prefix = inline_read_metric_prefix(stats_request);
     let started = RuntimeMetricStage::start();
-    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot, stats_request)?
+    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot)?
         .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
     record_inline_stage(metric_prefix, "Snapshot", started);
     let started = RuntimeMetricStage::start();
@@ -55,7 +54,7 @@ pub(super) fn read_inline_rows_payload_with_stats_request_and_mode(
     };
     record_inline_stage(metric_prefix, "Schema", started);
     let started = RuntimeMetricStage::start();
-    let mut payloads = context.payloads(kv, catalog, payload.include_flushed)?;
+    let mut payloads = context.payloads(kv, catalog)?;
     record_inline_stage(metric_prefix, "Payloads", started);
     if payloads.is_empty() {
         let started = RuntimeMetricStage::start();
@@ -78,11 +77,6 @@ pub(super) fn read_inline_rows_payload_with_stats_request_and_mode(
     let started = RuntimeMetricStage::start();
     let render_context = InlineReadRenderContext::fetch(kv, catalog, &context, &payloads)?;
     record_inline_stage(metric_prefix, "Context", started);
-    let started = RuntimeMetricStage::start();
-    if !payload.include_flushed {
-        retain_unmaterialized_inline_payloads(&render_context.materialized_files, &mut payloads);
-    }
-    record_inline_stage(metric_prefix, "Retain", started);
     let started = RuntimeMetricStage::start();
     let mut out = inline_columns_payload(&context.schema_table)?;
     out.push_str(&format!("inline_payload_count={}\n", payloads.len()));
@@ -119,8 +113,6 @@ pub(super) fn render_global_inline_stats_payload(
 ) -> CatalogResult<Vec<u8>> {
     let metric_prefix = "ReadInlineRowsForGlobalStats";
     let started = RuntimeMetricStage::start();
-    let materialized_files =
-        InlineMaterializedFiles::load(kv, catalog, context.table.table_id, context.snapshot.order)?;
     let deleted_rows =
         if !payload.include_deleted && matches!(stats_mode, InlineStatsMode::ExactVisible) {
             Some(RawInlineDeletionIndex::load(
@@ -146,9 +138,7 @@ pub(super) fn render_global_inline_stats_payload(
                 payload: &inline_payload.payload,
                 begin_order: inline_payload.begin_order,
                 include_deleted: payload.include_deleted,
-                include_materialized: payload.include_flushed,
                 stats_mode,
-                materialized_files: &materialized_files,
                 deleted_rows: deleted_rows.as_ref(),
             },
             &mut catalog_stats,
@@ -175,8 +165,6 @@ pub(super) fn render_aggregate_inline_stats_payload(
 ) -> CatalogResult<Vec<u8>> {
     let metric_prefix = "ReadInlineRowsForAggregateStats";
     let started = RuntimeMetricStage::start();
-    let materialized_files =
-        InlineMaterializedFiles::load(kv, catalog, context.table.table_id, context.snapshot.order)?;
     let stats_mode = inline_stats_mode_for_request(InlineStatsRequest::Global);
     let deleted_rows =
         if !payload.include_deleted && matches!(stats_mode, InlineStatsMode::ExactVisible) {
@@ -199,9 +187,7 @@ pub(super) fn render_aggregate_inline_stats_payload(
                 payload: &inline_payload.payload,
                 begin_order: inline_payload.begin_order,
                 include_deleted: payload.include_deleted,
-                include_materialized: payload.include_flushed,
                 stats_mode,
-                materialized_files: &materialized_files,
                 deleted_rows: deleted_rows.as_ref(),
             },
             &mut catalog_stats,
@@ -252,25 +238,18 @@ pub(super) fn inline_read_snapshot(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     snapshot: Option<ReadSnapshot>,
-    stats_request: InlineStatsRequest,
 ) -> CatalogResult<Option<crate::SnapshotRow>> {
     let Some(snapshot) = snapshot else {
         return latest_snapshot(kv, catalog);
     };
     let snapshot_id = snapshot.public_id();
-    let latest = latest_snapshot(kv, catalog)?;
-    if let Some(snapshot) = latest.clone() {
+    if let Some(snapshot) = latest_snapshot(kv, catalog)? {
         let latest_sequence = DuckLakeSnapshotId(snapshot.sequence.0);
         if snapshot_id >= latest_sequence {
             return Ok(Some(snapshot));
         }
     }
-    if matches!(stats_request, InlineStatsRequest::Global)
-        && let Some(snapshot) = snapshot_by_public_sequence(kv, catalog, snapshot_id)?
-    {
-        return Ok(Some(snapshot));
-    }
-    snapshot_by_ducklake_sequence(kv, catalog, snapshot_id).map(|snapshot| snapshot.or(latest))
+    crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(snapshot_id.0))
 }
 
 pub(super) fn inline_stats_mode_for_request(stats_request: InlineStatsRequest) -> InlineStatsMode {

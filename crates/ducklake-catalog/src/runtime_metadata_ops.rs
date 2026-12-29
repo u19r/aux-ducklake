@@ -1,10 +1,3 @@
-#[cfg(not(test))]
-use std::sync::OnceLock;
-
-#[cfg(not(test))]
-use crate::CatalogCacheNamespace;
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
     CatalogId, CatalogResult, MetadataSettingRow, OrderedCatalogKv, TableId, list_all_snapshots,
     list_metadata_settings,
@@ -16,55 +9,7 @@ use crate::{
     runtime_protocol::RuntimeCatalogBackend,
     runtime_snapshots::{SchemaVersionSnapshotScope, snapshot_schema_versions_by_order},
     schema_version_state::load_schema_version_begin_snapshot,
-    set_metadata_setting,
 };
-
-#[cfg(not(test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct MetadataPayloadCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    latest_order: crate::CatalogOrderId,
-    operation: MetadataPayloadOperation,
-}
-
-#[cfg(not(test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MetadataPayloadOperation {
-    CurrentDataFiles,
-    CurrentFileColumnStats,
-    DeleteFiles,
-}
-
-#[cfg(not(test))]
-static METADATA_PAYLOAD_CACHE: OnceLock<
-    BoundedCache<MetadataPayloadCacheKey, std::sync::Arc<Vec<u8>>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct VersionedFileColumnStatsPayloadCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    version: Option<Vec<u8>>,
-}
-
-#[cfg(not(test))]
-static FILE_COLUMN_STATS_PAYLOAD_CACHE: OnceLock<
-    BoundedCache<VersionedFileColumnStatsPayloadCacheKey, std::sync::Arc<Vec<u8>>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-fn metadata_payload_cache()
--> &'static BoundedCache<MetadataPayloadCacheKey, std::sync::Arc<Vec<u8>>> {
-    static_bounded_cache(&METADATA_PAYLOAD_CACHE, 128)
-}
-
-#[cfg(not(test))]
-fn file_column_stats_payload_cache()
--> &'static BoundedCache<VersionedFileColumnStatsPayloadCacheKey, std::sync::Arc<Vec<u8>>> {
-    static_bounded_cache(&FILE_COLUMN_STATS_PAYLOAD_CACHE, 64)
-}
 
 pub(crate) fn attach_metadata(
     backend: RuntimeCatalogBackend,
@@ -119,13 +64,11 @@ fn attach_metadata_catalog_id(
             return Ok(CatalogId(runtime_catalog_hash([identity.as_str()])));
         }
         let metadata_path = optional_payload_string_value(payload, "metadata_path")?;
-        let metadata_database = optional_payload_string_value(payload, "metadata_database")?;
         let metadata_schema = optional_payload_string_value(payload, "metadata_schema")?;
-        if metadata_path.is_none() && metadata_database.is_none() && metadata_schema.is_none() {
+        if metadata_path.is_none() && metadata_schema.is_none() {
             return Ok(fallback);
         }
         let metadata_path = metadata_path.unwrap_or_default();
-        let metadata_database = metadata_database.unwrap_or_default();
         // DuckLake fills an omitted metadata schema from the attached catalog's
         // default after AttachMetadata. Treat the aux_catalog default as `main`
         // so that the manager replacement during initialization keeps the same
@@ -135,7 +78,6 @@ fn attach_metadata_catalog_id(
             .unwrap_or_else(|| "main".to_owned());
         Ok(CatalogId(runtime_catalog_hash([
             metadata_path.as_str(),
-            metadata_database.as_str(),
             metadata_schema.as_str(),
         ])))
     }
@@ -210,23 +152,6 @@ fn initialization_metadata_settings(payload: &[u8]) -> CatalogResult<Vec<Metadat
     ])
 }
 
-pub(crate) fn set_config_option(
-    backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    payload: &[u8],
-) -> CatalogResult<Vec<u8>> {
-    let row = config_option_payload(payload)?;
-    {
-        let mut kv = open_foundationdb_catalog()?;
-        set_metadata_setting(&mut kv, catalog, row)?;
-    }
-    Ok(format!(
-        "runtime_ffi=ok\noperation=SetConfigOption\nbackend={}\nconfig_option_set=true\n",
-        backend.as_str()
-    )
-    .into_bytes())
-}
-
 pub(crate) fn list_config_options(
     _backend: RuntimeCatalogBackend,
     catalog: CatalogId,
@@ -236,6 +161,43 @@ pub(crate) fn list_config_options(
         list_metadata_settings(&kv, catalog)?
     };
     Ok(config_options_payload(&rows).into_bytes())
+}
+
+pub(crate) fn read_metadata_table(catalog: CatalogId, payload: &[u8]) -> CatalogResult<Vec<u8>> {
+    let name = payload_string_value(payload, "table_name", "missing table_name")?;
+    let kv = open_foundationdb_catalog()?;
+    #[cfg(feature = "foundationdb")]
+    let kv = kv.with_read_version()?;
+    crate::runtime_metadata_tables::metadata_table_payload(&kv, catalog, &name)
+}
+
+/// The next row id of each inline table that the payload names, in its order.
+pub(crate) fn get_inline_next_row_ids(
+    catalog: CatalogId,
+    payload: &[u8],
+) -> CatalogResult<Vec<u8>> {
+    let payload = std::str::from_utf8(payload).map_err(|error| {
+        crate::CatalogError::Decode(format!("inline table names are not utf-8: {error}"))
+    })?;
+    let keys = payload
+        .lines()
+        .filter_map(|line| line.strip_prefix("inlined_table_name="))
+        .map(|name| {
+            let (table_id, schema_id) =
+                crate::runtime_inline_ops::generated_inline_table_ids(name)?.ok_or_else(|| {
+                    crate::CatalogError::Decode(format!("unknown inline table name {name}"))
+                })?;
+            Ok(crate::keys::inline_next_row_id_key(
+                catalog, table_id, schema_id,
+            ))
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+    let mut out = String::new();
+    for value in open_foundationdb_catalog()?.batch_get(&keys)? {
+        let next_row_id = crate::inline_data::decode_inline_next_row_id(value.as_deref())?;
+        out.push_str(&format!("inline_next_row_id\t{next_row_id}\n"));
+    }
+    Ok(out.into_bytes())
 }
 
 pub(crate) fn list_inlined_tables(catalog: CatalogId, payload: &[u8]) -> CatalogResult<Vec<u8>> {
@@ -306,6 +268,42 @@ pub(crate) fn get_table_schema_versions(
             .unwrap_or_default(),
     )
     .into_bytes())
+}
+
+pub(crate) fn list_tables_with_data_files(catalog: CatalogId) -> CatalogResult<Vec<u8>> {
+    let kv = open_foundationdb_catalog()?;
+    let table_ids = crate::table_store::list_current_table_rows(&kv, catalog)?
+        .into_iter()
+        .map(|table| table.table_id)
+        .collect::<Vec<_>>();
+    let prefixes = table_ids
+        .iter()
+        .map(|table_id| crate::keys::current_data_file_prefix(catalog, *table_id))
+        .collect::<Vec<_>>();
+    Ok(table_ids
+        .into_iter()
+        .zip(kv.scan_prefixes(&prefixes, crate::RangeDirection::Forward, 1)?)
+        .filter(|(_, files)| !files.is_empty())
+        .map(|(table_id, _)| format!("table_id\t{}\n", table_id.0))
+        .collect::<String>()
+        .into_bytes())
+}
+
+pub(crate) fn list_partition_schema_versions(
+    catalog: CatalogId,
+    payload: &[u8],
+) -> CatalogResult<Vec<u8>> {
+    let table_id = TableId(payload_u64_value(payload, "table_id", "missing table_id")?);
+    let kv = open_foundationdb_catalog()?;
+    let versions =
+        crate::runtime_table_schema_versions::partition_schema_versions(&kv, catalog, table_id)?;
+    Ok(versions
+        .into_iter()
+        .map(|(partition_id, schema_version)| {
+            format!("partition_schema_version\t{partition_id}\t{schema_version}\n")
+        })
+        .collect::<String>()
+        .into_bytes())
 }
 
 pub(crate) fn lookup_begin_snapshot_for_schema_version(
@@ -405,20 +403,14 @@ mod global_stats_merge;
 mod global_stats_model;
 mod global_stats_requests;
 mod metadata_queries;
-mod mirror_refresh;
 mod payload_parser;
+#[cfg(feature = "foundationdb")]
+pub(crate) mod stored_table_stats;
 
 use current_stats::*;
-pub(crate) use data_files::*;
-pub(crate) use delete_files::*;
-#[cfg(test)]
-use file_stats::partition_value_request;
 pub(crate) use file_stats::{
-    TableColumnStatsMirrorRow, commit_column_mappings, list_column_mapping_rows,
-    list_current_metadata_file_column_stats_rows, list_file_column_stats_rows,
-    list_file_partition_value_rows_for_data_file_ids, list_global_stats_for_snapshot,
-    list_global_stats_inputs_for_snapshot, list_snapshot_stats_and_changes_inputs,
-    render_bounded_partition_info_mirror_sql,
+    list_column_mapping_rows, list_file_partition_value_rows_for_data_file_ids,
+    list_global_stats_for_snapshot, list_snapshot_stats_and_changes_inputs, list_table_sizes,
 };
 use global_stats_merge::*;
 #[cfg(any(test, feature = "foundationdb"))]
@@ -426,8 +418,10 @@ use global_stats_model::*;
 #[cfg(any(test, feature = "foundationdb"))]
 use global_stats_requests::*;
 use metadata_queries::*;
-pub(crate) use mirror_refresh::*;
+pub(crate) use payload_parser::open_foundationdb_catalog;
 use payload_parser::*;
+#[cfg(feature = "foundationdb")]
+pub(crate) use payload_parser::{column_mapping_payload, config_option_changes_payload};
 
 #[cfg(test)]
 #[path = "runtime_metadata_ops_tests.rs"]

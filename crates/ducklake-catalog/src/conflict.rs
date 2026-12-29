@@ -22,6 +22,8 @@ impl CommitAttemptRow {
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
     pub(crate) const COMMIT_ORDER_BYTES_OFFSET: usize = 1 + CommitAttemptId::LEN + 1;
 
+    pub(crate) const ENCODED_LEN: usize = 1 + CommitAttemptId::LEN + STORED_ORDER_LEN;
+
     #[must_use]
     pub const fn new(attempt_id: CommitAttemptId, commit_order: CatalogOrderId) -> Self {
         Self {
@@ -32,13 +34,14 @@ impl CommitAttemptRow {
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + CommitAttemptId::LEN + STORED_ORDER_LEN);
+        let mut out = Vec::with_capacity(Self::ENCODED_LEN);
         out.push(Self::VERSION);
         out.extend_from_slice(&self.attempt_id.as_bytes());
         encode_stored_order(&mut out, self.commit_order);
         out
     }
 
+    /// Decodes the receipt and ignores the response that may follow it.
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
         match bytes.first().copied() {
             Some(Self::VERSION) => {}
@@ -53,10 +56,10 @@ impl CommitAttemptRow {
                 ));
             }
         }
-        let expected_len = 1 + CommitAttemptId::LEN + STORED_ORDER_LEN;
-        if bytes.len() != expected_len {
+        if bytes.len() < Self::ENCODED_LEN {
             return Err(CatalogError::Decode(format!(
-                "commit attempt row must be {expected_len} bytes, got {}",
+                "commit attempt row must be at least {} bytes, got {}",
+                Self::ENCODED_LEN,
                 bytes.len()
             )));
         }
@@ -68,7 +71,10 @@ impl CommitAttemptRow {
                     .try_into()
                     .map_err(|_| CatalogError::Decode("attempt id is truncated".to_owned()))?,
             )),
-            commit_order: decode_stored_order(&bytes[order_start..], "commit order")?,
+            commit_order: decode_stored_order(
+                &bytes[order_start..Self::ENCODED_LEN],
+                "commit order",
+            )?,
         })
     }
 }

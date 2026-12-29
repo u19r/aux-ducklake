@@ -16,9 +16,9 @@ pub(crate) const CREATE_VIEWS: &str = "CreateViews";
 pub(crate) const RENAME_VIEWS: &str = "RenameViews";
 pub(crate) const DROP_VIEWS: &str = "DropViews";
 pub(crate) const CHANGE_VIEW_COMMENT: &str = "ChangeViewComment";
-const CREATE_MACROS: &str = "CreateMacros";
-const DROP_MACROS: &str = "DropMacros";
-const DROP_TABLES: &str = "DropTables";
+pub(crate) const CREATE_MACROS: &str = "CreateMacros";
+pub(crate) const DROP_MACROS: &str = "DropMacros";
+pub(crate) const DROP_TABLES: &str = "DropTables";
 
 pub(crate) fn create_views(
     _backend: RuntimeCatalogBackend,
@@ -36,7 +36,7 @@ pub(crate) fn rename_views(
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
     let renames = view_renames(payload)?;
-    let count = { runtime_foundationdb_rename_views(catalog, renames)?.len() };
+    let count = runtime_foundationdb_rename_views(catalog, renames)?;
     Ok(format!("renamed_view_count={count}\n").into_bytes())
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn drop_views(
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
     let ids = table_ids(DROP_VIEWS, "view", payload)?;
-    let count = runtime_foundationdb_drop_views(catalog, ids)?.len();
+    let count = runtime_foundationdb_drop_views(catalog, ids)?;
     Ok(format!("dropped_view_count={count}\n").into_bytes())
 }
 
@@ -55,10 +55,14 @@ pub(crate) fn change_view_comment(
     catalog: CatalogId,
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
-    let (commit_snapshot, change) = view_comment_change(payload)?;
-    {
-        runtime_foundationdb_change_view_comment(catalog, commit_snapshot, change)?;
-    };
+    let (commit_snapshot, changes) = view_comment_changes(payload)?;
+    let [change] = <[ViewCommentChange; 1]>::try_from(changes).map_err(|changes| {
+        crate::CatalogError::Decode(format!(
+            "{CHANGE_VIEW_COMMENT} needs one view comment, not {}",
+            changes.len()
+        ))
+    })?;
+    runtime_foundationdb_change_view_comment(catalog, commit_snapshot, change)?;
     Ok(b"changed_view_comment_count=1\n".to_vec())
 }
 
@@ -149,12 +153,12 @@ pub(crate) fn view_renames(payload: &[u8]) -> CatalogResult<Vec<ViewRename>> {
     Ok(renames)
 }
 
-pub(crate) fn view_comment_change(
+pub(crate) fn view_comment_changes(
     payload: &[u8],
-) -> CatalogResult<(Option<DuckLakeSnapshotId>, ViewCommentChange)> {
+) -> CatalogResult<(Option<DuckLakeSnapshotId>, Vec<ViewCommentChange>)> {
     let mut commit_snapshot = None;
     let mut read_snapshot = None;
-    let mut change = None;
+    let mut changes = Vec::new();
     for row in TabularPayload::new(CHANGE_VIEW_COMMENT, payload)? {
         let row = row?;
         let fields = row.fields();
@@ -174,7 +178,7 @@ pub(crate) fn view_comment_change(
                 )?));
             }
             ["view_comment", view_id, value_kind, value] => {
-                change = Some(ViewCommentChange::new(
+                changes.push(ViewCommentChange::new(
                     TableId(parse_u64_field(
                         CHANGE_VIEW_COMMENT,
                         view_id,
@@ -183,16 +187,27 @@ pub(crate) fn view_comment_change(
                     comment_value(value_kind, value)?,
                 ));
             }
+            [
+                "view_column_comment",
+                view_id,
+                column_name,
+                value_kind,
+                value,
+            ] => {
+                let view_id =
+                    parse_u64_field(CHANGE_VIEW_COMMENT, view_id, "view comment view id")?;
+                changes.push(
+                    ViewCommentChange::new(TableId(view_id), comment_value(value_kind, value)?)
+                        .on_column(*column_name),
+                );
+            }
             _ => return Err(row.invalid()),
         }
     }
-    let change = change.ok_or_else(|| {
-        crate::CatalogError::Decode("ChangeViewComment payload is empty".to_owned())
-    })?;
-    Ok((read_snapshot.or(commit_snapshot), change))
+    Ok((read_snapshot.or(commit_snapshot), changes))
 }
 
-fn create_macro_rows(
+pub(crate) fn create_macro_rows(
     payload: &[u8],
 ) -> CatalogResult<(Option<RawSnapshotSequence>, Vec<MacroRow>)> {
     let mut commit_snapshot = None;
@@ -210,6 +225,7 @@ fn create_macro_rows(
                     "commit snapshot id",
                 )?));
             }
+            ["read_snapshot", _] => {}
             ["macro", macro_id, schema_id, name] => {
                 finish_impl(&mut current, &mut current_impl);
                 finish_macro(&mut macros, &mut current);
@@ -270,6 +286,10 @@ fn table_ids(operation: &'static str, tag: &str, payload: &[u8]) -> CatalogResul
     Ok(table_ids_with_commit(operation, tag, payload)?.1)
 }
 
+pub(crate) fn drop_table_ids(payload: &[u8]) -> CatalogResult<Vec<TableId>> {
+    table_ids(DROP_TABLES, "table", payload)
+}
+
 pub(crate) fn drop_view_ids(payload: &[u8]) -> CatalogResult<Vec<TableId>> {
     table_ids(DROP_VIEWS, "view", payload)
 }
@@ -303,7 +323,9 @@ fn table_ids_with_commit(
     Ok((commit_snapshot, ids))
 }
 
-fn macro_ids(payload: &[u8]) -> CatalogResult<(Option<RawSnapshotSequence>, Vec<MacroId>)> {
+pub(crate) fn macro_ids(
+    payload: &[u8],
+) -> CatalogResult<(Option<RawSnapshotSequence>, Vec<MacroId>)> {
     let mut commit_snapshot = None;
     let mut ids = Vec::new();
     for row in TabularPayload::new(DROP_MACROS, payload)? {
@@ -317,6 +339,7 @@ fn macro_ids(payload: &[u8]) -> CatalogResult<(Option<RawSnapshotSequence>, Vec<
                     "commit snapshot id",
                 )?));
             }
+            ["read_snapshot", _] => {}
             ["macro", id] | [id] => {
                 ids.push(MacroId(parse_u64_field(DROP_MACROS, id, "macro id")?));
             }

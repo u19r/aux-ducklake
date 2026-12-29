@@ -12,12 +12,9 @@ use crate::{
         list_data_files_at,
     },
     ids::CatalogOrderId,
-    keys::{
-        KeyFamily, current_data_file_key, data_file_key, family_prefix, file_partition_value_key,
-        file_partition_value_prefix, partition_value_lookup_key, partition_value_lookup_prefix,
-        prefix_end,
-    },
+    keys::{data_file_key, file_partition_value_key, file_partition_value_prefix, prefix_end},
     lru_cache::LruCache,
+    row_codec::{RowReader, RowWriter},
 };
 
 const FILE_PARTITION_VALUES_CACHE_CAPACITY: usize = 131_072;
@@ -37,7 +34,7 @@ pub struct FilePartitionValueRow {
 }
 
 impl FilePartitionValueRow {
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
 
     #[must_use]
     pub fn new(
@@ -56,67 +53,24 @@ impl FilePartitionValueRow {
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let value_bytes = self.partition_value.as_bytes();
-        let mut out = Vec::with_capacity(1 + 8 + 8 + 4 + 4 + value_bytes.len());
-        out.push(Self::VERSION);
-        out.extend_from_slice(&self.data_file_id.0.to_be_bytes());
-        out.extend_from_slice(&self.table_id.0.to_be_bytes());
-        out.extend_from_slice(&self.partition_key_index.0.to_be_bytes());
-        out.extend_from_slice(&(value_bytes.len() as u32).to_be_bytes());
-        out.extend_from_slice(value_bytes);
-        out
+        let mut out = RowWriter::new(Self::VERSION, 24 + self.partition_value.len());
+        out.number(self.data_file_id.0);
+        out.number(self.table_id.0);
+        out.number(u64::from(self.partition_key_index.0));
+        out.finish_with_text(&self.partition_value)
     }
 
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        let fixed_len = 1 + 8 + 8 + 4 + 4;
-        if bytes.len() < fixed_len {
-            return Err(CatalogError::Decode(format!(
-                "file partition value row is too short: {} bytes",
-                bytes.len()
-            )));
-        }
-        if bytes[0] != Self::VERSION {
-            return Err(CatalogError::Decode(format!(
-                "unsupported file partition value row version {}",
-                bytes[0]
-            )));
-        }
-        let data_file_start = 1;
-        let table_start = data_file_start + 8;
-        let partition_index_start = table_start + 8;
-        let value_len_start = partition_index_start + 4;
-        let value_start = value_len_start + 4;
-        let data_file_id = DataFileId(decode_u64(
-            &bytes[data_file_start..table_start],
-            "data file id",
-        )?);
-        let table_id = TableId(decode_u64(
-            &bytes[table_start..partition_index_start],
-            "table id",
-        )?);
-        let partition_key_index = PartitionKeyIndex(decode_u32(
-            &bytes[partition_index_start..value_len_start],
-            "partition key index",
-        )?);
-        let value_len = decode_u32(
-            &bytes[value_len_start..value_start],
-            "partition value length",
-        )? as usize;
-        let value_end = value_start + value_len;
-        if bytes.len() != value_end {
-            return Err(CatalogError::Decode(format!(
-                "file partition value row expected {value_end} bytes, got {}",
-                bytes.len()
-            )));
-        }
-        let partition_value = std::str::from_utf8(&bytes[value_start..value_end])
-            .map_err(|err| CatalogError::Decode(format!("partition value is not utf8: {err}")))?
-            .to_owned();
+        let mut row = RowReader::new(bytes, Self::VERSION, "file partition value")?;
         Ok(Self {
-            data_file_id,
-            table_id,
-            partition_key_index,
-            partition_value,
+            data_file_id: DataFileId(row.number("data file id")?),
+            table_id: TableId(row.number("table id")?),
+            partition_key_index: PartitionKeyIndex(
+                u32::try_from(row.number("key index")?).map_err(|_| {
+                    CatalogError::Decode("partition key index exceeds 32 bits".to_owned())
+                })?,
+            ),
+            partition_value: row.finish_with_text("value")?.to_owned(),
         })
     }
 }
@@ -137,13 +91,8 @@ pub fn register_file_partition_value(
         )));
     }
 
-    let primary_key = file_partition_value_key(catalog, row.data_file_id, row.partition_key_index);
     let mut batch = KvBatch::new();
-    if let Some(existing) = kv.get(&primary_key)? {
-        let existing = FilePartitionValueRow::decode(&existing)?;
-        batch.delete(partition_lookup_key(catalog, &existing));
-    }
-    stage_file_partition_value(&mut batch, catalog, &row, &data_file);
+    stage_file_partition_value(&mut batch, catalog, &row);
     kv.commit(batch)?;
     remove_cached_file_partition_values(kv, catalog, row.data_file_id);
     Ok(row)
@@ -166,52 +115,6 @@ pub fn list_file_partition_values(
     Ok(rows)
 }
 
-#[cfg(feature = "foundationdb")]
-pub(crate) fn list_partition_lookup_values_for_key(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-) -> CatalogResult<Vec<FilePartitionValueRow>> {
-    let prefix = partition_key_lookup_prefix(catalog, table_id, partition_key_index);
-    let mut rows = kv
-        .scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)?
-        .into_iter()
-        .map(|item| partition_lookup_key_row(&item, &prefix, table_id, partition_key_index))
-        .collect::<CatalogResult<Vec<_>>>()?;
-    rows.sort_by(compare_partition_values);
-    Ok(rows)
-}
-
-#[cfg(feature = "foundationdb")]
-fn partition_lookup_key_row(
-    item: &RangeItem,
-    prefix: &[u8],
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-) -> CatalogResult<FilePartitionValueRow> {
-    let Some(suffix) = item.key.strip_prefix(prefix) else {
-        return Err(CatalogError::Decode(
-            "partition lookup key does not match requested prefix".to_owned(),
-        ));
-    };
-    let (partition_value, tail) = take_len_prefixed(suffix, "partition lookup key value")?;
-    if tail.len() != 9 || tail[0] != b'/' {
-        return Err(CatalogError::Decode(format!(
-            "partition lookup key has invalid data file suffix length {}",
-            tail.len()
-        )));
-    }
-    let partition_value = String::from_utf8(partition_value.to_vec())
-        .map_err(|_| CatalogError::Decode("partition lookup key value is not utf-8".to_owned()))?;
-    Ok(FilePartitionValueRow::new(
-        decode_data_file_id(&tail[1..])?,
-        table_id,
-        partition_key_index,
-        partition_value,
-    ))
-}
-
 pub(crate) fn list_file_partition_values_for_data_files(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -228,63 +131,6 @@ pub(crate) fn list_file_partition_values_for_data_files(
         }
     }
     rows.extend(load_missing_file_partition_values(kv, catalog, missing)?);
-    rows.sort_by(compare_partition_values);
-    Ok(rows)
-}
-
-pub(crate) fn list_file_partition_values_for_data_files_and_keys(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    data_file_ids: &BTreeSet<DataFileId>,
-    partition_key_indices: &BTreeSet<PartitionKeyIndex>,
-) -> CatalogResult<Vec<FilePartitionValueRow>> {
-    let mut rows = Vec::new();
-    let mut missing = Vec::new();
-    for data_file_id in data_file_ids {
-        let cache_key = file_partition_values_cache_key(kv, catalog, *data_file_id);
-        if let Some(cached) = cached_file_partition_values(&cache_key) {
-            rows.extend(
-                cached
-                    .into_iter()
-                    .filter(|row| partition_key_indices.contains(&row.partition_key_index)),
-            );
-        } else {
-            missing.push(*data_file_id);
-        }
-    }
-    let requested = missing
-        .into_iter()
-        .flat_map(|data_file_id| {
-            partition_key_indices
-                .iter()
-                .copied()
-                .map(move |partition_key_index| (data_file_id, partition_key_index))
-        })
-        .collect::<Vec<_>>();
-    let keys = requested
-        .iter()
-        .map(|(data_file_id, partition_key_index)| {
-            file_partition_value_key(catalog, *data_file_id, *partition_key_index)
-        })
-        .collect::<Vec<_>>();
-    for ((data_file_id, partition_key_index), value) in
-        requested.into_iter().zip(kv.batch_get(&keys)?)
-    {
-        let Some(value) = value else {
-            continue;
-        };
-        let row = FilePartitionValueRow::decode(&value)?;
-        if row.data_file_id != data_file_id || row.partition_key_index != partition_key_index {
-            return Err(CatalogError::Decode(format!(
-                "file partition value key for data file {} key {} decoded data file {} key {}",
-                data_file_id.0,
-                partition_key_index.0,
-                row.data_file_id.0,
-                row.partition_key_index.0
-            )));
-        }
-        rows.push(row);
-    }
     rows.sort_by(compare_partition_values);
     Ok(rows)
 }
@@ -460,13 +306,13 @@ pub fn list_current_data_files_by_partition_value(
     partition_key_index: PartitionKeyIndex,
     partition_value: &str,
 ) -> CatalogResult<Vec<DataFileRow>> {
-    partition_value_lookup_current_data_files(
-        kv,
-        catalog,
-        table_id,
-        partition_key_index,
-        partition_value,
-    )
+    let files = list_current_data_files(kv, catalog, table_id)?;
+    let filter =
+        PartitionScanFilter::load(kv, catalog, &files, partition_key_index, partition_value)?;
+    Ok(files
+        .into_iter()
+        .filter(|file| filter.matched.contains(&file.data_file_id))
+        .collect())
 }
 
 pub fn list_current_data_files_by_partition_value_with_deletes(
@@ -493,20 +339,12 @@ pub(crate) fn list_current_data_files_for_partition_scan(
     partition_key_index: PartitionKeyIndex,
     partition_value: &str,
 ) -> CatalogResult<Vec<DataFileRow>> {
-    let matched = partition_value_lookup_current_data_file_ids(
-        kv,
-        catalog,
-        table_id,
-        partition_key_index,
-        partition_value,
-    )?;
-    let partitioned = partitioned_data_file_ids(kv, catalog, table_id, partition_key_index)?;
-    Ok(current_data_files_by_id(kv, catalog, table_id)?
-        .into_values()
-        .filter(|data_file| {
-            matched.contains(&data_file.data_file_id)
-                || !partitioned.contains(&data_file.data_file_id)
-        })
+    let files = list_current_data_files(kv, catalog, table_id)?;
+    let filter =
+        PartitionScanFilter::load(kv, catalog, &files, partition_key_index, partition_value)?;
+    Ok(files
+        .into_iter()
+        .filter(|file| filter.includes(file.data_file_id))
         .collect())
 }
 
@@ -535,12 +373,10 @@ pub fn list_data_files_for_partition_scan_at_with_deletes(
     partition_value: &str,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<AttachedDataFile>> {
+    let mut rows = list_data_files_at(kv, catalog, table_id, snapshot_order)?;
     let filter =
-        PartitionScanFilter::load(kv, catalog, table_id, partition_key_index, partition_value)?;
-    let rows = list_data_files_at(kv, catalog, table_id, snapshot_order)?
-        .into_iter()
-        .filter(|data_file| filter.includes(data_file.data_file_id))
-        .collect();
+        PartitionScanFilter::load(kv, catalog, &rows, partition_key_index, partition_value)?;
+    rows.retain(|data_file| filter.includes(data_file.data_file_id));
     attach_delete_files_at(kv, catalog, rows, snapshot_order)
 }
 
@@ -555,28 +391,9 @@ pub(crate) fn delete_partition_values_for_data_file(
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        let row = FilePartitionValueRow::decode(&item.value)?;
         batch.delete(item.key);
-        batch.delete(partition_lookup_key(catalog, &row));
     }
     remove_cached_file_partition_values(kv, catalog, data_file_id);
-    Ok(())
-}
-
-pub(crate) fn delete_partition_lookups_for_data_file(
-    kv: &impl OrderedCatalogKv,
-    batch: &mut KvBatch,
-    catalog: CatalogId,
-    data_file_id: DataFileId,
-) -> CatalogResult<()> {
-    for item in kv.scan_prefix(
-        &file_partition_value_prefix(catalog, data_file_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = FilePartitionValueRow::decode(&item.value)?;
-        batch.delete(partition_lookup_key(catalog, &row));
-    }
     Ok(())
 }
 
@@ -584,42 +401,11 @@ pub(crate) fn stage_file_partition_value(
     batch: &mut KvBatch,
     catalog: CatalogId,
     row: &FilePartitionValueRow,
-    data_file: &DataFileRow,
 ) {
     batch.put(
         file_partition_value_key(catalog, row.data_file_id, row.partition_key_index),
         row.encode(),
     );
-    batch.put(
-        partition_lookup_key(catalog, row),
-        encode_partition_lookup_value(row, data_file),
-    );
-}
-
-fn current_data_files_by_id(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-) -> CatalogResult<BTreeMap<DataFileId, DataFileRow>> {
-    Ok(list_current_data_files(kv, catalog, table_id)?
-        .into_iter()
-        .map(|row| (row.data_file_id, row))
-        .collect())
-}
-
-pub(crate) fn partition_value_lookup_ids(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-    partition_value: &str,
-) -> CatalogResult<HashSet<DataFileId>> {
-    let prefix =
-        partition_value_lookup_prefix(catalog, table_id, partition_key_index, partition_value);
-    kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)?
-        .into_iter()
-        .map(|item| partition_lookup_data_file_id(&item.value))
-        .collect()
 }
 
 pub(crate) struct PartitionScanFilter {
@@ -631,242 +417,30 @@ impl PartitionScanFilter {
     pub(crate) fn load(
         kv: &impl OrderedCatalogKv,
         catalog: CatalogId,
-        table_id: TableId,
+        files: &[DataFileRow],
         partition_key_index: PartitionKeyIndex,
         partition_value: &str,
     ) -> CatalogResult<Self> {
-        Ok(Self {
-            matched: partition_value_lookup_ids(
-                kv,
-                catalog,
-                table_id,
-                partition_key_index,
-                partition_value,
-            )?,
-            partitioned: partitioned_data_file_ids(kv, catalog, table_id, partition_key_index)?,
-        })
+        let data_file_ids = files.iter().map(|file| file.data_file_id).collect();
+        let mut filter = Self {
+            matched: HashSet::new(),
+            partitioned: HashSet::new(),
+        };
+        for row in list_file_partition_values_for_data_files(kv, catalog, &data_file_ids)? {
+            if row.partition_key_index != partition_key_index {
+                continue;
+            }
+            filter.partitioned.insert(row.data_file_id);
+            if row.partition_value == partition_value {
+                filter.matched.insert(row.data_file_id);
+            }
+        }
+        Ok(filter)
     }
 
     pub(crate) fn includes(&self, data_file_id: DataFileId) -> bool {
         self.matched.contains(&data_file_id) || !self.partitioned.contains(&data_file_id)
     }
-}
-
-fn partition_value_lookup_current_data_files(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-    partition_value: &str,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let prefix =
-        partition_value_lookup_prefix(catalog, table_id, partition_key_index, partition_value);
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
-        match partition_lookup_data_file(&item.value)? {
-            PartitionLookupDataFile::Inline(row) => {
-                if row.validity.end_order.is_none() {
-                    rows.push(row);
-                }
-            }
-            PartitionLookupDataFile::Pointer(data_file_id) => {
-                let Some(value) =
-                    kv.get(&current_data_file_key(catalog, table_id, data_file_id))?
-                else {
-                    continue;
-                };
-                let row = DataFileRow::decode(&value)?;
-                if row.validity.end_order.is_none() {
-                    rows.push(row);
-                }
-            }
-        }
-    }
-    Ok(rows)
-}
-
-fn partition_value_lookup_current_data_file_ids(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-    partition_value: &str,
-) -> CatalogResult<HashSet<DataFileId>> {
-    Ok(partition_value_lookup_current_data_files(
-        kv,
-        catalog,
-        table_id,
-        partition_key_index,
-        partition_value,
-    )?
-    .into_iter()
-    .map(|row| row.data_file_id)
-    .collect())
-}
-
-pub(crate) fn partitioned_data_file_ids(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-) -> CatalogResult<HashSet<DataFileId>> {
-    kv.scan_prefix(
-        &partition_key_lookup_prefix(catalog, table_id, partition_key_index),
-        RangeDirection::Forward,
-        usize::MAX,
-    )?
-    .into_iter()
-    .map(|item| partition_lookup_data_file_id(&item.value))
-    .collect()
-}
-
-fn partition_lookup_data_file_id(value: &[u8]) -> CatalogResult<DataFileId> {
-    match partition_lookup_data_file(value)? {
-        PartitionLookupDataFile::Inline(row) => Ok(row.data_file_id),
-        PartitionLookupDataFile::Pointer(id) => Ok(id),
-    }
-}
-
-enum PartitionLookupDataFile {
-    Inline(DataFileRow),
-    Pointer(DataFileId),
-}
-
-fn partition_lookup_data_file(value: &[u8]) -> CatalogResult<PartitionLookupDataFile> {
-    match PartitionLookupValue::decode(value)? {
-        PartitionLookupValue::WithDataFile(row) => Ok(PartitionLookupDataFile::Inline(row)),
-        PartitionLookupValue::PartitionOnly(row) => {
-            Ok(PartitionLookupDataFile::Pointer(row.data_file_id))
-        }
-        PartitionLookupValue::Pointer(id) => Ok(PartitionLookupDataFile::Pointer(id)),
-    }
-}
-
-enum PartitionLookupValue {
-    WithDataFile(DataFileRow),
-    PartitionOnly(FilePartitionValueRow),
-    Pointer(DataFileId),
-}
-
-impl PartitionLookupValue {
-    const WITH_DATA_FILE_VERSION: u8 = 2;
-
-    fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        if bytes.first() == Some(&Self::WITH_DATA_FILE_VERSION) {
-            return decode_partition_lookup_value(bytes).map(Self::WithDataFile);
-        }
-        if let Ok(row) = FilePartitionValueRow::decode(bytes) {
-            return Ok(Self::PartitionOnly(row));
-        }
-        decode_data_file_id(bytes).map(Self::Pointer)
-    }
-}
-
-pub(crate) fn encode_partition_lookup_value(
-    row: &FilePartitionValueRow,
-    data_file: &DataFileRow,
-) -> Vec<u8> {
-    let partition = row.encode();
-    let data_file = data_file.encode();
-    let mut out = Vec::with_capacity(
-        1usize
-            .saturating_add(4)
-            .saturating_add(partition.len())
-            .saturating_add(4)
-            .saturating_add(data_file.len()),
-    );
-    out.push(PartitionLookupValue::WITH_DATA_FILE_VERSION);
-    out.extend_from_slice(&(partition.len() as u32).to_be_bytes());
-    out.extend_from_slice(&partition);
-    out.extend_from_slice(&(data_file.len() as u32).to_be_bytes());
-    out.extend_from_slice(&data_file);
-    out
-}
-
-fn decode_partition_lookup_value(bytes: &[u8]) -> CatalogResult<DataFileRow> {
-    let Some((&version, tail)) = bytes.split_first() else {
-        return Err(CatalogError::Decode(
-            "partition lookup value is empty".to_owned(),
-        ));
-    };
-    if version != PartitionLookupValue::WITH_DATA_FILE_VERSION {
-        return Err(CatalogError::Decode(format!(
-            "unsupported partition lookup value version {version}"
-        )));
-    }
-    let (partition_len, tail) = take_len_prefixed(tail, "partition lookup partition row")?;
-    FilePartitionValueRow::decode(partition_len)?;
-    let (data_file_len, tail) = take_len_prefixed(tail, "partition lookup data file row")?;
-    if !tail.is_empty() {
-        return Err(CatalogError::Decode(format!(
-            "partition lookup value has {} trailing bytes",
-            tail.len()
-        )));
-    }
-    DataFileRow::decode(data_file_len)
-}
-
-fn take_len_prefixed<'a>(bytes: &'a [u8], field: &str) -> CatalogResult<(&'a [u8], &'a [u8])> {
-    let Some(len_bytes) = bytes.get(..4) else {
-        return Err(CatalogError::Decode(format!("{field} length is truncated")));
-    };
-    let len = decode_u32(len_bytes, field)? as usize;
-    let value_start = 4;
-    let value_end = value_start + len;
-    let Some(value) = bytes.get(value_start..value_end) else {
-        return Err(CatalogError::Decode(format!(
-            "{field} expected {value_end} bytes, got {}",
-            bytes.len()
-        )));
-    };
-    Ok((value, &bytes[value_end..]))
-}
-
-fn partition_key_lookup_prefix(
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::PartitionValueLookup);
-    key.extend_from_slice(&table_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&partition_key_index.0.to_be_bytes());
-    key.push(b'/');
-    key
-}
-
-fn partition_lookup_key(catalog: CatalogId, row: &FilePartitionValueRow) -> Vec<u8> {
-    partition_value_lookup_key(
-        catalog,
-        row.table_id,
-        row.partition_key_index,
-        &row.partition_value,
-        row.data_file_id,
-    )
-}
-
-fn decode_data_file_id(bytes: &[u8]) -> CatalogResult<DataFileId> {
-    if bytes.len() != 8 {
-        return Err(CatalogError::Decode(format!(
-            "data file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(DataFileId(u64::from_be_bytes(bytes.try_into().map_err(
-        |_| CatalogError::Decode("data file id pointer is truncated".to_owned()),
-    )?)))
-}
-
-fn decode_u64(bytes: &[u8], field: &str) -> CatalogResult<u64> {
-    Ok(u64::from_be_bytes(bytes.try_into().map_err(|_| {
-        CatalogError::Decode(format!("{field} is truncated"))
-    })?))
-}
-
-fn decode_u32(bytes: &[u8], field: &str) -> CatalogResult<u32> {
-    Ok(u32::from_be_bytes(bytes.try_into().map_err(|_| {
-        CatalogError::Decode(format!("{field} is truncated"))
-    })?))
 }
 
 #[cfg(test)]

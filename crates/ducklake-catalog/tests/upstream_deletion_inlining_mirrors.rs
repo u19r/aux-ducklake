@@ -1,16 +1,16 @@
 use ducklake_catalog::{
     CatalogId, CatalogOrderId, ColumnDrop, ColumnId, ColumnTypeChange, DataFileId, DataFileRow,
     DeleteFileId, DeleteFileRow, DuckLakeSnapshotId, FakeOrderedCatalogKv, FilePartitionValueRow,
-    InlineFileDeletionRow, InlineRowChangeKind, InlineTableFlush, MergeAdjacentCompaction,
-    PartitionKeyIndex, RewriteDeleteCompaction, SchemaId, TableColumnRow, TableId, TableRow,
-    commit_append_data_files, commit_append_table_columns, commit_change_table_column_types,
-    commit_create_table_row, commit_data_mutation_with_file_partitions,
+    InlineFileDeletionRow, InlineTableFlush, MergeAdjacentCompaction, PartitionKeyIndex,
+    RewriteDeleteCompaction, SchemaId, TableColumnRow, TableId, TableRow, commit_append_data_files,
+    commit_append_table_columns, commit_change_table_column_types, commit_create_table_row,
+    commit_data_mutation_with_file_partitions,
     commit_data_mutation_with_file_partitions_and_inline_deletes,
     commit_delete_inline_table_rows_at_snapshot, commit_drop_table_columns,
     commit_inline_file_deletions, commit_merge_adjacent_data_files,
     commit_rewrite_delete_data_files, initialize_catalog_if_absent,
     list_current_data_files_for_partition_scan_with_deletes, list_current_data_files_with_deletes,
-    list_data_files_at, list_inline_file_deletions_at, list_inline_row_changes,
+    list_data_files_at, list_inline_file_deletions_at, list_inline_row_deletions,
     list_table_deletion_scan_files, load_inline_table_payload_at,
     register_inline_table_payload_with_table,
 };
@@ -187,8 +187,8 @@ fn mirrors_deletion_from_inlined_insertion_test_flush_delete_file_begins_at_inli
     // Storage contract:
     // - DuckLake saves three inserted rows inline.
     // - DELETE a=2 marks inline row id 1 deleted at snapshot 3.
-    // - Time travel to the insertion snapshot must still return the original
-    //   inline payload.
+    // - Time travel to the insertion snapshot must still return all rows, from
+    //   the flushed file.
     // - Flush creates a physical data file plus a delete file whose begin
     //   snapshot remains the inline delete snapshot.
     let mut kv = FakeOrderedCatalogKv::new();
@@ -225,14 +225,24 @@ fn mirrors_deletion_from_inlined_insertion_test_flush_delete_file_begins_at_inli
         table,
         schema,
         &inserted,
-        vec![data_file(1, table, 0, 3)],
+        vec![
+            data_file(1, table, 0, 3)
+                .with_begin_order(inserted.order)
+                .with_max_partial_order(Some(inserted.order)),
+        ],
         vec![delete_file(2, 1, 1)],
     );
 
     assert_eq!(
         load_inline_table_payload_at(&kv, catalog, table, schema, inserted.order).unwrap(),
-        Some(inline_payload(&[(0, 1), (1, 2), (2, 3)]))
+        None
     );
+    let at_insertion =
+        ducklake_catalog::list_data_files_with_deletes_at(&kv, catalog, table, inserted.order)
+            .unwrap();
+    assert_eq!(at_insertion.len(), 1);
+    assert_eq!(at_insertion[0].data_file.data_file_id, DataFileId(1));
+    assert_eq!(at_insertion[0].delete_file, None);
     let current = list_current_data_files_with_deletes(&kv, catalog, table).unwrap();
     assert_delete_attachment(&current, DataFileId(1), DeleteFileId(2), 1, deleted.order);
 }
@@ -816,8 +826,8 @@ fn mirrors_deletion_inlining_table_deletes_test_change_feed_returns_inline_delet
     //
     // Storage contract:
     // - Inline file deletions are the source of `ducklake_table_deletions`.
-    // - Range scans over the deletion feed must return the file row ids grouped
-    //   under the snapshot where each DELETE statement committed.
+    // - Range scans over the deletion feed return one scan per data file, whose
+    //   row ids keep the snapshot where each DELETE statement committed.
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
     let table = TableId(1);
@@ -883,12 +893,24 @@ fn mirrors_deletion_inlining_table_deletes_test_change_feed_returns_inline_delet
             (1, 0),
             (1, 1),
             (1, 2),
-            (2, 0),
-            (2, 1),
             (1, 5),
             (1, 10),
+            (2, 0),
+            (2, 1),
             (2, 5),
         ],
+    );
+    let deletion_orders = list_table_deletion_scan_files(&kv, catalog, table, d1.order, d3.order)
+        .unwrap()
+        .into_iter()
+        .map(|scan| scan.inline_file_deletions.into_values().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        deletion_orders,
+        [
+            vec![d1.order, d1.order, d1.order, d3.order, d3.order],
+            vec![d2.order, d2.order, d3.order],
+        ]
     );
 }
 
@@ -1346,10 +1368,9 @@ fn assert_deleted_inline_rows(
     order: CatalogOrderId,
     expected_row_ids: &[u64],
 ) {
-    let rows = list_inline_row_changes(kv, catalog, table, order, order)
+    let rows = list_inline_row_deletions(kv, catalog, table, schema, order, order)
         .unwrap()
         .into_iter()
-        .filter(|row| row.schema_id == schema && row.kind == InlineRowChangeKind::Deleted)
         .map(|row| row.row_id)
         .collect::<Vec<_>>();
     assert_eq!(rows, expected_row_ids);

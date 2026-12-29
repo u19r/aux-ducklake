@@ -32,6 +32,24 @@ pub(super) struct CaptureFlight<V> {
     ready: Condvar,
 }
 
+/// Fails the waiters of a flight whose builder panics.
+struct AbandonedFlight<'a, K, V>
+where K: Clone + Ord
+{
+    registry: &'a CaptureFlightRegistry<K, V>,
+    key: &'a K,
+    flight: &'a Arc<CaptureFlight<V>>,
+}
+
+impl<K, V> Drop for AbandonedFlight<'_, K, V>
+where K: Clone + Ord
+{
+    fn drop(&mut self) {
+        let error = CatalogError::Backend("reading the inline rows panicked".to_owned());
+        let _ = self.registry.complete(self.key, self.flight, Err(error));
+    }
+}
+
 impl<K, V> CaptureFlightRegistry<K, V>
 where K: Clone + Ord
 {
@@ -49,7 +67,13 @@ where K: Clone + Ord
             return flight.wait();
         }
 
+        let abandoned = AbandonedFlight {
+            registry: self,
+            key: &key,
+            flight: &flight,
+        };
         let result = builder();
+        std::mem::forget(abandoned);
         self.complete(&key, &flight, result)
     }
 

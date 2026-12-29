@@ -10,22 +10,18 @@ use std::{
 };
 
 use super::{
-    accumulator::{consume_inline_payload_lines, reconstruct_inline_current_rows_streaming},
+    accumulator::{InlineCurrentAccumulator, InlineCurrentRow, insert_payload_chunks},
     capture::{
         CaptureKey, CapturedInlineRows, CapturedInlineRowsBySchema, MAX_CAPTURE_CACHE_BYTES,
         capture_bounds_for_bytes, capture_weight, captured_inline_current_rows_or_latest,
     },
     capture_cache::{ByteBoundedCache, CaptureFlightRegistry},
-    history::InlineHistoryRequest,
+    history::{InlineHistoryRequest, load_flush_frontiers},
 };
 use crate::{
-    CatalogCacheNamespace, CatalogError, CatalogId, CatalogOrderId, DataFileId, DeleteFileId,
-    FakeOrderedCatalogKv, InlineRowChangeKind, KvBatch, RawSnapshotSequence, SchemaId, TableId,
-    ValidityWindow,
-    inline_data::{
-        INLINE_PAYLOAD_LIMIT_BYTES, InlineCurrentRow, InlineTableChunkRow, inline_table_chunk_key,
-    },
-    keys::{data_file_end_key, delete_file_end_key, inline_table_end_key},
+    CatalogCacheNamespace, CatalogError, CatalogId, CatalogOrderId, FakeOrderedCatalogKv, KvBatch,
+    RawSnapshotSequence, SchemaId, TableId, ValidityWindow,
+    inline_data::{INLINE_PAYLOAD_LIMIT_BYTES, InlineTableChunkRow, inline_table_chunk_key},
 };
 
 #[test]
@@ -267,11 +263,11 @@ fn canonical_payload_bound_supports_one_hundred_inline_rows() {
     for row_id in 0_u64..100 {
         rows.push((
             row_id,
-            InlineCurrentRow::new(
-                CatalogOrderId::uuid_v7(row_id as u128),
-                RawSnapshotSequence(row_id),
-                vec![b'x'; INLINE_PAYLOAD_LIMIT_BYTES],
-            ),
+            InlineCurrentRow {
+                begin_order: CatalogOrderId::uuid_v7(row_id as u128),
+                begin_sequence: RawSnapshotSequence(row_id),
+                payload: "x".repeat(INLINE_PAYLOAD_LIMIT_BYTES).into(),
+            },
         ));
     }
     let mut by_schema = BTreeMap::new();
@@ -284,15 +280,8 @@ fn canonical_payload_bound_supports_one_hundred_inline_rows() {
         }
         .into(),
     );
-    let mut capture = CapturedInlineRowsBySchema { rows: by_schema };
-    let row_weight = capture_weight(&capture).unwrap();
-    let derived = Arc::get_mut(capture.rows.get_mut(&SchemaId(0)).unwrap()).unwrap();
-    derived.global_stats = String::with_capacity(1024);
-    derived.aggregate_stats = String::with_capacity(2048);
-    let derived_bytes = derived.global_stats.capacity() + derived.aggregate_stats.capacity();
-    let weight = capture_weight(&capture).unwrap();
+    let weight = capture_weight(&CapturedInlineRowsBySchema { rows: by_schema }).unwrap();
 
-    assert_eq!(weight, row_weight + derived_bytes);
     assert!(weight >= 100 * INLINE_PAYLOAD_LIMIT_BYTES);
     assert!(weight < MAX_CAPTURE_CACHE_BYTES);
 }
@@ -305,11 +294,13 @@ fn canonical_payload_bound_supports_one_hundred_rows_per_schema_version() {
         for row_id in 0_u64..100 {
             rows.push((
                 row_id,
-                InlineCurrentRow::new(
-                    CatalogOrderId::uuid_v7((schema_id.0 as u128) << 64 | row_id as u128),
-                    RawSnapshotSequence(row_id),
-                    vec![b'x'; INLINE_PAYLOAD_LIMIT_BYTES],
-                ),
+                InlineCurrentRow {
+                    begin_order: CatalogOrderId::uuid_v7(
+                        (schema_id.0 as u128) << 64 | row_id as u128,
+                    ),
+                    begin_sequence: RawSnapshotSequence(row_id),
+                    payload: "x".repeat(INLINE_PAYLOAD_LIMIT_BYTES).into(),
+                },
             ));
         }
         by_schema.insert(
@@ -328,253 +319,211 @@ fn canonical_payload_bound_supports_one_hundred_rows_per_schema_version() {
     assert!(weight < MAX_CAPTURE_CACHE_BYTES);
 }
 
-#[test]
-fn routing_row_limit_does_not_reject_a_valid_overshoot_batch() {
-    let routing_row_limit = 10;
-    let begin_order = CatalogOrderId::uuid_v7(10);
-    let mut payload = Vec::new();
-    for row_id in 0_u64..11 {
-        payload.extend_from_slice(format!("row\t{row_id}\tvalue\n").as_bytes());
-    }
+const CATALOG: CatalogId = CatalogId(90);
+const TABLE: TableId = TableId(91);
+const SCHEMA: SchemaId = SchemaId(92);
 
-    let captured = reconstruct_inline_current_rows_streaming(
-        |accumulator| consume_inline_payload_lines(begin_order, &payload, accumulator),
-        begin_order,
-        &BTreeMap::from([(begin_order, 101)]),
-        &BTreeMap::new(),
-        capture_bounds_for_bytes(MAX_CAPTURE_CACHE_BYTES).0,
-        MAX_CAPTURE_CACHE_BYTES,
-        MAX_CAPTURE_CACHE_BYTES,
-    )
-    .expect("the routing threshold must not be a capture row-count bound");
+fn order(value: u64) -> CatalogOrderId {
+    CatalogOrderId::uuid_v7(u128::from(value))
+}
 
-    assert!(routing_row_limit < captured.rows.len());
-    assert_eq!(captured.rows.len(), 11);
+/// The payload chunk of a commit that has the same sequence as order.
+fn put_chunk(batch: &mut KvBatch, begin: u64, index: u32, count: u32, payload: &str) {
+    let chunk = InlineTableChunkRow::new(
+        TABLE,
+        SCHEMA,
+        ValidityWindow::new(order(begin), None),
+        RawSnapshotSequence(begin),
+        index,
+        count,
+        payload.as_bytes().to_vec(),
+    );
+    batch.put(
+        inline_table_chunk_key(CATALOG, TABLE, SCHEMA, order(begin), index),
+        chunk.encode(),
+    );
+}
+
+fn put_deletion(batch: &mut KvBatch, delete: u64, row_id: u64) {
+    batch.put(
+        crate::keys::inline_row_deletion_key(CATALOG, TABLE, SCHEMA, order(delete), row_id),
+        vec![1],
+    );
+}
+
+/// Folds what `(start, snapshot]` changed on top of `base`.
+fn fold(
+    kv: &FakeOrderedCatalogKv,
+    base: Option<&CapturedInlineRows>,
+    start: Option<u64>,
+    snapshot: u64,
+    max_rows: usize,
+) -> crate::CatalogResult<CapturedInlineRows> {
+    let request = InlineHistoryRequest {
+        catalog: CATALOG,
+        table: TABLE,
+        schema: SCHEMA,
+        snapshot: order(snapshot),
+    };
+    let [payloads, deletions] = request.ranges_after(start.map(order)).map(|range| {
+        crate::OrderedCatalogKv::scan_range(
+            kv,
+            &range.start,
+            &range.end,
+            range.direction,
+            range.limit,
+        )
+        .unwrap()
+    });
+    let mut rows = InlineCurrentAccumulator::from_rows(base, max_rows, MAX_CAPTURE_CACHE_BYTES);
+    request.fold(&payloads, &deletions, &mut rows)?;
+    Ok(rows.finish())
+}
+
+fn describe(rows: &CapturedInlineRows) -> Vec<(u64, u64, &str)> {
+    rows.rows
+        .iter()
+        .map(|(row_id, row)| (*row_id, row.begin_sequence.0, row.payload.as_ref()))
+        .collect()
 }
 
 #[test]
-fn streaming_reconstruction_folds_large_delete_history_into_bounded_state() {
+fn given_a_batch_over_the_routing_limit_when_folded_then_every_row_is_kept() {
+    let mut kv = FakeOrderedCatalogKv::new();
+    let mut batch = KvBatch::new();
+    let payload = (0..11)
+        .map(|row_id| format!("row\t{row_id}\tvalue\n"))
+        .collect::<String>();
+    put_chunk(&mut batch, 10, 0, 1, &payload);
+    kv.commit(batch).unwrap();
+
+    let max_rows = capture_bounds_for_bytes(MAX_CAPTURE_CACHE_BYTES).0;
+    assert_eq!(fold(&kv, None, None, 10, max_rows).unwrap().rows.len(), 11);
+}
+
+#[test]
+fn given_many_deleted_rows_when_folded_then_only_live_rows_count_against_the_bound() {
     const CHURN: u64 = 10_000;
-    let snapshot_order = CatalogOrderId::uuid_v7((CHURN * 2 + 1) as u128);
-    let final_order = snapshot_order;
-    let final_row_id = 77_777;
-    let captured = reconstruct_inline_current_rows_streaming(
-        |accumulator| {
-            for index in 0..CHURN {
-                let begin_order = CatalogOrderId::uuid_v7(index as u128 * 2 + 1);
-                let delete_order = CatalogOrderId::uuid_v7(index as u128 * 2 + 2);
-                accumulator.insert_payload_row(
-                    begin_order,
-                    index,
-                    format!("row\t{index}\ttransient-{index}").into_bytes(),
-                )?;
-                accumulator.remove_deleted(index, delete_order);
-            }
-            accumulator.insert_payload_row(final_order, final_row_id, b"row\t77777\tfinal".to_vec())
-        },
-        snapshot_order,
-        &BTreeMap::from([(final_order, 42)]),
-        &BTreeMap::new(),
-        1,
-        1024,
-        MAX_CAPTURE_CACHE_BYTES,
-    )
-    .expect("row churn should fold without retaining deleted history");
-
-    assert_eq!(captured.next_row_id, final_row_id + 1);
-    assert_eq!(captured.rows.len(), 1);
-    assert_eq!(captured.rows[0].0, final_row_id);
-    assert_eq!(captured.rows[0].1.begin_sequence, RawSnapshotSequence(42));
-    assert_eq!(captured.rows[0].1.payload, b"row\t77777\tfinal");
-}
-
-#[test]
-fn streaming_reconstruction_folds_flush_history_before_the_next_payload_group() {
-    const CHURN: u64 = 2_000;
-    let catalog = CatalogId(90);
-    let table_id = TableId(91);
-    let schema_id = SchemaId(92);
-    let snapshot_order = CatalogOrderId::uuid_v7((CHURN * 2 + 1) as u128);
-    let final_row_id = 88_888;
     let mut kv = FakeOrderedCatalogKv::new();
     let mut batch = KvBatch::new();
     for index in 0..CHURN {
-        let begin_order = CatalogOrderId::uuid_v7(index as u128 * 2 + 1);
-        // A single flush end order closes every payload group in the batch.
-        // The capture must consult those markers before retaining the groups;
-        // applying them in a later pass would exceed the one-row bound.
-        let end_order = snapshot_order;
-        let chunk = InlineTableChunkRow::new(
-            table_id,
-            schema_id,
-            ValidityWindow::new(begin_order, None),
+        put_chunk(
+            &mut batch,
+            index * 2 + 1,
             0,
             1,
-            format!("row\t{index}\tflushed-{index}\n").into_bytes(),
+            &format!("row\t{index}\ti:1\n"),
         );
-        batch.put(
-            inline_table_chunk_key(catalog, table_id, schema_id, begin_order, 0),
-            chunk.encode(),
-        );
-        batch.put(
-            inline_table_end_key(catalog, table_id, end_order, schema_id, begin_order),
-            begin_order.as_bytes().to_vec(),
-        );
+        put_deletion(&mut batch, index * 2 + 2, index);
     }
-    let final_begin_order = snapshot_order;
-    let final_chunk = InlineTableChunkRow::new(
-        table_id,
-        schema_id,
-        ValidityWindow::new(final_begin_order, None),
-        0,
-        1,
-        format!("row\t{final_row_id}\tfinal\n").into_bytes(),
-    );
-    batch.put(
-        inline_table_chunk_key(catalog, table_id, schema_id, final_begin_order, 0),
-        final_chunk.encode(),
-    );
-    // EndOrder is a shared table range. These ordinary sibling markers sort
-    // before the inline marker and must be skipped, not treated as EOF.
-    let sibling_end_order = CatalogOrderId::uuid_v7(0);
-    batch.put(
-        data_file_end_key(catalog, table_id, sibling_end_order, DataFileId(1)),
-        Vec::new(),
-    );
-    batch.put(
-        delete_file_end_key(catalog, table_id, sibling_end_order, DeleteFileId(1)),
-        Vec::new(),
-    );
+    let last = CHURN * 2 + 1;
+    put_chunk(&mut batch, last, 0, 1, "row\t77777\tfinal\n");
     kv.commit(batch).unwrap();
 
-    let captured = reconstruct_inline_current_rows_streaming(
-        |accumulator| {
-            InlineHistoryRequest {
-                catalog,
-                table: table_id,
-                schema: schema_id,
-                snapshot: snapshot_order,
-            }
-            .stream(&kv, accumulator)
-        },
-        snapshot_order,
-        &BTreeMap::from([(final_begin_order, 73)]),
-        &BTreeMap::new(),
-        1,
-        MAX_CAPTURE_CACHE_BYTES,
-        MAX_CAPTURE_CACHE_BYTES,
-    )
-    .expect("flush markers must release each history group before the next one");
-
-    assert_eq!(captured.rows.len(), 1);
-    assert_eq!(captured.rows[0].0, final_row_id);
-    assert_eq!(captured.rows[0].1.begin_sequence, RawSnapshotSequence(73));
-    assert_eq!(captured.rows[0].1.payload, b"row\t88888\tfinal");
+    let rows = fold(&kv, None, None, last, 1).unwrap();
+    assert_eq!(rows.next_row_id, 77_778);
+    assert_eq!(describe(&rows), [(77_777, last, "row\t77777\tfinal")]);
 }
 
 #[test]
-fn reconstructs_old_logical_snapshot_without_historical_fdb_version() {
-    let catalog = CatalogId(1);
-    let table_id = TableId(1);
-    let schema_id = SchemaId(2);
-    let first_order = CatalogOrderId::uuid_v7(1);
-    let second_order = CatalogOrderId::uuid_v7(2);
-    let sequences = BTreeMap::from([(first_order, 101), (second_order, 102)]);
+fn given_an_update_when_folded_then_the_row_of_the_same_commit_survives_its_deletion() {
     let mut kv = FakeOrderedCatalogKv::new();
     let mut batch = KvBatch::new();
-    for (order, row_id, value) in [(first_order, 42, "value"), (second_order, 43, "later")] {
-        let chunk = InlineTableChunkRow::new(
-            table_id,
-            schema_id,
-            ValidityWindow::new(order, None),
-            0,
-            1,
-            format!("row\t{row_id}\t{value}\n").into_bytes(),
-        );
-        batch.put(
-            inline_table_chunk_key(catalog, table_id, schema_id, order, 0),
-            chunk.encode(),
-        );
-    }
-    batch.put(
-        crate::keys::table_schema_kind_inline_row_change_key(
-            catalog,
-            table_id,
-            schema_id,
-            InlineRowChangeKind::Deleted,
-            second_order,
-            42,
-        ),
-        Vec::new(),
-    );
+    put_chunk(&mut batch, 1, 0, 1, "row\t4\told\n");
+    put_deletion(&mut batch, 2, 4);
+    put_chunk(&mut batch, 2, 0, 1, "row\t4\tnew\n");
     kv.commit(batch).unwrap();
 
-    let captured = reconstruct_inline_current_rows_streaming(
-        |accumulator| {
-            InlineHistoryRequest {
-                catalog,
-                table: table_id,
-                schema: schema_id,
-                snapshot: first_order,
-            }
-            .stream(&kv, accumulator)
-        },
-        first_order,
-        &sequences,
-        &BTreeMap::new(),
-        100,
-        MAX_CAPTURE_CACHE_BYTES,
-        MAX_CAPTURE_CACHE_BYTES,
-    )
-    .unwrap();
-
-    assert_eq!(captured.next_row_id, 43);
-    assert_eq!(captured.rows.len(), 1);
-    assert_eq!(captured.rows[0].0, 42);
-    assert_eq!(captured.rows[0].1.begin_sequence, RawSnapshotSequence(101));
-    assert_eq!(captured.rows[0].1.payload, b"row\t42\tvalue");
+    let rows = fold(&kv, None, None, 2, 10).unwrap();
+    assert_eq!(describe(&rows), [(4, 2, "row\t4\tnew")]);
 }
 
 #[test]
-fn reconstructs_canonical_payload_with_current_row_sequence_when_snapshot_index_misses() {
-    let begin_order = CatalogOrderId::uuid_v7(11);
-    let current_rows = BTreeMap::from([(42, (begin_order, RawSnapshotSequence(101)))]);
+fn given_later_commits_when_an_old_snapshot_is_folded_then_they_are_not_visible() {
+    let mut kv = FakeOrderedCatalogKv::new();
+    let mut batch = KvBatch::new();
+    put_chunk(&mut batch, 1, 0, 1, "row\t42\tvalue\n");
+    put_chunk(&mut batch, 2, 0, 1, "row\t43\tlater\n");
+    put_deletion(&mut batch, 2, 42);
+    kv.commit(batch).unwrap();
 
-    let captured = reconstruct_inline_current_rows_streaming(
-        |accumulator| consume_inline_payload_lines(begin_order, b"row\t42\tvalue\n", accumulator),
-        begin_order,
-        &BTreeMap::new(),
-        &current_rows,
-        100,
-        MAX_CAPTURE_CACHE_BYTES,
-        MAX_CAPTURE_CACHE_BYTES,
-    )
-    .unwrap();
-
-    assert_eq!(captured.rows.len(), 1);
-    assert_eq!(captured.rows[0].1.begin_order, begin_order);
-    assert_eq!(captured.rows[0].1.begin_sequence, RawSnapshotSequence(101));
+    let rows = fold(&kv, None, None, 1, 100).unwrap();
+    assert_eq!(rows.next_row_id, 43);
+    assert_eq!(describe(&rows), [(42, 1, "row\t42\tvalue")]);
 }
 
 #[test]
-fn reconstruct_rejects_payload_without_any_canonical_sequence() {
-    let begin_order = CatalogOrderId::uuid_v7(12);
-    let result = reconstruct_inline_current_rows_streaming(
-        |accumulator| consume_inline_payload_lines(begin_order, b"row\t42\tvalue\n", accumulator),
-        begin_order,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        100,
-        MAX_CAPTURE_CACHE_BYTES,
-        MAX_CAPTURE_CACHE_BYTES,
+fn given_every_possible_base_when_folding_the_rest_then_the_rows_equal_a_full_fold() {
+    const COMMITS: u64 = 40;
+    let mut kv = FakeOrderedCatalogKv::new();
+    let mut batch = KvBatch::new();
+    for commit in 1..=COMMITS {
+        // Each commit inserts two rows in two chunks. Later commits delete one
+        // of them, and some insert the deleted row again.
+        put_chunk(&mut batch, commit, 0, 2, &format!("row\t{}\ta", commit * 2));
+        let again = if commit % 3 == 0 {
+            format!("row\t{}\tagain\n", commit * 2 - 4)
+        } else {
+            String::new()
+        };
+        put_chunk(
+            &mut batch,
+            commit,
+            1,
+            2,
+            &format!("b\nrow\t{}\tc\n{again}", commit * 2 + 1),
+        );
+        if commit > 2 {
+            put_deletion(&mut batch, commit, commit * 2 - 4);
+        }
+    }
+    kv.commit(batch).unwrap();
+
+    let full = fold(&kv, None, None, COMMITS, 1_000).unwrap();
+    for start in 1..=COMMITS {
+        let base = fold(&kv, None, None, start, 1_000).unwrap();
+        let rest = fold(&kv, Some(&base), Some(start), COMMITS, 1_000).unwrap();
+        assert_eq!(describe(&rest), describe(&full), "base {start}");
+        assert_eq!(rest.next_row_id, full.next_row_id);
+    }
+}
+
+#[test]
+fn given_a_flush_when_its_rows_are_removed_then_later_rows_stay() {
+    let mut kv = FakeOrderedCatalogKv::new();
+    let mut batch = KvBatch::new();
+    for commit in 1..=3 {
+        put_chunk(&mut batch, commit, 0, 1, &format!("row\t{commit}\tv\n"));
+    }
+    kv.commit(batch).unwrap();
+    let base = fold(&kv, None, None, 3, 10).unwrap();
+    let mut rows = InlineCurrentAccumulator::from_rows(Some(&base), 10, 1_000);
+    rows.remove_flushed(order(2));
+
+    let rows = rows.finish();
+    assert_eq!(describe(&rows), [(3, 3, "row\t3\tv")]);
+    assert_eq!(rows.next_row_id, 4);
+    assert_eq!(
+        describe(&fold(&kv, None, Some(2), 3, 10).unwrap()),
+        describe(&rows)
     );
+}
 
+#[test]
+fn given_a_missing_chunk_when_folded_then_the_payload_is_rejected() {
+    let chunk = InlineTableChunkRow::new(
+        TABLE,
+        SCHEMA,
+        ValidityWindow::new(order(1), None),
+        RawSnapshotSequence(1),
+        0,
+        2,
+        b"row\t1\tv\n".to_vec(),
+    );
+    let mut rows = InlineCurrentAccumulator::from_rows(None, 10, 1_000);
     assert!(matches!(
-        result,
-        Err(CatalogError::Decode(message))
-            if message == format!(
-                "inline payload begin order {begin_order} has no canonical snapshot sequence"
-            )
+        insert_payload_chunks(&[chunk], &mut rows),
+        Err(CatalogError::Decode(message)) if message.contains("not contiguous")
     ));
 }
 
@@ -764,7 +713,6 @@ fn given_live_cleanup_during_historical_capture_when_first_read_runs_then_rows_r
                 snapshot: Some(crate::runtime_snapshot_range::ReadSnapshot::new(
                     crate::DuckLakeSnapshotId(snapshot.sequence.0),
                 )),
-                include_flushed: false,
                 include_deleted: false,
             },
         );
@@ -773,16 +721,12 @@ fn given_live_cleanup_during_historical_capture_when_first_read_runs_then_rows_r
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let mut cleanup = KvBatch::new();
-    for prefix in [
-        crate::inline_data::inline_table_prefix(catalog, table_id, schema),
-        crate::keys::inline_current_row_prefix(catalog, table_id, schema),
-    ] {
-        for item in kv
-            .scan_prefix(&prefix, crate::RangeDirection::Forward, usize::MAX)
-            .unwrap()
-        {
-            cleanup.delete(item.key);
-        }
+    let prefix = crate::inline_data::inline_table_prefix(catalog, table_id, schema);
+    for item in kv
+        .scan_prefix(&prefix, crate::RangeDirection::Forward, usize::MAX)
+        .unwrap()
+    {
+        cleanup.delete(item.key);
     }
     kv.commit(cleanup).unwrap();
     resume_tx.send(()).unwrap();
@@ -795,131 +739,32 @@ fn given_live_cleanup_during_historical_capture_when_first_read_runs_then_rows_r
     crate::clear_foundationdb_prefix(&database, kv.key_prefix()).unwrap();
 }
 
-struct BoundedWatermarkReads {
-    inner: FakeOrderedCatalogKv,
-    watermark_prefix: Vec<u8>,
-}
-
-impl crate::OrderedCatalogKv for BoundedWatermarkReads {
-    fn get(&self, key: &[u8]) -> crate::CatalogResult<Option<Vec<u8>>> {
-        crate::OrderedCatalogKv::get(&self.inner, key)
-    }
-
-    fn scan_prefix(
-        &self,
-        prefix: &[u8],
-        direction: crate::RangeDirection,
-        limit: usize,
-    ) -> crate::CatalogResult<Vec<crate::RangeItem>> {
-        if prefix.starts_with(&self.watermark_prefix) && limit > 256 {
-            return Err(CatalogError::Backend(
-                "watermark reads must use finite pages".to_owned(),
-            ));
-        }
-        crate::OrderedCatalogKv::scan_prefix(&self.inner, prefix, direction, limit)
-    }
-
-    fn scan_range(
-        &self,
-        start: &[u8],
-        end: &[u8],
-        direction: crate::RangeDirection,
-        limit: usize,
-    ) -> crate::CatalogResult<Vec<crate::RangeItem>> {
-        if start.starts_with(&self.watermark_prefix) && limit > 256 {
-            return Err(CatalogError::Backend(
-                "watermark reads must use finite pages".to_owned(),
-            ));
-        }
-        crate::OrderedCatalogKv::scan_range(&self.inner, start, end, direction, limit)
-    }
-
-    fn read_conflict_fence(&self, key: &[u8]) -> crate::CatalogResult<Option<Vec<u8>>> {
-        crate::OrderedCatalogKv::read_conflict_fence(&self.inner, key)
-    }
-}
-
 #[test]
-fn given_many_watermarks_when_history_is_reconstructed_then_reads_and_memory_remain_bounded() {
-    let catalog = CatalogId(99);
-    let table = TableId(1);
-    let schema = SchemaId(1);
-    let snapshot = CatalogOrderId::uuid_v7(5_000);
+fn given_many_flushes_when_frontiers_load_then_each_schema_has_its_newest_visible_one() {
     let mut kv = FakeOrderedCatalogKv::new();
     let mut batch = KvBatch::new();
-    for index in 1..=2_000 {
+    let mut put_flush = |end: u64, schema: u64, max_begin: u64| {
         batch.put(
             crate::keys::InlineFlushWatermarkKey {
-                table_id: table,
-                end_order: CatalogOrderId::uuid_v7(2_000 + index),
-                schema_id: schema,
-                max_begin_order: CatalogOrderId::uuid_v7(index),
+                table_id: TABLE,
+                end_order: order(end),
+                schema_id: SchemaId(schema),
+                max_begin_order: order(max_begin),
             }
-            .encode(catalog),
+            .encode(CATALOG),
             Vec::new(),
         );
-    }
-    for (begin, row_id) in [(1, 0), (4_500, 1)] {
-        let order = CatalogOrderId::uuid_v7(begin);
-        let chunk = InlineTableChunkRow::new(
-            table,
-            schema,
-            ValidityWindow::new(order, None),
-            0,
-            1,
-            format!("row\t{row_id}\ti:42\n").into_bytes(),
-        );
-        batch.put(
-            inline_table_chunk_key(catalog, table, schema, order, 0),
-            chunk.encode(),
-        );
-    }
-    batch.put(
-        crate::keys::InlineFlushWatermarkKey {
-            table_id: table,
-            end_order: snapshot,
-            schema_id: SchemaId(2),
-            max_begin_order: snapshot,
-        }
-        .encode(catalog),
-        Vec::new(),
-    );
-    batch.put(
-        crate::keys::InlineFlushWatermarkKey {
-            table_id: table,
-            end_order: CatalogOrderId::uuid_v7(6_000),
-            schema_id: schema,
-            max_begin_order: snapshot,
-        }
-        .encode(catalog),
-        Vec::new(),
-    );
-    kv.commit(batch).unwrap();
-    let bounded = BoundedWatermarkReads {
-        inner: kv,
-        watermark_prefix: crate::keys::family_prefix(
-            catalog,
-            crate::keys::KeyFamily::InlineFlushWatermark,
-        ),
     };
-    let captured = reconstruct_inline_current_rows_streaming(
-        |accumulator| {
-            InlineHistoryRequest {
-                catalog,
-                table,
-                schema,
-                snapshot,
-            }
-            .stream(&bounded, accumulator)
-        },
-        snapshot,
-        &BTreeMap::from([(CatalogOrderId::uuid_v7(4_500), 42)]),
-        &BTreeMap::new(),
-        1,
-        1_024,
-        256,
-    )
-    .expect("watermark count must not produce an unbounded scan or retained vector");
-    assert_eq!(captured.rows.len(), 1);
-    assert_eq!(captured.rows[0].0, 1);
+    for index in 1..=2_000 {
+        put_flush(2_000 + index, 1, index);
+    }
+    put_flush(5_000, 2, 5_000);
+    put_flush(6_000, 1, 5_000);
+    kv.commit(batch).unwrap();
+
+    let frontiers = load_flush_frontiers(&kv, CATALOG, TABLE, order(5_000)).unwrap();
+    assert_eq!(
+        frontiers,
+        BTreeMap::from([(SchemaId(1), order(2_000)), (SchemaId(2), order(5_000))])
+    );
 }

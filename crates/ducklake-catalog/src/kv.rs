@@ -8,9 +8,10 @@ use crate::{
     ValidityWindow,
     conflict_watermarks::stage_max_catalog_id_watermark,
     ids::CatalogOrderId,
-    keys::{current_table_row_key, prefix_end, table_object_key, table_visibility_key},
+    keys::{prefix_end, table_object_key, table_visibility_key},
     schema_version_state::{stage_next_catalog_snapshot_version, stage_next_schema_version},
     store::stage_snapshot,
+    table_store::{stage_current_table_row, stage_remove_current_table_row},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub struct KvBatch {
     checks: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     writes: Vec<(Vec<u8>, Vec<u8>)>,
     deletes: Vec<Vec<u8>>,
+    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
     fence_writes: Vec<Vec<u8>>,
 }
 
@@ -72,6 +74,11 @@ impl KvBatch {
         self.deletes.push(key);
     }
 
+    /// Deletes the keys from `start` up to `end`.
+    pub(crate) fn delete_range(&mut self, start: Vec<u8>, end: Vec<u8>) {
+        self.range_deletes.push((start, end));
+    }
+
     pub fn write_conflict_fence(&mut self, key: Vec<u8>) {
         self.fence_writes.push(key);
     }
@@ -83,7 +90,7 @@ impl KvBatch {
     }
 
     #[must_use]
-    #[cfg(feature = "foundationdb")]
+    #[cfg(any(test, feature = "foundationdb"))]
     pub(crate) fn writes(&self) -> &[(Vec<u8>, Vec<u8>)] {
         &self.writes
     }
@@ -92,6 +99,12 @@ impl KvBatch {
     #[cfg(feature = "foundationdb")]
     pub(crate) fn deletes(&self) -> &[Vec<u8>] {
         &self.deletes
+    }
+
+    #[must_use]
+    #[cfg(feature = "foundationdb")]
+    pub(crate) fn range_deletes(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.range_deletes
     }
 
     #[must_use]
@@ -108,6 +121,11 @@ impl KvBatch {
             .map(|(key, value)| key.len().saturating_add(value.len()))
             .sum::<usize>();
         let delete_bytes = self.deletes.iter().map(Vec::len).sum::<usize>();
+        let range_delete_bytes = self
+            .range_deletes
+            .iter()
+            .map(|(start, end)| start.len().saturating_add(end.len()))
+            .sum::<usize>();
         let check_bytes = self
             .checks
             .iter()
@@ -119,18 +137,32 @@ impl KvBatch {
         let fence_bytes = self.fence_writes.iter().map(Vec::len).sum::<usize>();
         write_bytes
             .saturating_add(delete_bytes)
+            .saturating_add(range_delete_bytes)
             .saturating_add(check_bytes)
             .saturating_add(fence_bytes)
     }
 }
 
 /// Independent reads that share one immutable backend read version.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CatalogReadRange {
     pub start: Vec<u8>,
     pub end: Vec<u8>,
     pub direction: RangeDirection,
     pub limit: usize,
+}
+
+impl CatalogReadRange {
+    /// Every row under `prefix`.
+    #[must_use]
+    pub fn of_prefix(prefix: &[u8]) -> Self {
+        Self {
+            start: prefix.to_vec(),
+            end: crate::keys::prefix_end(prefix),
+            direction: RangeDirection::Forward,
+            limit: usize::MAX,
+        }
+    }
 }
 
 pub struct CatalogReadResult {
@@ -167,6 +199,13 @@ pub trait OrderedCatalogKv {
     fn catalog_cache_namespace(&self) -> CatalogCacheNamespace
     where Self: Sized {
         CatalogCacheNamespace::process_local(self as *const Self as usize)
+    }
+
+    /// A view that serves the whole of each prefix without further round
+    /// trips, if this store has any.
+    fn read_ahead(&self, _prefixes: &[Vec<u8>]) -> CatalogResult<Option<Self>>
+    where Self: Sized {
+        Ok(None)
     }
 
     fn get(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>>;
@@ -236,78 +275,6 @@ pub trait OrderedCatalogKv {
         limit: usize,
     ) -> CatalogResult<Vec<RangeItem>>;
     fn read_conflict_fence(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>>;
-}
-
-/// Visit a range in finite pages without retaining the range's complete result.
-///
-/// FoundationDB's range API may return fewer items than requested for byte or
-/// transaction limits, so a non-empty page is always followed by a continuation
-/// request. The visitor owns each item only for the duration of the callback;
-/// callers that need a bounded result must enforce that bound before retaining
-/// it.
-pub(crate) fn scan_range_pages(
-    kv: &impl OrderedCatalogKv,
-    start: &[u8],
-    end: &[u8],
-    direction: RangeDirection,
-    max_items: Option<usize>,
-    mut visit: impl FnMut(RangeItem) -> CatalogResult<()>,
-) -> CatalogResult<usize> {
-    const PAGE_SIZE: usize = 256;
-
-    if start >= end {
-        return Ok(0);
-    }
-    let mut page_start = start.to_vec();
-    let mut page_end = end.to_vec();
-    let mut remaining_probe = max_items.map(|limit| limit.saturating_add(1));
-    let mut visited = 0usize;
-
-    loop {
-        let page_limit = remaining_probe.map_or(PAGE_SIZE, |remaining| remaining.min(PAGE_SIZE));
-        if page_limit == 0 {
-            return Ok(visited);
-        }
-        let page = kv.scan_range(&page_start, &page_end, direction, page_limit)?;
-        if page.is_empty() {
-            return Ok(visited);
-        }
-        if page.len() > page_limit {
-            return Err(CatalogError::InvalidMutation(
-                "paged catalog scan returned more items than requested".to_owned(),
-            ));
-        }
-        let last_key = page.last().map(|item| item.key.clone()).ok_or_else(|| {
-            CatalogError::InvalidMutation("paged catalog scan page was empty".to_owned())
-        })?;
-        let page_len = page.len();
-        for item in page {
-            visited = visited.saturating_add(1);
-            visit(item)?;
-        }
-
-        if let Some(remaining) = &mut remaining_probe {
-            *remaining = remaining.saturating_sub(page_len);
-            if *remaining == 0 {
-                return Ok(visited);
-            }
-        }
-        match direction {
-            RangeDirection::Forward => {
-                page_start = key_after_scan_item(&last_key);
-            }
-            RangeDirection::Reverse => {
-                page_end = last_key;
-            }
-        }
-    }
-}
-
-fn key_after_scan_item(key: &[u8]) -> Vec<u8> {
-    let mut next = Vec::with_capacity(key.len().saturating_add(1));
-    next.extend_from_slice(key);
-    next.push(0);
-    next
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -422,10 +389,8 @@ pub trait MutableCatalogKv: OrderedCatalogKv {
                 table_visibility_key(catalog, order, replacement.table_id),
                 next.encode(),
             );
-            batch.put(
-                current_table_row_key(catalog, replacement.table_id),
-                next.encode(),
-            );
+            stage_remove_current_table_row(&mut batch, catalog, &previous);
+            stage_current_table_row(&mut batch, catalog, &next);
             stage_max_catalog_id_watermark(self, &mut batch, catalog, replacement.table_id.0)?;
         }
 
@@ -522,6 +487,9 @@ impl FakeOrderedCatalogKv {
         }
         for key in batch.deletes {
             self.items.remove(&key);
+        }
+        for (start, end) in batch.range_deletes {
+            self.items.retain(|key, _| *key < start || *key >= end);
         }
         for (key, value) in batch.writes {
             self.items.insert(key, value);

@@ -5,6 +5,7 @@ use crate::{
     ids::{
         CatalogOrderId, CatalogOrderKind, DataFileId, DeleteFileId, RawSnapshotSequence, TableId,
     },
+    row_codec::{RowReader, RowWriter},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,6 +16,11 @@ pub struct SnapshotRow {
     pub created_by: String,
     pub commit_message: Option<String>,
     pub commit_extra_info: Option<String>,
+    /// What DuckLake reports that the commit changed. A commit through the Rust
+    /// API leaves it out.
+    pub changes_made: Option<String>,
+    /// Whether `changes_made` is too long for this row, see `snapshot_changes`.
+    pub changes_stored_apart: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,14 +28,18 @@ pub struct SnapshotCommitMetadata {
     pub author: Option<String>,
     pub commit_message: Option<String>,
     pub commit_extra_info: Option<String>,
+    pub changes_made: Option<String>,
 }
 
 impl SnapshotRow {
-    const VERSION: u8 = 3;
+    const VERSION: u8 = 5;
 
     #[must_use]
     pub fn initial(order: CatalogOrderId) -> Self {
-        Self::new(order, RawSnapshotSequence::initial())
+        Self {
+            changes_made: Some("created_schema:\"main\"".to_owned()),
+            ..Self::new(order, RawSnapshotSequence::initial())
+        }
     }
 
     #[must_use]
@@ -50,6 +60,8 @@ impl SnapshotRow {
             created_by: "aux-ducklake".to_owned(),
             commit_message: None,
             commit_extra_info: None,
+            changes_made: None,
+            changes_stored_apart: false,
         }
     }
 
@@ -79,6 +91,7 @@ impl SnapshotRow {
         }
         self.commit_message = metadata.commit_message.clone();
         self.commit_extra_info = metadata.commit_extra_info.clone();
+        self.changes_made = metadata.changes_made.clone();
         self
     }
 
@@ -92,6 +105,8 @@ impl SnapshotRow {
         encode_optional_snapshot_string(&mut out, Some(self.created_by.as_str()));
         encode_optional_snapshot_string(&mut out, self.commit_message.as_deref());
         encode_optional_snapshot_string(&mut out, self.commit_extra_info.as_deref());
+        encode_optional_snapshot_string(&mut out, self.changes_made.as_deref());
+        out.push(u8::from(self.changes_stored_apart));
         out
     }
 
@@ -103,7 +118,7 @@ impl SnapshotRow {
                 bytes.len()
             )));
         }
-        if !matches!(bytes[0], 2 | Self::VERSION) {
+        if bytes[0] != Self::VERSION {
             return Err(CatalogError::Decode(format!(
                 "unsupported snapshot row version {}",
                 bytes[0]
@@ -134,40 +149,32 @@ impl SnapshotRow {
                 .try_into()
                 .map_err(|_| CatalogError::Decode("snapshot timestamp is truncated".to_owned()))?,
         );
-        let (created_by, commit_message, commit_extra_info) = if bytes[0] == 2 {
-            (
-                std::str::from_utf8(&bytes[created_by_start..])
-                    .map_err(|err| CatalogError::Decode(format!("created_by is not utf8: {err}")))?
-                    .to_owned(),
-                None,
-                None,
-            )
-        } else {
-            let (created_by, offset) =
-                decode_optional_snapshot_string(bytes, created_by_start, "created_by")?;
-            let (commit_message, offset) =
-                decode_optional_snapshot_string(bytes, offset, "commit_message")?;
-            let (commit_extra_info, offset) =
-                decode_optional_snapshot_string(bytes, offset, "commit_extra_info")?;
-            if offset != bytes.len() {
-                return Err(CatalogError::Decode(format!(
-                    "snapshot row has {} trailing bytes",
-                    bytes.len() - offset
-                )));
+        let (created_by, offset) =
+            decode_optional_snapshot_string(bytes, created_by_start, "created_by")?;
+        let (commit_message, offset) =
+            decode_optional_snapshot_string(bytes, offset, "commit_message")?;
+        let (commit_extra_info, offset) =
+            decode_optional_snapshot_string(bytes, offset, "commit_extra_info")?;
+        let (changes_made, offset) =
+            decode_optional_snapshot_string(bytes, offset, "changes_made")?;
+        let changes_stored_apart = match bytes[offset..] {
+            [0] => false,
+            [1] => true,
+            _ => {
+                return Err(CatalogError::Decode(
+                    "snapshot row has an invalid end".to_owned(),
+                ));
             }
-            (
-                created_by.unwrap_or_else(|| "aux-ducklake".to_owned()),
-                commit_message,
-                commit_extra_info,
-            )
         };
         Ok(Self {
             order,
             sequence,
             created_at_micros,
-            created_by,
+            created_by: created_by.unwrap_or_else(|| "aux-ducklake".to_owned()),
             commit_message,
             commit_extra_info,
+            changes_made,
+            changes_stored_apart,
         })
     }
 }
@@ -317,19 +324,55 @@ pub struct DataFileRow {
     pub mapping_id: Option<u64>,
     pub max_partial_order: Option<CatalogOrderId>,
     pub validity: ValidityWindow,
+    /// The partition spec that the file's partition values belong to.
+    pub partition_id: Option<u64>,
+    /// The commit that wrote the file, if the file also stores the rows of
+    /// earlier snapshots.
+    pub published_order: Option<CatalogOrderId>,
+    /// The commit in `validity.end_order` merged the rows into another file.
+    pub replaced: bool,
 }
 
 impl DataFileRow {
-    const VERSION: u8 = 8;
-    const VERSION_WITH_ROW_ID_KNOWN: u8 = 7;
+    /// The commit that wrote the newest rows of the file.
+    #[must_use]
+    pub(crate) fn newest_rows_order(&self) -> CatalogOrderId {
+        self.max_partial_order
+            .map_or(self.validity.begin_order, |order| {
+                order.max(self.validity.begin_order)
+            })
+    }
+
+    const VERSION: u8 = 10;
+    const HAS_END_ORDER: u8 = 1;
+    const HAS_MAX_PARTIAL_ORDER: u8 = 1 << 1;
+    const HAS_PUBLISHED_ORDER: u8 = 1 << 2;
+    /// One value can hold a single versionstamp, so a file that also holds rows
+    /// of its own commit takes both orders from `max_partial_order`.
+    const PUBLISHED_WITH_LAST_ROW: u8 = 1 << 3;
+    const REPLACED: u8 = 1 << 4;
+    const ROW_ID_START_KNOWN: u8 = 1 << 5;
+    const HAS_MAPPING: u8 = 1 << 6;
+    const HAS_FOOTER_SIZE: u8 = 1 << 7;
+    const HAS_PARTITION: u8 = 1;
+    const HAS_ENCRYPTION_KEY: u8 = 1 << 1;
+    /// The version, two bytes of flags and the kind of the order.
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
-    pub(crate) const BEGIN_ORDER_BYTES_OFFSET: usize = 1 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 8 + 1;
+    pub(crate) const BEGIN_ORDER_BYTES_OFFSET: usize = 1 + 2 + 1;
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
     pub(crate) const END_ORDER_BYTES_OFFSET: usize =
-        Self::BEGIN_ORDER_BYTES_OFFSET + STORED_ORDER_LEN + 1;
+        Self::BEGIN_ORDER_BYTES_OFFSET + STORED_ORDER_LEN;
+
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
-    pub(crate) const MAX_PARTIAL_ORDER_BYTES_OFFSET: usize =
-        Self::END_ORDER_BYTES_OFFSET + STORED_ORDER_LEN + 1;
+    pub(crate) fn max_partial_order_bytes_offset(&self) -> usize {
+        Self::END_ORDER_BYTES_OFFSET + self.validity.end_order.map_or(0, |_| STORED_ORDER_LEN)
+    }
+
+    #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
+    pub(crate) fn published_order_bytes_offset(&self) -> usize {
+        self.max_partial_order_bytes_offset()
+            + self.max_partial_order.map_or(0, |_| STORED_ORDER_LEN)
+    }
 
     #[must_use]
     pub fn new(
@@ -353,6 +396,9 @@ impl DataFileRow {
             mapping_id: None,
             max_partial_order: None,
             validity: ValidityWindow::new(begin_order, None),
+            partition_id: None,
+            published_order: None,
+            replaced: false,
         }
     }
 
@@ -366,6 +412,12 @@ impl DataFileRow {
     #[must_use]
     pub fn with_mapping_id(mut self, mapping_id: Option<u64>) -> Self {
         self.mapping_id = mapping_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_partition_id(mut self, partition_id: Option<u64>) -> Self {
+        self.partition_id = partition_id;
         self
     }
 
@@ -395,291 +447,131 @@ impl DataFileRow {
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            1 + 8
-                + 8
-                + 8
-                + 8
-                + 8
-                + 1
-                + 1
-                + 8
-                + STORED_ORDER_LEN * 2
-                + 1
-                + 1
-                + STORED_ORDER_LEN
-                + 1
-                + 8
-                + 4
-                + self.encryption_key.len()
-                + self.path.len(),
+        let published_with_last_row =
+            self.published_order.is_some() && self.published_order == self.max_partial_order;
+        let own_published_order = self.published_order.filter(|_| !published_with_last_row);
+        let flag = |is_set: bool, flag: u8| if is_set { flag } else { 0 };
+        let mut out = RowWriter::new(
+            Self::VERSION,
+            3 + STORED_ORDER_LEN * 4 + 32 + self.encryption_key.len() + self.path.len(),
         );
-        out.push(Self::VERSION);
-        out.extend_from_slice(&self.data_file_id.0.to_be_bytes());
-        out.extend_from_slice(&self.table_id.0.to_be_bytes());
-        out.extend_from_slice(&self.record_count.to_be_bytes());
-        out.extend_from_slice(&self.file_size_bytes.to_be_bytes());
-        out.extend_from_slice(&self.row_id_start.to_be_bytes());
-        out.push(u8::from(self.row_id_start_known));
-        match self.mapping_id {
-            Some(mapping_id) => {
-                out.push(1);
-                out.extend_from_slice(&mapping_id.to_be_bytes());
-            }
-            None => {
-                out.push(0);
-                out.extend_from_slice(&0_u64.to_be_bytes());
-            }
+        out.flags([
+            flag(self.validity.end_order.is_some(), Self::HAS_END_ORDER)
+                | flag(
+                    self.max_partial_order.is_some(),
+                    Self::HAS_MAX_PARTIAL_ORDER,
+                )
+                | flag(own_published_order.is_some(), Self::HAS_PUBLISHED_ORDER)
+                | flag(published_with_last_row, Self::PUBLISHED_WITH_LAST_ROW)
+                | flag(self.replaced, Self::REPLACED)
+                | flag(self.row_id_start_known, Self::ROW_ID_START_KNOWN)
+                | flag(self.mapping_id.is_some(), Self::HAS_MAPPING)
+                | flag(self.footer_size.is_some(), Self::HAS_FOOTER_SIZE),
+            flag(self.partition_id.is_some(), Self::HAS_PARTITION)
+                | flag(!self.encryption_key.is_empty(), Self::HAS_ENCRYPTION_KEY),
+        ]);
+        out.order(self.validity.begin_order);
+        for order in [
+            self.validity.end_order,
+            self.max_partial_order,
+            own_published_order,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.order(order);
         }
-        encode_stored_order(&mut out, self.validity.begin_order);
-        match self.validity.end_order {
-            Some(end_order) => {
-                out.push(1);
-                encode_stored_order(&mut out, end_order);
-            }
-            None => {
-                out.push(0);
-                encode_stored_order(&mut out, CatalogOrderId::uuid_v7(0));
-            }
+        out.number(self.data_file_id.0);
+        out.number(self.table_id.0);
+        out.number(self.record_count);
+        out.number(self.file_size_bytes);
+        out.number(self.row_id_start);
+        for value in [self.mapping_id, self.footer_size, self.partition_id]
+            .into_iter()
+            .flatten()
+        {
+            out.number(value);
         }
-        match self.max_partial_order {
-            Some(order) => {
-                out.push(1);
-                encode_stored_order(&mut out, order);
-            }
-            None => {
-                out.push(0);
-                encode_stored_order(&mut out, CatalogOrderId::uuid_v7(0));
-            }
+        if !self.encryption_key.is_empty() {
+            out.text(&self.encryption_key);
         }
-        match self.footer_size {
-            Some(footer_size) => {
-                out.push(1);
-                out.extend_from_slice(&footer_size.to_be_bytes());
-            }
-            None => {
-                out.push(0);
-                out.extend_from_slice(&0_u64.to_be_bytes());
-            }
-        }
-        out.extend_from_slice(&(self.encryption_key.len() as u32).to_be_bytes());
-        out.extend_from_slice(self.encryption_key.as_bytes());
-        out.extend_from_slice(self.path.as_bytes());
-        out
+        out.finish_with_text(&self.path)
     }
 
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        let version = match bytes.first().copied() {
-            Some(3..=Self::VERSION) => bytes[0],
-            Some(other) => {
-                return Err(CatalogError::Decode(format!(
-                    "unsupported data file row version {other}"
-                )));
-            }
-            None => {
-                return Err(CatalogError::Decode(
-                    "data file row is too short: 0 bytes".to_owned(),
-                ));
-            }
-        };
-        let row_id_known_len = if version >= Self::VERSION_WITH_ROW_ID_KNOWN {
-            1
-        } else {
-            0
-        };
-        let mapping_len = if version >= 4 { 1 + 8 } else { 0 };
-        let max_partial_len = if version >= 5 {
-            1 + STORED_ORDER_LEN
-        } else {
-            0
-        };
-        let footer_len = if version >= 6 { 1 + 8 } else { 0 };
-        let encryption_len = if version >= Self::VERSION { 4 } else { 0 };
-        let minimum_len = 1
-            + 8
-            + 8
-            + 8
-            + 8
-            + 8
-            + row_id_known_len
-            + mapping_len
-            + STORED_ORDER_LEN
-            + 1
-            + STORED_ORDER_LEN
-            + max_partial_len
-            + footer_len
-            + encryption_len;
-        if bytes.len() < minimum_len {
-            return Err(CatalogError::Decode(format!(
-                "data file row is too short: {} bytes",
-                bytes.len()
-            )));
-        }
-        let data_file_start = 1;
-        let table_start = data_file_start + 8;
-        let record_count_start = table_start + 8;
-        let file_size_start = record_count_start + 8;
-        let row_id_start = file_size_start + 8;
-        let row_id_known_start = row_id_start + 8;
-        let mapping_start = row_id_known_start + row_id_known_len;
-        let begin_start = mapping_start + mapping_len;
-        let end_present_index = begin_start + STORED_ORDER_LEN;
-        let end_start = end_present_index + 1;
-        let max_partial_present_index = end_start + STORED_ORDER_LEN;
-        let max_partial_start = max_partial_present_index + 1;
-        let footer_present_index = max_partial_present_index + max_partial_len;
-        let footer_start = footer_present_index + 1;
-        let encryption_length_start = footer_present_index + footer_len;
-        let data_file_id = DataFileId(u64::from_be_bytes(
-            bytes[data_file_start..table_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("data file id is truncated".to_owned()))?,
-        ));
-        let table_id = TableId(u64::from_be_bytes(
-            bytes[table_start..record_count_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("table id is truncated".to_owned()))?,
-        ));
-        let record_count = u64::from_be_bytes(
-            bytes[record_count_start..file_size_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("record count is truncated".to_owned()))?,
-        );
-        let file_size_bytes = u64::from_be_bytes(
-            bytes[file_size_start..row_id_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("file size is truncated".to_owned()))?,
-        );
-        let row_id_start = u64::from_be_bytes(
-            bytes[row_id_start..row_id_known_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("row id start is truncated".to_owned()))?,
-        );
-        let row_id_start_known = if version >= Self::VERSION_WITH_ROW_ID_KNOWN {
-            match bytes[row_id_known_start] {
-                0 => false,
-                1 => true,
-                other => {
-                    return Err(CatalogError::Decode(format!(
-                        "invalid data file row-id-known marker {other}"
-                    )));
-                }
-            }
-        } else {
-            false
-        };
-        let mapping_id = if version >= 4 {
-            let marker = bytes[mapping_start];
-            let value_start = mapping_start + 1;
-            let value_end = value_start + 8;
-            let value = u64::from_be_bytes(
-                bytes[value_start..value_end]
-                    .try_into()
-                    .map_err(|_| CatalogError::Decode("mapping id is truncated".to_owned()))?,
-            );
-            match marker {
-                0 => None,
-                1 => Some(value),
-                other => {
-                    return Err(CatalogError::Decode(format!(
-                        "invalid data file mapping marker {other}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let begin_order =
-            decode_stored_order(&bytes[begin_start..end_present_index], "begin_order")?;
-        let end_order = match bytes[end_present_index] {
-            0 => None,
-            1 => Some(decode_stored_order(
-                &bytes[end_start..max_partial_present_index],
-                "end_order",
-            )?),
-            other => {
-                return Err(CatalogError::Decode(format!(
-                    "invalid data file end-order marker {other}"
-                )));
-            }
-        };
-        let max_partial_order = if version >= 5 {
-            match bytes[max_partial_present_index] {
-                0 => None,
-                1 => Some(decode_stored_order(
-                    &bytes[max_partial_start..footer_present_index],
-                    "max_partial_order",
-                )?),
-                other => {
-                    return Err(CatalogError::Decode(format!(
-                        "invalid data file max-partial marker {other}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let footer_size = if version >= 6 {
-            let value = u64::from_be_bytes(
-                bytes[footer_start..encryption_length_start]
-                    .try_into()
-                    .map_err(|_| CatalogError::Decode("footer size is truncated".to_owned()))?,
-            );
-            match bytes[footer_present_index] {
-                0 => None,
-                1 => Some(value),
-                other => {
-                    return Err(CatalogError::Decode(format!(
-                        "invalid data file footer-size marker {other}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let (encryption_key, path_start) = if version >= Self::VERSION {
-            let encryption_value_start = encryption_length_start + 4;
-            let encryption_value_len = u32::from_be_bytes(
-                bytes[encryption_length_start..encryption_value_start]
-                    .try_into()
-                    .map_err(|_| {
-                        CatalogError::Decode(
-                            "data file encryption key length is truncated".to_owned(),
-                        )
-                    })?,
-            ) as usize;
-            let path_start = encryption_value_start.saturating_add(encryption_value_len);
-            if bytes.len() < path_start {
-                return Err(CatalogError::Decode(
-                    "data file encryption key is truncated".to_owned(),
-                ));
-            }
-            let encryption_key = std::str::from_utf8(&bytes[encryption_value_start..path_start])
-                .map_err(|err| {
-                    CatalogError::Decode(format!("data file encryption key is not utf8: {err}"))
-                })?
-                .to_owned();
-            (encryption_key, path_start)
-        } else {
-            (String::new(), encryption_length_start)
-        };
-        let path = std::str::from_utf8(&bytes[path_start..])
-            .map_err(|err| CatalogError::Decode(format!("data file path is not utf8: {err}")))?
-            .to_owned();
+        let mut row = RowReader::new(bytes, Self::VERSION, "data file")?;
+        let [orders, details] = row.flags()?;
+        let begin_order = row.order("begin order")?;
+        let end_order = (orders & Self::HAS_END_ORDER != 0)
+            .then(|| row.order("end order"))
+            .transpose()?;
+        let max_partial_order = (orders & Self::HAS_MAX_PARTIAL_ORDER != 0)
+            .then(|| row.order("max partial order"))
+            .transpose()?;
+        let own_published_order = (orders & Self::HAS_PUBLISHED_ORDER != 0)
+            .then(|| row.order("published order"))
+            .transpose()?;
         Ok(Self {
-            data_file_id,
-            table_id,
-            path,
-            record_count,
-            file_size_bytes,
-            footer_size,
-            encryption_key,
-            row_id_start,
-            row_id_start_known,
-            mapping_id,
-            max_partial_order,
             validity: ValidityWindow::new(begin_order, end_order),
+            max_partial_order,
+            published_order: if orders & Self::PUBLISHED_WITH_LAST_ROW != 0 {
+                max_partial_order
+            } else {
+                own_published_order
+            },
+            replaced: orders & Self::REPLACED != 0,
+            row_id_start_known: orders & Self::ROW_ID_START_KNOWN != 0,
+            data_file_id: DataFileId(row.number("id")?),
+            table_id: TableId(row.number("table id")?),
+            record_count: row.number("record count")?,
+            file_size_bytes: row.number("size")?,
+            row_id_start: row.number("row id start")?,
+            mapping_id: (orders & Self::HAS_MAPPING != 0)
+                .then(|| row.number("mapping id"))
+                .transpose()?,
+            footer_size: (orders & Self::HAS_FOOTER_SIZE != 0)
+                .then(|| row.number("footer size"))
+                .transpose()?,
+            partition_id: (details & Self::HAS_PARTITION != 0)
+                .then(|| row.number("partition id"))
+                .transpose()?,
+            encryption_key: if details & Self::HAS_ENCRYPTION_KEY != 0 {
+                row.text("encryption key")?.to_owned()
+            } else {
+                String::new()
+            },
+            path: row.finish_with_text("path")?.to_owned(),
         })
+    }
+}
+
+/// How a delete file stores the deleted row positions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DeleteFileFormat {
+    /// A Parquet file of positions.
+    #[default]
+    Parquet,
+    /// A deletion vector in a Puffin file.
+    Puffin,
+}
+
+impl DeleteFileFormat {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Parquet => "parquet",
+            Self::Puffin => "puffin",
+        }
+    }
+
+    pub fn parse(value: &str) -> CatalogResult<Self> {
+        match value {
+            "parquet" => Ok(Self::Parquet),
+            "puffin" => Ok(Self::Puffin),
+            other => Err(CatalogError::Decode(format!(
+                "unsupported delete file format {other}"
+            ))),
+        }
     }
 }
 
@@ -690,23 +582,30 @@ pub struct DeleteFileRow {
     pub path: String,
     pub record_count: u64,
     pub file_size_bytes: u64,
+    pub footer_size: u64,
+    pub format: DeleteFileFormat,
     pub encryption_key: String,
     pub validity: ValidityWindow,
     pub max_partial_order: Option<CatalogOrderId>,
 }
 
 impl DeleteFileRow {
-    const VERSION: u8 = 4;
-    const VERSION_WITH_MAX_PARTIAL_ORDER: u8 = 3;
-    const VERSION_WITHOUT_MAX_PARTIAL_ORDER: u8 = 2;
+    const VERSION: u8 = 6;
+    const HAS_END_ORDER: u8 = 1;
+    const HAS_MAX_PARTIAL_ORDER: u8 = 1 << 1;
+    const IS_PUFFIN: u8 = 1 << 2;
+    const HAS_ENCRYPTION_KEY: u8 = 1 << 3;
+    /// The version, the flags and the kind of the order.
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
-    pub(crate) const BEGIN_ORDER_BYTES_OFFSET: usize = 1 + 8 + 8 + 8 + 8 + 1;
+    pub(crate) const BEGIN_ORDER_BYTES_OFFSET: usize = 1 + 1 + 1;
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
     pub(crate) const END_ORDER_BYTES_OFFSET: usize =
-        Self::BEGIN_ORDER_BYTES_OFFSET + STORED_ORDER_LEN + 1;
+        Self::BEGIN_ORDER_BYTES_OFFSET + STORED_ORDER_LEN;
+
     #[cfg_attr(not(feature = "foundationdb"), allow(dead_code))]
-    pub(crate) const MAX_PARTIAL_ORDER_BYTES_OFFSET: usize =
-        Self::END_ORDER_BYTES_OFFSET + STORED_ORDER_LEN + 1;
+    pub(crate) fn max_partial_order_bytes_offset(&self) -> usize {
+        Self::END_ORDER_BYTES_OFFSET + self.validity.end_order.map_or(0, |_| STORED_ORDER_LEN)
+    }
 
     #[must_use]
     pub fn new(
@@ -723,6 +622,8 @@ impl DeleteFileRow {
             path: path.into(),
             record_count,
             file_size_bytes,
+            footer_size: 0,
+            format: DeleteFileFormat::default(),
             encryption_key: String::new(),
             validity: ValidityWindow::new(begin_order, None),
             max_partial_order: None,
@@ -742,189 +643,74 @@ impl DeleteFileRow {
     }
 
     #[must_use]
+    pub fn with_format(mut self, format: DeleteFileFormat, footer_size: u64) -> Self {
+        self.format = format;
+        self.footer_size = footer_size;
+        self
+    }
+
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            1 + 8
-                + 8
-                + 8
-                + 8
-                + STORED_ORDER_LEN * 3
-                + 2
-                + 4
-                + self.encryption_key.len()
-                + self.path.len(),
+        let flag = |is_set: bool, flag: u8| if is_set { flag } else { 0 };
+        let mut out = RowWriter::new(
+            Self::VERSION,
+            2 + STORED_ORDER_LEN * 3 + 32 + self.encryption_key.len() + self.path.len(),
         );
-        out.push(Self::VERSION);
-        out.extend_from_slice(&self.delete_file_id.0.to_be_bytes());
-        out.extend_from_slice(&self.data_file_id.0.to_be_bytes());
-        out.extend_from_slice(&self.record_count.to_be_bytes());
-        out.extend_from_slice(&self.file_size_bytes.to_be_bytes());
-        encode_stored_order(&mut out, self.validity.begin_order);
-        match self.validity.end_order {
-            Some(end_order) => {
-                out.push(1);
-                encode_stored_order(&mut out, end_order);
-            }
-            None => {
-                out.push(0);
-                encode_stored_order(&mut out, CatalogOrderId::uuid_v7(0));
-            }
+        out.flags(
+            [flag(self.validity.end_order.is_some(), Self::HAS_END_ORDER)
+                | flag(
+                    self.max_partial_order.is_some(),
+                    Self::HAS_MAX_PARTIAL_ORDER,
+                )
+                | flag(self.format == DeleteFileFormat::Puffin, Self::IS_PUFFIN)
+                | flag(!self.encryption_key.is_empty(), Self::HAS_ENCRYPTION_KEY)],
+        );
+        out.order(self.validity.begin_order);
+        for order in [self.validity.end_order, self.max_partial_order]
+            .into_iter()
+            .flatten()
+        {
+            out.order(order);
         }
-        match self.max_partial_order {
-            Some(max_partial_order) => {
-                out.push(1);
-                encode_stored_order(&mut out, max_partial_order);
-            }
-            None => {
-                out.push(0);
-                encode_stored_order(&mut out, CatalogOrderId::uuid_v7(0));
-            }
+        out.number(self.delete_file_id.0);
+        out.number(self.data_file_id.0);
+        out.number(self.record_count);
+        out.number(self.file_size_bytes);
+        out.number(self.footer_size);
+        if !self.encryption_key.is_empty() {
+            out.text(&self.encryption_key);
         }
-        out.extend_from_slice(&(self.encryption_key.len() as u32).to_be_bytes());
-        out.extend_from_slice(self.encryption_key.as_bytes());
-        out.extend_from_slice(self.path.as_bytes());
-        out
+        out.finish_with_text(&self.path)
     }
 
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        let version = match bytes.first().copied() {
-            Some(Self::VERSION) => Self::VERSION,
-            Some(Self::VERSION_WITH_MAX_PARTIAL_ORDER) => Self::VERSION_WITH_MAX_PARTIAL_ORDER,
-            Some(Self::VERSION_WITHOUT_MAX_PARTIAL_ORDER) => {
-                Self::VERSION_WITHOUT_MAX_PARTIAL_ORDER
-            }
-            Some(other) => {
-                return Err(CatalogError::Decode(format!(
-                    "unsupported delete file row version {other}"
-                )));
-            }
-            None => {
-                return Err(CatalogError::Decode(
-                    "delete file row is too short: 0 bytes".to_owned(),
-                ));
-            }
-        };
-        let minimum_len = 1 + 8 + 8 + 8 + 8 + STORED_ORDER_LEN + 1 + STORED_ORDER_LEN;
-        if bytes.len() < minimum_len {
-            return Err(CatalogError::Decode(format!(
-                "delete file row is too short: {} bytes",
-                bytes.len()
-            )));
-        }
-        let delete_file_start = 1;
-        let data_file_start = delete_file_start + 8;
-        let record_count_start = data_file_start + 8;
-        let file_size_start = record_count_start + 8;
-        let begin_start = file_size_start + 8;
-        let end_present_index = begin_start + STORED_ORDER_LEN;
-        let end_start = end_present_index + 1;
-        let legacy_path_start = end_start + STORED_ORDER_LEN;
-        let max_partial_present_index = legacy_path_start;
-        let max_partial_start = max_partial_present_index + 1;
-        let encryption_length_start = if version >= Self::VERSION_WITH_MAX_PARTIAL_ORDER {
-            max_partial_start + STORED_ORDER_LEN
-        } else {
-            legacy_path_start
-        };
-        if bytes.len() < encryption_length_start {
-            return Err(CatalogError::Decode(format!(
-                "delete file row version {version} is too short: {} bytes",
-                bytes.len()
-            )));
-        }
-        let delete_file_id = DeleteFileId(u64::from_be_bytes(
-            bytes[delete_file_start..data_file_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("delete file id is truncated".to_owned()))?,
-        ));
-        let data_file_id = DataFileId(u64::from_be_bytes(
-            bytes[data_file_start..record_count_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("data file id is truncated".to_owned()))?,
-        ));
-        let record_count = u64::from_be_bytes(
-            bytes[record_count_start..file_size_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("record count is truncated".to_owned()))?,
-        );
-        let file_size_bytes = u64::from_be_bytes(
-            bytes[file_size_start..begin_start]
-                .try_into()
-                .map_err(|_| CatalogError::Decode("file size is truncated".to_owned()))?,
-        );
-        let begin_order =
-            decode_stored_order(&bytes[begin_start..end_present_index], "begin_order")?;
-        let end_order = match bytes[end_present_index] {
-            0 => None,
-            1 => Some(decode_stored_order(
-                &bytes[end_start..legacy_path_start],
-                "end_order",
-            )?),
-            other => {
-                return Err(CatalogError::Decode(format!(
-                    "invalid delete file end-order marker {other}"
-                )));
-            }
-        };
-        let max_partial_order = if version >= Self::VERSION_WITH_MAX_PARTIAL_ORDER {
-            match bytes[max_partial_present_index] {
-                0 => None,
-                1 => Some(decode_stored_order(
-                    &bytes[max_partial_start..max_partial_start + STORED_ORDER_LEN],
-                    "max_partial_order",
-                )?),
-                other => {
-                    return Err(CatalogError::Decode(format!(
-                        "invalid delete file max-partial marker {other}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-        let (encryption_key, path_start) = if version >= Self::VERSION {
-            let encryption_value_start = encryption_length_start + 4;
-            if bytes.len() < encryption_value_start {
-                return Err(CatalogError::Decode(
-                    "delete file encryption key length is truncated".to_owned(),
-                ));
-            }
-            let encryption_value_len = u32::from_be_bytes(
-                bytes[encryption_length_start..encryption_value_start]
-                    .try_into()
-                    .map_err(|_| {
-                        CatalogError::Decode(
-                            "delete file encryption key length is truncated".to_owned(),
-                        )
-                    })?,
-            ) as usize;
-            let path_start = encryption_value_start.saturating_add(encryption_value_len);
-            if bytes.len() < path_start {
-                return Err(CatalogError::Decode(
-                    "delete file encryption key is truncated".to_owned(),
-                ));
-            }
-            let encryption_key = std::str::from_utf8(&bytes[encryption_value_start..path_start])
-                .map_err(|err| {
-                    CatalogError::Decode(format!("delete file encryption key is not utf8: {err}"))
-                })?
-                .to_owned();
-            (encryption_key, path_start)
-        } else {
-            (String::new(), encryption_length_start)
-        };
-        let path = std::str::from_utf8(&bytes[path_start..])
-            .map_err(|err| CatalogError::Decode(format!("delete file path is not utf8: {err}")))?
-            .to_owned();
+        let mut row = RowReader::new(bytes, Self::VERSION, "delete file")?;
+        let [flags] = row.flags()?;
+        let begin_order = row.order("begin order")?;
+        let end_order = (flags & Self::HAS_END_ORDER != 0)
+            .then(|| row.order("end order"))
+            .transpose()?;
         Ok(Self {
-            delete_file_id,
-            data_file_id,
-            path,
-            record_count,
-            file_size_bytes,
-            encryption_key,
             validity: ValidityWindow::new(begin_order, end_order),
-            max_partial_order,
+            max_partial_order: (flags & Self::HAS_MAX_PARTIAL_ORDER != 0)
+                .then(|| row.order("max partial order"))
+                .transpose()?,
+            format: if flags & Self::IS_PUFFIN != 0 {
+                DeleteFileFormat::Puffin
+            } else {
+                DeleteFileFormat::Parquet
+            },
+            delete_file_id: DeleteFileId(row.number("id")?),
+            data_file_id: DataFileId(row.number("data file id")?),
+            record_count: row.number("record count")?,
+            file_size_bytes: row.number("size")?,
+            footer_size: row.number("footer size")?,
+            encryption_key: if flags & Self::HAS_ENCRYPTION_KEY != 0 {
+                row.text("encryption key")?.to_owned()
+            } else {
+                String::new()
+            },
+            path: row.finish_with_text("path")?.to_owned(),
         })
     }
 }

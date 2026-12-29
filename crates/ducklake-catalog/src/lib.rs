@@ -14,11 +14,12 @@ mod conflict_watermarks;
 mod constants;
 mod data_file_changes;
 pub mod data_file_store;
-mod data_mutation_intents;
 pub mod data_mutation_store;
 pub mod debug_export;
 pub mod delete_change_feed;
 pub mod error;
+#[cfg(feature = "foundationdb")]
+mod expired_objects;
 #[cfg(feature = "foundationdb")]
 pub mod fdb;
 #[cfg(feature = "foundationdb")]
@@ -32,6 +33,8 @@ mod fdb_async_read;
 #[cfg(feature = "foundationdb")]
 mod fdb_cleanup;
 #[cfg(feature = "foundationdb")]
+mod fdb_commit_unit;
+#[cfg(feature = "foundationdb")]
 mod fdb_compaction;
 #[cfg(feature = "foundationdb")]
 mod fdb_data_mutation_staging;
@@ -39,6 +42,8 @@ mod fdb_data_mutation_staging;
 mod fdb_data_mutations;
 #[cfg(feature = "foundationdb")]
 mod fdb_file_ids;
+#[cfg(feature = "foundationdb")]
+mod fdb_inline_cleanup;
 #[cfg(feature = "foundationdb")]
 mod fdb_inline_flushes;
 #[cfg(all(test, feature = "foundationdb"))]
@@ -62,6 +67,8 @@ mod fdb_metadata_commit;
 #[cfg(feature = "foundationdb")]
 mod fdb_prefix_cleanup;
 #[cfg(feature = "foundationdb")]
+mod fdb_read_ahead;
+#[cfg(feature = "foundationdb")]
 mod fdb_read_set;
 #[cfg(feature = "foundationdb")]
 mod fdb_runtime;
@@ -75,8 +82,9 @@ mod fdb_tables;
 mod fdb_versionstamp;
 #[cfg(feature = "foundationdb")]
 mod fdb_views;
+pub mod file_history;
 pub mod file_listing;
-pub mod file_partitions;
+mod file_partitions;
 pub mod file_stats;
 mod file_visibility;
 pub mod ids;
@@ -84,7 +92,6 @@ mod immutable_file_metadata;
 pub mod inline_change_feed;
 pub mod inline_column_types;
 pub mod inline_data;
-mod inline_data_snapshot_sequences;
 pub mod inline_read_schema;
 mod key_debug;
 pub mod keys;
@@ -98,6 +105,13 @@ pub mod maintenance;
 pub mod metadata_settings;
 mod object_keys;
 pub mod orphan_cleanup;
+#[cfg(feature = "foundationdb")]
+mod read_result_cache;
+mod relation_names;
+mod retyped_file_bounds;
+mod row_codec;
+#[cfg(test)]
+mod row_codec_tests;
 pub mod rows;
 mod runtime_catalog_snapshot;
 mod runtime_change_feed;
@@ -108,11 +122,13 @@ mod runtime_column_values;
 #[cfg(test)]
 mod runtime_column_values_tests;
 mod runtime_commit_attempt_ops;
+mod runtime_commit_conflicts;
 mod runtime_compaction_ops;
 mod runtime_data_mutation_ops;
 pub mod runtime_ffi;
 mod runtime_file_listing;
 mod runtime_file_ops;
+mod runtime_file_stats_payload;
 mod runtime_foundationdb;
 mod runtime_foundationdb_inline;
 mod runtime_foundationdb_objects;
@@ -122,6 +138,7 @@ mod runtime_inline_rows;
 mod runtime_inline_snapshot;
 mod runtime_maintenance_ops;
 mod runtime_metadata_ops;
+mod runtime_metadata_tables;
 mod runtime_metrics;
 mod runtime_mutable_catalog;
 mod runtime_object_ops;
@@ -142,6 +159,7 @@ mod runtime_table_ops;
 mod runtime_table_schema_versions;
 #[cfg(test)]
 mod runtime_table_schema_versions_tests;
+mod runtime_table_sizes;
 mod runtime_tabular_payload;
 mod runtime_trace;
 #[cfg(all(test, feature = "runtime-metrics"))]
@@ -151,6 +169,11 @@ mod schema_rows;
 mod schema_rows_tests;
 mod schema_store;
 mod schema_version_state;
+mod snapshot_changes;
+#[cfg(feature = "foundationdb")]
+mod snapshot_clock;
+mod snapshot_expiry;
+mod snapshot_ids;
 mod snapshot_keys;
 mod snapshot_operations;
 pub mod store;
@@ -171,9 +194,7 @@ mod view_store;
 pub mod workload;
 
 pub use append_commits::{AppendCommitResult, commit_append_data_file};
-pub use column_mappings::{
-    ColumnMappingRow, NameMappingColumnRow, list_column_mappings, put_column_mappings,
-};
+pub use column_mappings::{ColumnMappingRow, NameMappingColumnRow, list_column_mappings};
 pub use compaction_store::{
     MergeAdjacentCompaction, RewriteDeleteCompaction, commit_merge_adjacent_data_files,
     commit_merge_adjacent_data_files_with_conflict_check, commit_rewrite_delete_data_files,
@@ -222,8 +243,9 @@ pub use file_partitions::{
     register_file_partition_value,
 };
 pub use file_stats::{
-    FileColumnStatsRow, list_file_column_stats, list_file_column_stats_for_table_column,
-    register_file_column_stats, register_file_column_stats_batch,
+    ExactBounds, FileColumnStatsRow, list_file_column_stats,
+    list_file_column_stats_for_table_column, register_file_column_stats,
+    register_file_column_stats_batch,
 };
 pub use ids::{
     CatalogId, CatalogOrderId, CatalogOrderKind, ColumnId, CommitAttemptId, DataFileId,
@@ -231,7 +253,7 @@ pub use ids::{
     TableId,
 };
 pub use inline_change_feed::{
-    InlineRowChange, InlineRowChangeKind, InlineRowPayloadChange, list_inline_row_changes,
+    InlineRowChange, InlineRowChangeKind, InlineRowPayloadChange, list_inline_row_deletions,
     list_inline_row_payload_changes,
 };
 pub(crate) use inline_data::list_inline_file_deletion_rows_for_table_at;
@@ -263,17 +285,20 @@ pub use metadata_settings::{
     MetadataSettingRow, MetadataSettingScope, list_metadata_settings, set_metadata_setting,
 };
 pub use orphan_cleanup::{KnownCleanupFileRow, list_known_files_for_orphan_cleanup};
-pub use rows::{DataFileRow, DeleteFileRow, SnapshotCommitMetadata, SnapshotRow, ValidityWindow};
+pub use rows::{
+    DataFileRow, DeleteFileFormat, DeleteFileRow, SnapshotCommitMetadata, SnapshotRow,
+    ValidityWindow,
+};
 pub use runtime_change_feed::{insertion_files, user_visible_data_file_changes};
 pub use runtime_snapshots::{
-    next_public_snapshot_sequence, public_snapshot_sequence_for_order,
-    snapshot_by_ducklake_sequence, snapshot_by_public_sequence, snapshot_changes_made,
+    next_public_snapshot_sequence, snapshot_by_public_sequence, snapshot_changes_made,
     snapshot_schema_version,
 };
 pub use schema_rows::SchemaRow;
 pub use schema_store::{
     commit_create_schema_rows, commit_drop_schema_rows, list_schemas_at, load_schema_at,
 };
+pub use snapshot_ids::public_snapshot_sequence_for_order;
 pub use store::{
     SUPPORTED_DUCKLAKE_COMMIT, SnapshotTimestampBound, expire_snapshots,
     initialize_catalog_if_absent, initialize_empty_catalog, latest_snapshot, list_all_snapshots,

@@ -11,20 +11,18 @@ use crate::{
         stage_append_data_file_without_change, stage_expire_data_file, stage_register_delete_file,
         stage_register_delete_file_for_data_file,
     },
-    data_mutation_intents::DeleteFileMaterialization,
     file_partitions::{remove_cached_file_partition_values, stage_file_partition_value},
     file_stats::{
         remove_cached_file_column_stats_rows, stage_file_column_stats,
         stage_table_file_stats_versions_for_rows,
     },
-    inline_change_feed::{InlineRowChangeKind, list_inline_row_changes},
+    inline_change_feed::list_inline_row_deletions,
     inline_data::{
         list_inline_file_deletion_rows_for_table_at, stage_flush_inline_table_payloads,
-        stage_inline_file_deletion,
+        stage_inline_file_deletions,
     },
     keys::{current_data_file_key, data_file_key},
     maintenance::stage_scheduled_data_file_cleanup,
-    snapshot_by_ducklake_sequence,
     store::{
         invalidate_runtime_read_context, latest_snapshot, snapshot_row_for_next_sequence,
         stage_snapshot,
@@ -108,7 +106,7 @@ pub fn commit_data_mutation_with_details(
 ) -> CatalogResult<DataMutationCommit> {
     let DataMutationInput {
         mut data_files,
-        delete_files,
+        mut delete_files,
         inline_flushes,
         partition_values,
         mut inline_file_deletions,
@@ -125,16 +123,12 @@ pub fn commit_data_mutation_with_details(
     {
         return Ok(DataMutationCommit::default());
     }
-    let mut delete_file_materializations = delete_files
-        .into_iter()
-        .map(DeleteFileMaterialization::historical_delete_file)
-        .collect::<Vec<_>>();
     validate_partition_values(&data_files, &partition_values)?;
     validate_file_column_stats(&data_files, &file_column_stats)?;
     if inline_flushes.is_empty() {
-        let overlappable_current_files = delete_file_materializations
+        let overlappable_current_files = delete_files
             .iter()
-            .map(DeleteFileMaterialization::data_file_id)
+            .map(|row| row.data_file_id)
             .collect::<BTreeSet<_>>();
         reject_current_data_file_row_id_overlaps_except(
             kv,
@@ -151,8 +145,9 @@ pub fn commit_data_mutation_with_details(
     stage_snapshot(&mut batch, catalog, &snapshot);
 
     for row in &mut data_files {
-        let stores_existing_rows = row.max_partial_order.is_some();
+        let stores_existing_rows = row.published_order.is_some() || row.max_partial_order.is_some();
         if stores_existing_rows {
+            row.published_order = Some(order);
             row.validity.end_order = None;
         } else {
             row.validity = crate::ValidityWindow::new(order, None);
@@ -172,54 +167,54 @@ pub fn commit_data_mutation_with_details(
         }
     }
     for row in &partition_values {
-        let data_file = data_files
+        if !data_files
             .iter()
-            .find(|data_file| data_file.data_file_id == row.data_file_id)
-            .ok_or_else(|| {
-                crate::CatalogError::InvalidMutation(format!(
-                    "partition value references unknown data file {}",
-                    row.data_file_id.0
-                ))
-            })?;
-        stage_file_partition_value(&mut batch, catalog, row, data_file);
+            .any(|data_file| data_file.data_file_id == row.data_file_id)
+        {
+            return Err(crate::CatalogError::InvalidMutation(format!(
+                "partition value references unknown data file {}",
+                row.data_file_id.0
+            )));
+        }
+        stage_file_partition_value(&mut batch, catalog, row);
     }
     for row in &file_column_stats {
         stage_file_column_stats(&mut batch, catalog, row);
     }
     stage_table_file_stats_versions_for_rows(&mut batch, catalog, &file_column_stats, order);
-    for materialization in &mut delete_file_materializations {
-        if materialization.row().validity.begin_order == crate::CatalogOrderId::uuid_v7(0) {
-            materialization.row_mut().validity = crate::ValidityWindow::new(order, None);
+    for delete_file in &mut delete_files {
+        if delete_file.validity.begin_order == crate::CatalogOrderId::uuid_v7(0) {
+            delete_file.validity = crate::ValidityWindow::new(order, None);
         } else {
-            materialization.row_mut().validity.end_order = None;
+            delete_file.validity.end_order = None;
         }
-        if materialization.row().validity.begin_order == order {
+        if delete_file.validity.begin_order == order {
             let first_inline_row_delete = first_inline_row_delete_for_materialized_file(
                 kv,
                 catalog,
                 &data_files,
                 &inline_flushes,
-                materialization.row(),
+                delete_file,
                 latest.as_ref(),
             )?;
             if let Some(first_inline_delete) = first_inline_row_delete {
-                materialization.row_mut().validity.begin_order = first_inline_delete;
+                delete_file.validity.begin_order = first_inline_delete;
             }
         }
         if let Some(data_file) = data_files
             .iter()
-            .find(|data_file| data_file.data_file_id == materialization.data_file_id())
+            .find(|data_file| data_file.data_file_id == delete_file.data_file_id)
         {
             stage_register_delete_file_for_data_file(
                 kv,
                 &mut batch,
                 catalog,
                 data_file,
-                materialization.row_mut(),
+                delete_file,
                 order,
             )?;
         } else {
-            stage_register_delete_file(kv, &mut batch, catalog, materialization.row_mut(), order)?;
+            stage_register_delete_file(kv, &mut batch, catalog, delete_file, order)?;
         }
     }
     stage_close_materialized_inline_file_deletions(
@@ -227,7 +222,7 @@ pub fn commit_data_mutation_with_details(
         &mut batch,
         catalog,
         &data_files,
-        &delete_file_materializations,
+        &delete_files,
         latest.as_ref(),
         order,
     )?;
@@ -236,8 +231,8 @@ pub fn commit_data_mutation_with_details(
     }
     for row in &mut inline_file_deletions {
         row.validity = crate::ValidityWindow::new(order, None);
-        stage_inline_file_deletion(&mut batch, catalog, row);
     }
+    stage_inline_file_deletions(&mut batch, catalog, &inline_file_deletions);
     if !inline_file_deletions.is_empty() {
         stage_max_file_id_watermark(kv, &mut batch, catalog, snapshot.sequence.0)?;
     }
@@ -245,7 +240,7 @@ pub fn commit_data_mutation_with_details(
     let dropped_data_file_count = dropped_data_files.len();
     for mut row in dropped_data_files {
         row.validity.end_order = Some(order);
-        stage_expire_data_file(kv, &mut batch, catalog, &row, order)?;
+        stage_expire_data_file(&mut batch, catalog, &row, order)?;
         stage_scheduled_data_file_cleanup(&mut batch, catalog, row.data_file_id);
     }
 
@@ -257,7 +252,7 @@ pub fn commit_data_mutation_with_details(
     invalidate_runtime_read_context(catalog);
     Ok(DataMutationCommit {
         data_files,
-        delete_files: DeleteFileMaterialization::rows(&delete_file_materializations),
+        delete_files,
         partition_value_count: partition_values.len(),
         file_column_stats_count: file_column_stats.len(),
         flushed_inline_count: inline_flushes.len(),
@@ -296,26 +291,23 @@ fn first_inline_row_delete_for_materialized_file(
         if flush.table_id != data_file.table_id {
             continue;
         }
-        let Some(flush_snapshot) = snapshot_by_ducklake_sequence(
+        let Some(flush_snapshot) = crate::snapshot_by_raw_sequence(
             kv,
             catalog,
-            crate::DuckLakeSnapshotId(flush.flush_snapshot_sequence.0),
+            crate::RawSnapshotSequence(flush.flush_snapshot_sequence.0),
         )?
         else {
             continue;
         };
-        for change in list_inline_row_changes(
+        for change in list_inline_row_deletions(
             kv,
             catalog,
             flush.table_id,
+            flush.schema_id,
             flush_snapshot.order,
             latest.order,
         )? {
-            if change.schema_id != flush.schema_id
-                || change.kind != InlineRowChangeKind::Deleted
-                || change.row_id < data_file.row_id_start
-                || change.row_id >= row_id_end
-            {
+            if change.row_id < data_file.row_id_start || change.row_id >= row_id_end {
                 continue;
             }
             first_delete = Some(first_delete.map_or(change.order, |order| order.min(change.order)));
@@ -329,7 +321,7 @@ fn stage_close_materialized_inline_file_deletions(
     batch: &mut KvBatch,
     catalog: CatalogId,
     appended_data_files: &[DataFileRow],
-    delete_files: &[DeleteFileMaterialization],
+    delete_files: &[DeleteFileRow],
     latest: Option<&crate::SnapshotRow>,
     end_order: crate::CatalogOrderId,
 ) -> CatalogResult<()> {
@@ -337,37 +329,22 @@ fn stage_close_materialized_inline_file_deletions(
         return Ok(());
     };
     let mut materialized_data_files_by_table = BTreeMap::<TableId, BTreeSet<DataFileId>>::new();
-    for materialization in delete_files {
-        let data_file = appended_or_committed_data_file(
-            kv,
-            catalog,
-            appended_data_files,
-            materialization.row(),
-        )?;
+    for delete_file in delete_files {
+        let data_file =
+            appended_or_committed_data_file(kv, catalog, appended_data_files, delete_file)?;
         materialized_data_files_by_table
             .entry(data_file.table_id)
             .or_default()
             .insert(data_file.data_file_id);
     }
     for (table_id, data_file_ids) in materialized_data_files_by_table {
-        for mut row in
-            list_inline_file_deletion_rows_for_table_at(kv, catalog, table_id, latest.order)?
-        {
-            if !data_file_ids.contains(&row.data_file_id) {
-                continue;
-            }
+        let mut rows =
+            list_inline_file_deletion_rows_for_table_at(kv, catalog, table_id, latest.order)?;
+        rows.retain(|row| data_file_ids.contains(&row.data_file_id));
+        for row in &mut rows {
             row.validity.end_order = Some(end_order);
-            batch.put(
-                crate::keys::inline_file_deletion_key(
-                    catalog,
-                    row.table_id,
-                    row.data_file_id,
-                    row.validity.begin_order,
-                    row.row_id,
-                ),
-                row.encode(),
-            );
         }
+        stage_inline_file_deletions(batch, catalog, &rows);
     }
     Ok(())
 }

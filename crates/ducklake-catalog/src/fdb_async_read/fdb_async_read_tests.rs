@@ -167,7 +167,8 @@ fn given_expired_scan_deadline_when_starting_page_then_operation_is_rejected() {
 
     assert!(matches!(
         error,
-        CatalogError::InvalidMutation(message) if message.contains("async range scan deadline")
+        CatalogError::FoundationDbRetryExhausted { code: 1031, message, .. }
+            if message.contains("stopped making progress")
     ));
 }
 

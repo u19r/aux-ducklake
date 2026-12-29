@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     CatalogId, CatalogOrderId, CatalogOrderKind, ColumnId, DataFileId, DataFileRow, DeleteFileId,
-    DeleteFileRow, FdbOrderedCatalogKv, MacroId, MacroRow, PartitionKeyIndex, SchemaId,
-    TableColumnRow, ValidityWindow, ViewRow,
+    DeleteFileRow, FdbOrderedCatalogKv, MacroId, MacroRow, PartitionKeyIndex, SchemaId, SchemaRow,
+    TableColumnRow, TableRow, ViewRow,
 };
 
 #[test]
@@ -30,19 +30,17 @@ fn oversized_batches_fail_before_publication() {
 fn many_cleanup_deletes_fail_before_publication() {
     let catalog = CatalogId(7);
     let mut batch = KvBatch::new();
-    for index in 0..100_000 {
+    for index in 0..200_000 {
         let data_file_id = DataFileId(index);
         batch.delete(crate::keys::file_partition_value_key(
             catalog,
             data_file_id,
             PartitionKeyIndex(0),
         ));
-        batch.delete(crate::keys::partition_value_lookup_key(
+        batch.delete(crate::keys::file_column_stats_key(
             catalog,
-            TableId(22),
-            PartitionKeyIndex(0),
-            &format!("partition-value-{index:05}"),
             data_file_id,
+            crate::ColumnId(1),
         ));
     }
 
@@ -50,68 +48,6 @@ fn many_cleanup_deletes_fail_before_publication() {
         batch_exceeds_commit_limit(&batch, FdbOrderedCatalogKv::MAX_COMMIT_BYTES),
         "cleanup range/delete bookkeeping must be preflighted before FDB commit"
     );
-}
-
-#[test]
-fn wide_schema_create_estimate_exceeds_commit_limit() {
-    let catalog = CatalogId(7);
-    let snapshot = SnapshotRow::new(incomplete_order(), crate::RawSnapshotSequence(1));
-    let long_path = "warehouse/".repeat(200);
-    let schemas = (0..5_000)
-        .map(|index| {
-            SchemaRow::new(
-                SchemaId(index),
-                format!("uuid-{index:04}-{}", "x".repeat(256)),
-                format!("schema_{index:04}_{}", "name".repeat(64)),
-                format!("{long_path}/schema-{index:04}"),
-                incomplete_order(),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    let estimated_bytes = estimate_versionstamped_schema_create_bytes(catalog, &snapshot, &schemas);
-
-    assert!(estimated_bytes > FdbOrderedCatalogKv::MAX_COMMIT_BYTES);
-}
-
-#[test]
-fn wide_table_create_estimate_exceeds_commit_limit() {
-    let catalog = CatalogId(7);
-    let snapshot = SnapshotRow::new(incomplete_order(), crate::RawSnapshotSequence(1));
-    let columns = (0..6_000)
-        .map(|index| {
-            TableColumnRow::new(
-                ColumnId(index),
-                format!("column_{index:04}_{}", "name".repeat(12)),
-                format!("VARCHAR({})", 1024 + index),
-                true,
-                None,
-            )
-            .with_comment(Some("column comment ".repeat(8)))
-            .with_default_metadata(
-                Some("initial default ".repeat(8)),
-                Some("current default ".repeat(8)),
-                "literal",
-            )
-        })
-        .collect::<Vec<_>>();
-    let table = TableRow {
-        columns,
-        validity: ValidityWindow::new(incomplete_order(), None),
-        ..TableRow::with_catalog_metadata(
-            TableId(22),
-            SchemaId(11),
-            "table-uuid",
-            "wide_table",
-            "warehouse/wide_table",
-            Vec::new(),
-            incomplete_order(),
-        )
-    };
-
-    let estimated_bytes = estimate_versionstamped_table_create_bytes(catalog, &snapshot, &table);
-
-    assert!(estimated_bytes > FdbOrderedCatalogKv::MAX_COMMIT_BYTES);
 }
 
 #[test]
@@ -216,12 +152,12 @@ fn file_max_partial_versionstamp_offsets_point_to_max_partial_order_bytes() {
     .with_max_partial_order(Some(max_partial));
 
     assert_eq!(
-        data_file.encode()[DataFileRow::MAX_PARTIAL_ORDER_BYTES_OFFSET],
+        data_file.encode()[data_file.max_partial_order_bytes_offset()],
         max_partial.as_bytes()[0],
         "data-file max-partial offset must point at the first FDB-replaced order byte"
     );
     assert_eq!(
-        delete_file.encode()[DeleteFileRow::MAX_PARTIAL_ORDER_BYTES_OFFSET],
+        delete_file.encode()[delete_file.max_partial_order_bytes_offset()],
         max_partial.as_bytes()[0],
         "delete-file max-partial offset must point at the first FDB-replaced order byte"
     );

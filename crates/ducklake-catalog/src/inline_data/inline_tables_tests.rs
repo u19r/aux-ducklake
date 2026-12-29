@@ -29,7 +29,7 @@ mod tests {
         let chunks = inline_table_chunks(
             TableId(1),
             SchemaId(1),
-            crate::CatalogOrderId::uuid_v7(1),
+            &crate::SnapshotRow::new(crate::CatalogOrderId::uuid_v7(1), RawSnapshotSequence(1)),
             payload.clone(),
         )
         .unwrap();
@@ -53,7 +53,7 @@ mod tests {
         let chunks = inline_table_chunks(
             TableId(1),
             SchemaId(1),
-            crate::CatalogOrderId::uuid_v7(1),
+            &crate::SnapshotRow::new(crate::CatalogOrderId::uuid_v7(1), RawSnapshotSequence(1)),
             payload.clone(),
         )
         .unwrap();

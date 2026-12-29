@@ -41,3 +41,20 @@ fn given_hot_and_replaced_entries_when_reused_then_bookkeeping_stays_within_capa
     assert_eq!(zero.get(&1), None);
     zero.assert_bounded();
 }
+
+#[test]
+fn given_entries_have_weights_when_the_total_exceeds_capacity_then_oldest_entries_are_evicted() {
+    let mut cache = LruCache::new(10);
+    cache.insert_weighted(1, "first", 4);
+    cache.insert_weighted(2, "second", 4);
+    cache.insert_weighted(3, "third", 6);
+    cache.assert_bounded();
+    assert_eq!(cache.get(&1), None);
+    assert_eq!(cache.get(&2), Some("second"));
+    assert_eq!(cache.get(&3), Some("third"));
+
+    cache.insert_weighted(2, "too heavy", 11);
+    cache.assert_bounded();
+    assert_eq!(cache.get(&2), None);
+    assert_eq!(cache.get(&3), Some("third"));
+}

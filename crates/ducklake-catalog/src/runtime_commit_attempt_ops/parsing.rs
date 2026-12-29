@@ -6,16 +6,16 @@ use crate::{
     },
     runtime_snapshot_range::ProposedCommitSnapshot,
     runtime_tabular_payload::{TabularPayload, parse_u64_field, parse_uuid_u128_field},
+    snapshot_expiry::parse_snapshot_ranges,
 };
 pub(crate) fn commit_attempt_intent(payload: &[u8]) -> CatalogResult<RuntimeCommitAttemptIntent> {
     let mut read_snapshot = None;
     let mut proposed_commit_snapshot = None;
     let mut recovery_attempt_id = None;
-    let mut metadata_intents = Vec::new();
-    let mut compaction_intents = Vec::new();
-    let mut data_mutation_payload = Vec::new();
-    let mut inline_payloads = Vec::new();
+    let mut sections = CommitAttemptSections::default();
     let mut commit_metadata = SnapshotCommitMetadata::default();
+    let mut schema_changed = false;
+    let mut expired_snapshots = Vec::new();
     let mut current_section: Option<RuntimeCommitAttemptSection> = None;
 
     for row in TabularPayload::new(COMMIT_ATTEMPT, payload)? {
@@ -50,44 +50,43 @@ pub(crate) fn commit_attempt_intent(payload: &[u8]) -> CatalogResult<RuntimeComm
             ["commit_extra_info", extra_info] => {
                 commit_metadata.commit_extra_info = Some((*extra_info).to_owned());
             }
+            ["changes_made", changes] => {
+                commit_metadata.changes_made = Some((*changes).to_owned());
+            }
+            ["schema_changed"] => schema_changed = true,
+            ["expired_snapshots", ids] => {
+                expired_snapshots = parse_snapshot_ranges(ids)?;
+            }
             ["metadata", operation] => {
-                finish_section(
-                    current_section.take(),
-                    &mut metadata_intents,
-                    &mut compaction_intents,
-                    &mut data_mutation_payload,
-                    &mut inline_payloads,
-                )?;
+                sections.finish(current_section.take())?;
                 current_section = Some(RuntimeCommitAttemptSection::metadata(operation)?);
             }
             ["data_mutation"] => {
-                finish_section(
-                    current_section.take(),
-                    &mut metadata_intents,
-                    &mut compaction_intents,
-                    &mut data_mutation_payload,
-                    &mut inline_payloads,
-                )?;
+                sections.finish(current_section.take())?;
                 current_section = Some(RuntimeCommitAttemptSection::data_mutation());
             }
+            ["column_mappings"] => {
+                sections.finish(current_section.take())?;
+                current_section = Some(RuntimeCommitAttemptSection::column_mappings());
+            }
+            ["reserved_ids"] => {
+                sections.finish(current_section.take())?;
+                current_section = Some(RuntimeCommitAttemptSection::ReservedIds {
+                    payload: Vec::new(),
+                });
+            }
+            ["config_options"] => {
+                sections.finish(current_section.take())?;
+                current_section = Some(RuntimeCommitAttemptSection::ConfigOptions {
+                    payload: Vec::new(),
+                });
+            }
             ["inline", operation] => {
-                finish_section(
-                    current_section.take(),
-                    &mut metadata_intents,
-                    &mut compaction_intents,
-                    &mut data_mutation_payload,
-                    &mut inline_payloads,
-                )?;
+                sections.finish(current_section.take())?;
                 current_section = Some(RuntimeCommitAttemptSection::inline(operation)?);
             }
             ["compaction", operation] => {
-                finish_section(
-                    current_section.take(),
-                    &mut metadata_intents,
-                    &mut compaction_intents,
-                    &mut data_mutation_payload,
-                    &mut inline_payloads,
-                )?;
+                sections.finish(current_section.take())?;
                 current_section = Some(RuntimeCommitAttemptSection::compaction(operation)?);
             }
             _ => {
@@ -100,13 +99,16 @@ pub(crate) fn commit_attempt_intent(payload: &[u8]) -> CatalogResult<RuntimeComm
             }
         }
     }
-    finish_section(
-        current_section,
-        &mut metadata_intents,
-        &mut compaction_intents,
-        &mut data_mutation_payload,
-        &mut inline_payloads,
-    )?;
+    sections.finish(current_section)?;
+    let CommitAttemptSections {
+        metadata_intents,
+        compaction_intents,
+        data_mutation_payload,
+        inline_payloads,
+        column_mapping_payload,
+        config_option_payload,
+        reserved_id_payload,
+    } = sections;
     let mut proposed_commit_snapshot = proposed_commit_snapshot.ok_or_else(|| {
         CatalogError::Decode(format!(
             "{COMMIT_ATTEMPT} payload requires commit_snapshot row"
@@ -131,10 +133,15 @@ pub(crate) fn commit_attempt_intent(payload: &[u8]) -> CatalogResult<RuntimeComm
         proposed_commit_snapshot,
         recovery_attempt_id,
         commit_metadata,
+        schema_changed,
         metadata_intents,
         compaction_intents,
         data_mutation_payload,
         inline_payloads,
+        column_mapping_payload,
+        config_option_payload,
+        reserved_id_payload,
+        expired_snapshots,
     })
 }
 
@@ -154,6 +161,15 @@ pub(super) enum RuntimeCommitAttemptSection {
         operation: RuntimeInlineOperation,
         payload: Vec<u8>,
     },
+    ColumnMappings {
+        payload: Vec<u8>,
+    },
+    ConfigOptions {
+        payload: Vec<u8>,
+    },
+    ReservedIds {
+        payload: Vec<u8>,
+    },
 }
 
 impl RuntimeCommitAttemptSection {
@@ -166,6 +182,12 @@ impl RuntimeCommitAttemptSection {
 
     fn data_mutation() -> Self {
         Self::DataMutation {
+            payload: Vec::new(),
+        }
+    }
+
+    fn column_mappings() -> Self {
+        Self::ColumnMappings {
             payload: Vec::new(),
         }
     }
@@ -189,6 +211,9 @@ impl RuntimeCommitAttemptSection {
             Self::Metadata { payload, .. }
             | Self::Compaction { payload, .. }
             | Self::DataMutation { payload }
+            | Self::ColumnMappings { payload }
+            | Self::ConfigOptions { payload }
+            | Self::ReservedIds { payload }
             | Self::Inline { payload, .. } => payload,
         };
         if !payload.is_empty() {
@@ -198,35 +223,57 @@ impl RuntimeCommitAttemptSection {
     }
 }
 
-pub(super) fn finish_section(
-    section: Option<RuntimeCommitAttemptSection>,
-    metadata_intents: &mut Vec<RuntimeMetadataIntent>,
-    compaction_intents: &mut Vec<RuntimeCompactionIntent>,
-    data_mutation_payload: &mut Vec<u8>,
-    inline_payloads: &mut Vec<RuntimeInlineIntent>,
-) -> CatalogResult<()> {
-    match section {
-        None => Ok(()),
-        Some(RuntimeCommitAttemptSection::Metadata { operation, payload }) => {
-            metadata_intents.push(RuntimeMetadataIntent { operation, payload });
-            Ok(())
-        }
-        Some(RuntimeCommitAttemptSection::Compaction { operation, payload }) => {
-            compaction_intents.push(RuntimeCompactionIntent { operation, payload });
-            Ok(())
-        }
-        Some(RuntimeCommitAttemptSection::DataMutation { payload }) => {
-            if !data_mutation_payload.is_empty() {
-                return Err(CatalogError::Decode(
-                    "CommitAttempt payload contains multiple data_mutation sections".to_owned(),
-                ));
+/// The finished sections of one payload, in payload order.
+#[derive(Default)]
+struct CommitAttemptSections {
+    metadata_intents: Vec<RuntimeMetadataIntent>,
+    compaction_intents: Vec<RuntimeCompactionIntent>,
+    data_mutation_payload: Vec<u8>,
+    inline_payloads: Vec<RuntimeInlineIntent>,
+    column_mapping_payload: Vec<u8>,
+    config_option_payload: Vec<u8>,
+    reserved_id_payload: Vec<u8>,
+}
+
+impl CommitAttemptSections {
+    fn finish(&mut self, section: Option<RuntimeCommitAttemptSection>) -> CatalogResult<()> {
+        match section {
+            None => {}
+            Some(RuntimeCommitAttemptSection::Metadata { operation, payload }) => {
+                self.metadata_intents
+                    .push(RuntimeMetadataIntent { operation, payload });
             }
-            *data_mutation_payload = payload;
-            Ok(())
+            Some(RuntimeCommitAttemptSection::Compaction { operation, payload }) => {
+                self.compaction_intents
+                    .push(RuntimeCompactionIntent { operation, payload });
+            }
+            Some(RuntimeCommitAttemptSection::Inline { operation, payload }) => {
+                self.inline_payloads
+                    .push(RuntimeInlineIntent { operation, payload });
+            }
+            Some(RuntimeCommitAttemptSection::DataMutation { payload }) => {
+                set_single_section(&mut self.data_mutation_payload, payload, "data_mutation")?;
+            }
+            Some(RuntimeCommitAttemptSection::ColumnMappings { payload }) => {
+                set_single_section(&mut self.column_mapping_payload, payload, "column_mappings")?;
+            }
+            Some(RuntimeCommitAttemptSection::ConfigOptions { payload }) => {
+                set_single_section(&mut self.config_option_payload, payload, "config_options")?;
+            }
+            Some(RuntimeCommitAttemptSection::ReservedIds { payload }) => {
+                set_single_section(&mut self.reserved_id_payload, payload, "reserved_ids")?;
+            }
         }
-        Some(RuntimeCommitAttemptSection::Inline { operation, payload }) => {
-            inline_payloads.push(RuntimeInlineIntent { operation, payload });
-            Ok(())
-        }
+        Ok(())
     }
+}
+
+fn set_single_section(target: &mut Vec<u8>, payload: Vec<u8>, name: &str) -> CatalogResult<()> {
+    if !target.is_empty() {
+        return Err(CatalogError::Decode(format!(
+            "CommitAttempt payload contains multiple {name} sections"
+        )));
+    }
+    *target = payload;
+    Ok(())
 }

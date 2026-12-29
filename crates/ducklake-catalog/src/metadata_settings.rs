@@ -3,7 +3,7 @@ use crate::{
     keys::{KeyFamily, family_prefix},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MetadataSettingScope {
     Global,
     Schema(u64),
@@ -43,6 +43,53 @@ impl MetadataSettingRow {
             value: value.into(),
             scope: MetadataSettingScope::Table(table_id),
         }
+    }
+}
+
+/// One change to a stored setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MetadataSettingChange {
+    Set(MetadataSettingRow),
+    Reset {
+        key: String,
+        scope: MetadataSettingScope,
+    },
+}
+
+#[cfg(feature = "foundationdb")]
+pub(crate) fn stage_setting_changes(
+    batch: &mut KvBatch,
+    catalog: CatalogId,
+    changes: &[MetadataSettingChange],
+) {
+    for change in changes {
+        match change {
+            MetadataSettingChange::Set(row) => stage_metadata_setting(batch, catalog, row),
+            MetadataSettingChange::Reset { key, scope } => {
+                batch.delete(metadata_setting_key(catalog, *scope, key));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "foundationdb")]
+pub(crate) fn stage_metadata_setting_changes(
+    unit: &crate::fdb_commit_unit::FdbCommitUnit,
+    changes: &[MetadataSettingChange],
+) {
+    for change in changes {
+        match change {
+            MetadataSettingChange::Set(row) => {
+                let key = metadata_setting_key(unit.catalog, row.scope, &row.key);
+                unit.trx
+                    .set(&unit.kv.namespaced_key(&key), row.value.as_bytes());
+            }
+            MetadataSettingChange::Reset { key, scope } => {
+                let key = metadata_setting_key(unit.catalog, *scope, key);
+                unit.trx.clear(&unit.kv.namespaced_key(&key));
+            }
+        }
+        unit.mark_changed();
     }
 }
 

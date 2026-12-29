@@ -11,9 +11,8 @@ mod tests {
             scheduled_data_file_cleanup_key,
         },
         maintenance::{
-            DeleteFilePhysicalCleanupDecision, delete_file_is_safe_for_physical_cleanup,
-            delete_file_physical_cleanup_decision, stage_scheduled_compacted_data_file_cleanup,
-            stage_scheduled_delete_file_cleanup,
+            DeleteFilePhysicalCleanupDecision, delete_file_physical_cleanup_decision,
+            stage_scheduled_compacted_data_file_cleanup, stage_scheduled_delete_file_cleanup,
         },
         remove_old_data_files,
         store::stage_snapshot,
@@ -210,12 +209,8 @@ mod tests {
             RawSnapshotSequence(3),
         )];
 
-        assert!(
-            !delete_file_is_safe_for_physical_cleanup(&kv, catalog, &delete_file, &snapshots)
-                .unwrap()
-        );
         assert_eq!(
-            delete_file_physical_cleanup_decision(&kv, catalog, &delete_file, &snapshots).unwrap(),
+            delete_file_physical_cleanup_decision(&delete_file, &snapshots),
             DeleteFilePhysicalCleanupDecision::CleanupCandidateStillNeededByRetainedSnapshot
         );
     }
@@ -223,8 +218,6 @@ mod tests {
     #[test]
     fn given_current_delete_file_when_classifying_physical_cleanup_then_it_is_not_a_cleanup_candidate()
      {
-        let kv = FakeOrderedCatalogKv::new();
-        let catalog = CatalogId(1);
         let delete_file = DeleteFileRow::new(
             DeleteFileId(20),
             DataFileId(10),
@@ -235,7 +228,7 @@ mod tests {
         );
 
         assert_eq!(
-            delete_file_physical_cleanup_decision(&kv, catalog, &delete_file, &[]).unwrap(),
+            delete_file_physical_cleanup_decision(&delete_file, &[]),
             DeleteFilePhysicalCleanupDecision::NotCleanupCandidate
         );
     }
@@ -243,8 +236,6 @@ mod tests {
     #[test]
     fn given_ended_delete_file_without_retained_snapshot_when_classifying_physical_cleanup_then_it_is_safe_to_remove()
      {
-        let kv = FakeOrderedCatalogKv::new();
-        let catalog = CatalogId(1);
         let mut delete_file = DeleteFileRow::new(
             DeleteFileId(20),
             DataFileId(10),
@@ -256,7 +247,7 @@ mod tests {
         delete_file.validity.end_order = Some(CatalogOrderId::uuid_v7(5));
 
         assert_eq!(
-            delete_file_physical_cleanup_decision(&kv, catalog, &delete_file, &[]).unwrap(),
+            delete_file_physical_cleanup_decision(&delete_file, &[]),
             DeleteFilePhysicalCleanupDecision::SafeToRemove
         );
     }
@@ -327,13 +318,8 @@ mod tests {
             RawSnapshotSequence(3),
         )];
 
-        assert!(
-            !delete_file_is_safe_for_physical_cleanup(&kv, catalog, &superseded_delete, &snapshots)
-                .unwrap()
-        );
         assert_eq!(
-            delete_file_physical_cleanup_decision(&kv, catalog, &superseded_delete, &snapshots)
-                .unwrap(),
+            delete_file_physical_cleanup_decision(&superseded_delete, &snapshots),
             DeleteFilePhysicalCleanupDecision::CleanupCandidateStillNeededByRetainedSnapshot
         );
 

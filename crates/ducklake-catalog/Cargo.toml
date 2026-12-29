@@ -29,15 +29,15 @@ foundationdb = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 jiff = { workspace = true }
 libc = { workspace = true, optional = true }
-sha2 = { workspace = true }
+sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-alloc-counter = {  package = "alloc-counter",  git = "https://github.com/u19r/aux-common",rev = "1c20f49ffc0e76ca75d53c7afcc42a26bbbc2e5a"}
+alloc-counter = {  package = "alloc-counter",  git = "https://github.com/u19r/aux-common",rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3"}
 tempfile = { workspace = true }
 
 [features]
 default = []
-foundationdb = ["dep:foundationdb", "dep:futures"]
+foundationdb = ["dep:foundationdb", "dep:futures", "dep:sha2"]
 runtime-metrics = ["dep:libc"]
 
 [lints]

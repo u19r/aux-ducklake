@@ -1,17 +1,14 @@
 #[cfg(test)]
 mod tests {
     use super::super::{
-        ResolvedRuntimeVisibility, affected_table_ids,
-        complete_inline_flushes_from_materialized_files, data_mutation_payload_values,
-        parse_inlined_table_name, resolve_data_file_visibility,
-        resolve_data_file_visibility_orders, resolve_delete_file_visibility_orders,
+        ResolvedRuntimeVisibility, affected_table_ids, data_mutation_payload_values,
+        parse_inlined_table_name, resolve_data_file_visibility_orders,
+        resolve_delete_file_visibility_orders,
     };
     use crate::{
-        CatalogId, CatalogOrderId, ColumnId, DataFileId, DataMutationInput, DeleteFileId,
-        FakeOrderedCatalogKv, InlinedTableRow, SchemaId, SnapshotRow, TableColumnRow, TableId,
-        TableRow, commit_create_table_row, commit_data_mutation_with_details,
-        initialize_catalog_if_absent, latest_snapshot, register_inline_table_payload_with_table,
-        snapshot_changes_made,
+        CatalogId, CatalogOrderId, ColumnId, FakeOrderedCatalogKv, SchemaId, SnapshotRow,
+        TableColumnRow, TableId, TableRow, commit_create_table_row, initialize_catalog_if_absent,
+        latest_snapshot,
     };
 
     #[test]
@@ -157,7 +154,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            format!("{:?}", mutation.materialized_delete_files[0].row()).contains("BQYHCA=="),
+            format!("{:?}", mutation.delete_files[0]).contains("BQYHCA=="),
             "parsed delete-file metadata must retain the per-file encryption key"
         );
     }
@@ -284,182 +281,12 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(mutation.materialized_delete_files.len(), 1);
+        assert_eq!(mutation.delete_files.len(), 1);
         assert_eq!(
-            mutation.materialized_delete_files[0]
-                .row()
-                .validity
-                .begin_order,
+            mutation.delete_files[0].validity.begin_order,
             CatalogOrderId::uuid_v7(0)
         );
-        assert!(mutation.materialized_delete_files[0].is_historical_delete_file());
         assert!(mutation.delete_file_visibility.is_empty());
-    }
-
-    #[test]
-    fn given_materialized_inline_file_without_flush_marker_when_committing_then_storage_records_inline_flush()
-     {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let schema_id = SchemaId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            TableRow::with_catalog_metadata(
-                table_id,
-                schema_id,
-                "orders-uuid",
-                "orders",
-                "main/orders",
-                vec![TableColumnRow::new(
-                    ColumnId(1),
-                    "id",
-                    "INTEGER",
-                    true,
-                    None,
-                )],
-                CatalogOrderId::uuid_v7(0),
-            ),
-        )
-        .unwrap();
-
-        let mut table_with_inline = TableRow::with_catalog_metadata(
-            table_id,
-            schema_id,
-            "orders-uuid",
-            "orders",
-            "main/orders",
-            vec![TableColumnRow::new(
-                ColumnId(1),
-                "id",
-                "INTEGER",
-                true,
-                None,
-            )],
-            CatalogOrderId::uuid_v7(0),
-        );
-        table_with_inline
-            .inlined_data_tables
-            .push(InlinedTableRow::new("ducklake_inlined_data_10_1", 1));
-        register_inline_table_payload_with_table(
-            &mut kv,
-            catalog,
-            table_with_inline,
-            schema_id,
-            b"row\t1\ti:1\n".to_vec(),
-        )
-        .unwrap();
-        let inline_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
-
-        let payload = format!(
-            "file\t20\t10\tmain/orders/flushed.parquet\t1\t128\t0\t\t\t{}\t{}\n",
-            inline_snapshot.sequence.0, inline_snapshot.sequence.0
-        );
-        let mut mutation = data_mutation_payload_values(payload.as_bytes()).unwrap();
-
-        resolve_data_file_visibility(&kv, catalog, &mut mutation).unwrap();
-        complete_inline_flushes_from_materialized_files(&kv, catalog, &mut mutation).unwrap();
-
-        assert_eq!(mutation.inline_flushes.len(), 1);
-        assert_eq!(mutation.inline_flushes[0].table_id, table_id);
-        assert_eq!(mutation.inline_flushes[0].schema_id, schema_id);
-        assert_eq!(
-            mutation.inline_flushes[0].flush_snapshot_sequence,
-            inline_snapshot.sequence
-        );
-
-        commit_data_mutation_with_details(
-            &mut kv,
-            catalog,
-            DataMutationInput {
-                data_files: mutation.data_files,
-                inline_flushes: mutation.inline_flushes,
-                ..DataMutationInput::default()
-            },
-        )
-        .unwrap();
-        let flush_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
-
-        assert_eq!(
-            snapshot_changes_made(&kv, catalog, flush_snapshot.order).unwrap(),
-            "flushed_inlined:10"
-        );
-    }
-
-    #[test]
-    fn given_materialized_inline_file_has_delete_file_when_completing_flush_then_delete_file_role_is_typed()
-     {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let schema_id = SchemaId(1);
-        let data_file_id = DataFileId(20);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            TableRow::with_catalog_metadata(
-                table_id,
-                schema_id,
-                "orders-uuid",
-                "orders",
-                "main/orders",
-                vec![TableColumnRow::new(
-                    ColumnId(1),
-                    "id",
-                    "INTEGER",
-                    true,
-                    None,
-                )],
-                CatalogOrderId::uuid_v7(0),
-            ),
-        )
-        .unwrap();
-        let mut table_with_inline = TableRow::with_catalog_metadata(
-            table_id,
-            schema_id,
-            "orders-uuid",
-            "orders",
-            "main/orders",
-            vec![TableColumnRow::new(
-                ColumnId(1),
-                "id",
-                "INTEGER",
-                true,
-                None,
-            )],
-            CatalogOrderId::uuid_v7(0),
-        );
-        table_with_inline
-            .inlined_data_tables
-            .push(InlinedTableRow::new("ducklake_inlined_data_10_1", 1));
-        register_inline_table_payload_with_table(
-            &mut kv,
-            catalog,
-            table_with_inline,
-            schema_id,
-            b"row\t1\ti:1\n".to_vec(),
-        )
-        .unwrap();
-        let inline_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
-        let payload = format!(
-            "file\t{}\t10\tmain/orders/flushed.parquet\t1\t128\t0\t\t\t{}\t{}\n\
-             delete_file\t30\t10\t{}\tmain/orders/flushed-delete.parquet\t1\t64\t\t\n",
-            data_file_id.0, inline_snapshot.sequence.0, inline_snapshot.sequence.0, data_file_id.0
-        );
-        let mut mutation = data_mutation_payload_values(payload.as_bytes()).unwrap();
-
-        resolve_data_file_visibility(&kv, catalog, &mut mutation).unwrap();
-        complete_inline_flushes_from_materialized_files(&kv, catalog, &mut mutation).unwrap();
-
-        assert!(mutation.materialized_delete_files[0].materializes_inline_deletes());
-        assert_eq!(
-            mutation.materialized_delete_files[0].row().delete_file_id,
-            DeleteFileId(30)
-        );
     }
 
     #[test]

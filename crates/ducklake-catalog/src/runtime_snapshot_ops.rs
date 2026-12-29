@@ -4,8 +4,7 @@ use crate::{
     runtime_foundationdb::{
         runtime_get_foundationdb_catalog_for_snapshot, runtime_get_foundationdb_conflict_snapshot,
         runtime_get_foundationdb_snapshot, runtime_get_foundationdb_snapshot_at,
-        runtime_get_foundationdb_snapshot_at_timestamp,
-        runtime_list_foundationdb_snapshot_changes_after, runtime_list_foundationdb_snapshots,
+        runtime_get_foundationdb_snapshot_at_timestamp, runtime_list_foundationdb_snapshots,
     },
     runtime_payload::{
         optional_payload_i64_value, optional_payload_string_value, payload_i64_value,
@@ -69,15 +68,6 @@ pub(crate) fn list_snapshots(
 ) -> CatalogResult<Vec<u8>> {
     let payload = list_snapshots_payload_values(payload)?;
     runtime_list_foundationdb_snapshots(catalog, payload)
-}
-
-pub(crate) fn list_snapshot_changes_after(
-    _backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    payload: &[u8],
-) -> CatalogResult<Vec<u8>> {
-    let base_snapshot_id = DuckLakeSnapshotId(snapshot_id_payload_value(payload)?);
-    runtime_list_foundationdb_snapshot_changes_after(catalog, base_snapshot_id)
 }
 
 fn snapshot_id_payload_value(payload: &[u8]) -> CatalogResult<u64> {

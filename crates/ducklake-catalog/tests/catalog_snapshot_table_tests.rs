@@ -80,6 +80,8 @@ fn given_versionstamped_snapshot_key_when_latest_loaded_then_key_order_is_author
         created_by: "fdb-test".to_owned(),
         commit_message: None,
         commit_extra_info: None,
+        changes_made: None,
+        changes_stored_apart: false,
     };
     let mut batch = KvBatch::new();
     batch.put(snapshot_key(catalog, stored_key_order), row.encode());

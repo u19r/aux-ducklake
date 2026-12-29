@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CatalogId, CatalogResult, ColumnId, DataFileId, DataFileRow, DuckLakeSnapshotId,
-    FileColumnStatsRow, FilePartitionValueRow, MergeAdjacentCompaction, PartitionKeyIndex,
-    RewriteDeleteCompaction, SnapshotCommitMetadata, TableId,
+    CatalogId, CatalogResult, DataFileId, DataFileRow, DuckLakeSnapshotId, FileColumnStatsRow,
+    FilePartitionValueRow, MergeAdjacentCompaction, PartitionKeyIndex, RewriteDeleteCompaction,
+    TableId,
+    runtime_data_mutation_ops::{apply_file_partition_sets, parse_file_partition_set},
+    runtime_file_stats_payload::{FILE_COLUMN_STATS, parse_file_column_stats},
     runtime_protocol::RuntimeCatalogBackend,
-    runtime_snapshot_range::ProposedCommitSnapshot,
-    runtime_tabular_payload::{TabularPayload, parse_u32_field, parse_u64_field},
-    snapshot_by_ducklake_sequence,
+    runtime_tabular_payload::{
+        TabularPayload, optional_u64_field, parse_u32_field, parse_u64_field,
+    },
+};
+#[cfg(feature = "foundationdb")]
+use crate::{
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest, FdbCommitUnit},
+    fdb_compaction::{plan_merge_adjacent_compactions, plan_rewrite_delete_compactions},
+    fdb_data_mutations::stage_data_mutation,
 };
 
 const MERGE_ADJACENT_FILES: &str = "MergeAdjacentFiles";
@@ -18,72 +26,7 @@ pub(crate) fn merge_adjacent_files(
     catalog: CatalogId,
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
-    let parsed = compaction_payload_values(MERGE_ADJACENT_FILES, payload)?;
-    let source_count = parsed.source_files.len();
-    let new_file_count = parsed.new_files.len();
-    {
-        merge_foundationdb_adjacent_files_from_payload(catalog, parsed)?;
-    }
-    invalidate_compaction_read_context(catalog);
-    Ok(format!(
-        "compacted_source_file_count={source_count}\ncompacted_new_file_count={new_file_count}\n"
-    )
-    .into_bytes())
-}
-
-pub(crate) fn commit_compaction_intent(
-    _backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    operation: &str,
-    payload: &[u8],
-    read_snapshot: Option<DuckLakeSnapshotId>,
-    proposed_commit_snapshot: ProposedCommitSnapshot,
-    commit_metadata: SnapshotCommitMetadata,
-) -> CatalogResult<Vec<u8>> {
-    match operation {
-        MERGE_ADJACENT_FILES => {
-            let parsed = compaction_payload_values(MERGE_ADJACENT_FILES, payload)?;
-            let source_count = parsed.source_files.len();
-            let new_file_count = parsed.new_files.len();
-            {
-                merge_foundationdb_adjacent_files_from_payload_at(
-                    catalog,
-                    parsed,
-                    read_snapshot,
-                    Some(proposed_commit_snapshot),
-                    commit_metadata,
-                )?;
-            }
-            invalidate_compaction_read_context(catalog);
-            Ok(format!(
-                "compacted_source_file_count={source_count}\ncompacted_new_file_count={new_file_count}\n"
-            )
-            .into_bytes())
-        }
-        REWRITE_DELETE_FILES => {
-            let parsed = compaction_payload_values(REWRITE_DELETE_FILES, payload)?;
-            let source_count = parsed.source_files.len();
-            let new_file_count = parsed.new_files.len();
-            let operation = RewriteDeleteOperation::from_payload(parsed)?;
-            {
-                rewrite_foundationdb_delete_files_at(
-                    catalog,
-                    operation.compactions,
-                    read_snapshot,
-                    Some(proposed_commit_snapshot),
-                    commit_metadata,
-                )?;
-            }
-            invalidate_compaction_read_context(catalog);
-            Ok(format!(
-                "rewritten_source_file_count={source_count}\nrewritten_new_file_count={new_file_count}\n"
-            )
-            .into_bytes())
-        }
-        _ => Err(crate::CatalogError::InvalidMutation(format!(
-            "CommitAttempt does not support compaction operation {operation}"
-        ))),
-    }
+    commit_compaction(catalog, MERGE_ADJACENT_FILES, payload)
 }
 
 pub(crate) fn rewrite_delete_files(
@@ -91,160 +34,121 @@ pub(crate) fn rewrite_delete_files(
     catalog: CatalogId,
     payload: &[u8],
 ) -> CatalogResult<Vec<u8>> {
-    let parsed = compaction_payload_values(REWRITE_DELETE_FILES, payload)?;
+    commit_compaction(catalog, REWRITE_DELETE_FILES, payload)
+}
+
+#[cfg(feature = "foundationdb")]
+fn commit_compaction(
+    catalog: CatalogId,
+    operation: &'static str,
+    payload: &[u8],
+) -> CatalogResult<Vec<u8>> {
+    let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
+    let request = FdbCommitRequest::standalone(catalog, None);
+    match kv.commit_unit(&request, |unit| {
+        stage_compaction(unit, operation, payload, None)
+    })? {
+        FdbCommitOutcome::Committed { staged, .. } | FdbCommitOutcome::Unchanged(staged) => {
+            Ok(staged)
+        }
+        FdbCommitOutcome::AlreadyCommitted(receipt) => Ok(receipt.response),
+    }
+}
+
+#[cfg(not(feature = "foundationdb"))]
+fn commit_compaction(
+    _catalog: CatalogId,
+    operation: &'static str,
+    payload: &[u8],
+) -> CatalogResult<Vec<u8>> {
+    compaction_payload_values(operation, payload)?;
+    Err(crate::CatalogError::Backend(
+        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
+    ))
+}
+
+/// Stages one compaction payload and returns its response text.
+/// `read_snapshot` is the snapshot that the caller read the sources from.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn stage_compaction(
+    unit: &FdbCommitUnit,
+    operation: &'static str,
+    payload: &[u8],
+    read_snapshot: Option<DuckLakeSnapshotId>,
+) -> CatalogResult<Vec<u8>> {
+    let parsed = compaction_payload_values(operation, payload)?;
     let source_count = parsed.source_files.len();
     let new_file_count = parsed.new_files.len();
-    let operation = RewriteDeleteOperation::from_payload(parsed)?;
-    {
-        rewrite_foundationdb_delete_files(catalog, operation.compactions)?;
-    }
-    invalidate_compaction_read_context(catalog);
-    Ok(format!(
-        "rewritten_source_file_count={source_count}\nrewritten_new_file_count={new_file_count}\n"
-    )
-    .into_bytes())
-}
-
-fn invalidate_compaction_read_context(catalog: CatalogId) {
-    crate::store::invalidate_runtime_read_context(catalog);
-}
-
-#[cfg(feature = "foundationdb")]
-fn merge_foundationdb_adjacent_files_from_payload(
-    catalog: CatalogId,
-    parsed: CompactionPayload,
-) -> CatalogResult<()> {
-    merge_foundationdb_adjacent_files_from_payload_at(
-        catalog,
-        parsed,
-        None,
-        None,
-        SnapshotCommitMetadata::default(),
-    )
-}
-
-#[cfg(feature = "foundationdb")]
-fn merge_foundationdb_adjacent_files_from_payload_at(
-    catalog: CatalogId,
-    parsed: CompactionPayload,
-    read_snapshot: Option<DuckLakeSnapshotId>,
-    proposed_commit_snapshot: Option<ProposedCommitSnapshot>,
-    commit_metadata: SnapshotCommitMetadata,
-) -> CatalogResult<()> {
-    let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
-    let mut compactions = Vec::new();
-    for mut intent in merge_adjacent_compactions_from_payload(parsed)? {
-        resolve_compaction_file_visibility(
-            &kv,
-            catalog,
-            &mut intent.compaction,
-            &intent.file_visibility,
-        )?;
-        compactions.push(intent.compaction);
-    }
-    let conflict_window = compaction_conflict_window(&kv, catalog, read_snapshot)?;
-    kv.commit_merge_adjacent_data_files_batch_versionstamped(
-        catalog,
-        conflict_window,
-        proposed_commit_snapshot.map(ProposedCommitSnapshot::commit_attempt_id),
-        commit_metadata,
-        compactions,
-    )
-}
-
-#[cfg(not(feature = "foundationdb"))]
-fn merge_foundationdb_adjacent_files_from_payload(
-    _catalog: CatalogId,
-    _parsed: CompactionPayload,
-) -> CatalogResult<()> {
-    Err(crate::CatalogError::Backend(
-        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
-    ))
-}
-
-#[cfg(not(feature = "foundationdb"))]
-fn merge_foundationdb_adjacent_files_from_payload_at(
-    _catalog: CatalogId,
-    _parsed: CompactionPayload,
-    _read_snapshot: Option<DuckLakeSnapshotId>,
-    _proposed_commit_snapshot: Option<ProposedCommitSnapshot>,
-    _commit_metadata: SnapshotCommitMetadata,
-) -> CatalogResult<()> {
-    Err(crate::CatalogError::Backend(
-        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
-    ))
-}
-
-#[cfg(feature = "foundationdb")]
-fn rewrite_foundationdb_delete_files(
-    catalog: CatalogId,
-    compactions: Vec<RewriteDeleteCompaction>,
-) -> CatalogResult<()> {
-    rewrite_foundationdb_delete_files_at(
-        catalog,
-        compactions,
-        None,
-        None,
-        SnapshotCommitMetadata::default(),
-    )
-}
-
-#[cfg(feature = "foundationdb")]
-fn rewrite_foundationdb_delete_files_at(
-    catalog: CatalogId,
-    compactions: Vec<RewriteDeleteCompaction>,
-    read_snapshot: Option<DuckLakeSnapshotId>,
-    proposed_commit_snapshot: Option<ProposedCommitSnapshot>,
-    commit_metadata: SnapshotCommitMetadata,
-) -> CatalogResult<()> {
-    let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
-    let conflict_window = compaction_conflict_window(&kv, catalog, read_snapshot)?;
-    kv.commit_rewrite_delete_data_files_batch_versionstamped(
-        catalog,
-        conflict_window,
-        proposed_commit_snapshot.map(ProposedCommitSnapshot::commit_attempt_id),
-        commit_metadata,
-        compactions,
-    )
-}
-
-#[cfg(feature = "foundationdb")]
-fn compaction_conflict_window(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    read_snapshot: Option<DuckLakeSnapshotId>,
-) -> CatalogResult<Option<(crate::CatalogOrderId, crate::CatalogOrderId)>> {
-    let Some(read_snapshot) = read_snapshot else {
-        return Ok(None);
+    let base_order = read_snapshot
+        .map(|read_snapshot| {
+            crate::snapshot_by_raw_sequence(
+                &unit.kv,
+                unit.catalog,
+                crate::RawSnapshotSequence(read_snapshot.0),
+            )?
+            .map(|snapshot| snapshot.order)
+            .ok_or(crate::CatalogError::NotFound("read snapshot"))
+        })
+        .transpose()?;
+    let (plan, verb) = match operation {
+        MERGE_ADJACENT_FILES => {
+            let mut compactions = Vec::new();
+            for mut intent in merge_adjacent_compactions_from_payload(parsed)? {
+                resolve_compaction_file_visibility(
+                    &unit.kv,
+                    unit.catalog,
+                    &mut intent.compaction,
+                    &intent.file_visibility,
+                )?;
+                compactions.push(intent.compaction);
+            }
+            (
+                plan_merge_adjacent_compactions(unit, base_order, compactions)?,
+                "compacted",
+            )
+        }
+        REWRITE_DELETE_FILES => {
+            let rewrite = RewriteDeleteOperation::from_payload(parsed)?;
+            (
+                plan_rewrite_delete_compactions(unit, base_order, rewrite.compactions)?,
+                "rewritten",
+            )
+        }
+        _ => {
+            return Err(crate::CatalogError::InvalidMutation(format!(
+                "CommitAttempt does not support compaction operation {operation}"
+            )));
+        }
     };
-    let base = crate::snapshot_by_public_sequence(kv, catalog, read_snapshot)?
-        .ok_or(crate::CatalogError::NotFound("read snapshot"))?;
-    let through = crate::latest_snapshot(kv, catalog)?
-        .ok_or(crate::CatalogError::NotFound("catalog snapshot"))?;
-    Ok(Some((base.order, through.order)))
+    stage_data_mutation(unit, plan)?;
+    Ok(
+        format!(
+            "{verb}_source_file_count={source_count}\n{verb}_new_file_count={new_file_count}\n"
+        )
+        .into_bytes(),
+    )
 }
 
-#[cfg(not(feature = "foundationdb"))]
-fn rewrite_foundationdb_delete_files(
-    _catalog: CatalogId,
-    _compactions: Vec<RewriteDeleteCompaction>,
-) -> CatalogResult<()> {
-    Err(crate::CatalogError::Backend(
-        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
-    ))
-}
-
-#[cfg(not(feature = "foundationdb"))]
-fn rewrite_foundationdb_delete_files_at(
-    _catalog: CatalogId,
-    _compactions: Vec<RewriteDeleteCompaction>,
-    _read_snapshot: Option<DuckLakeSnapshotId>,
-    _proposed_commit_snapshot: Option<ProposedCommitSnapshot>,
-    _commit_metadata: SnapshotCommitMetadata,
-) -> CatalogResult<()> {
-    Err(crate::CatalogError::Backend(
-        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
-    ))
+/// The files that a compaction payload replaces.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn compaction_sources(
+    operation: &'static str,
+    payload: &[u8],
+) -> CatalogResult<Vec<(TableId, DataFileId)>> {
+    let mut sources = Vec::new();
+    for row in TabularPayload::new(operation, payload)? {
+        if let ["source_file", table_id, data_file_id] = row?.fields().as_slice() {
+            sources.push((
+                TableId(parse_u64_field(operation, table_id, "source table id")?),
+                DataFileId(parse_u64_field(
+                    operation,
+                    data_file_id,
+                    "source data file id",
+                )?),
+            ));
+        }
+    }
+    Ok(sources)
 }
 
 struct MergeAdjacentCompactionIntent {
@@ -415,6 +319,7 @@ fn compaction_payload_values(
 ) -> CatalogResult<CompactionPayload> {
     let mut source_files = Vec::new();
     let mut new_files = Vec::new();
+    let mut partition_sets = Vec::new();
     let mut partition_values = Vec::new();
     let mut file_column_stats = Vec::new();
     let mut file_visibility = Vec::new();
@@ -434,54 +339,7 @@ fn compaction_payload_values(
                     data_file_id,
                 });
             }
-            [
-                "file",
-                id,
-                table_id,
-                path,
-                row_count,
-                file_size_bytes,
-                row_id_start,
-            ] => {
-                new_files.push(compaction_file_row(
-                    operation,
-                    CompactionFileInput {
-                        id,
-                        table_id,
-                        path,
-                        row_count,
-                        file_size_bytes,
-                        row_id_start,
-                        mapping_id: None,
-                        encryption_key: None,
-                    },
-                )?);
-            }
-            [
-                "file",
-                id,
-                table_id,
-                path,
-                row_count,
-                file_size_bytes,
-                row_id_start,
-                mapping_id,
-            ] => {
-                new_files.push(compaction_file_row(
-                    operation,
-                    CompactionFileInput {
-                        id,
-                        table_id,
-                        path,
-                        row_count,
-                        file_size_bytes,
-                        row_id_start,
-                        mapping_id: Some(mapping_id),
-                        encryption_key: None,
-                    },
-                )?);
-            }
-            fields @ ["file", ..] if matches!(fields.len(), 10 | 11) => {
+            fields @ ["file", ..] if fields.len() == 12 => {
                 let id = fields[1];
                 let table_id = fields[2];
                 let path = fields[3];
@@ -491,7 +349,8 @@ fn compaction_payload_values(
                 let mapping_id = fields[7];
                 let begin_snapshot = fields[8];
                 let max_partial_snapshot = fields[9];
-                let encryption_key = fields.get(10).copied();
+                let encryption_key = fields[10];
+                let footer_size = fields[11];
                 let data_file_id = DataFileId(parse_u64_field(operation, id, "data file id")?);
                 new_files.push(compaction_file_row(
                     operation,
@@ -502,8 +361,9 @@ fn compaction_payload_values(
                         row_count,
                         file_size_bytes,
                         row_id_start,
-                        mapping_id: Some(mapping_id),
+                        mapping_id,
                         encryption_key,
+                        footer_size,
                     },
                 )?);
                 if !begin_snapshot.is_empty() || !max_partial_snapshot.is_empty() {
@@ -522,6 +382,12 @@ fn compaction_payload_values(
                         .map(DuckLakeSnapshotId),
                     });
                 }
+            }
+            ["file_partition_set", data_file_id, table_id, partition_id] => {
+                partition_sets.push(parse_file_partition_set(
+                    operation,
+                    [data_file_id, table_id, partition_id],
+                )?);
             }
             [
                 "file_partition",
@@ -545,49 +411,13 @@ fn compaction_payload_values(
                     (*partition_value).to_owned(),
                 ));
             }
-            [
-                "file_column_stats",
-                data_file_id,
-                table_id,
-                column_id,
-                value_count,
-                null_count,
-                min_value,
-                max_value,
-                extra_stats,
-            ] => {
-                file_column_stats.push(
-                    FileColumnStatsRow::new(
-                        DataFileId(parse_u64_field(
-                            operation,
-                            data_file_id,
-                            "file column stats data file id",
-                        )?),
-                        TableId(parse_u64_field(
-                            operation,
-                            table_id,
-                            "file column stats table id",
-                        )?),
-                        ColumnId(parse_u64_field(
-                            operation,
-                            column_id,
-                            "file column stats column id",
-                        )?),
-                        parse_u64_field(operation, null_count, "file column stats null count")?,
-                        optional_string_field(min_value),
-                        optional_string_field(max_value),
-                    )
-                    .with_extra_stats(optional_string_field(extra_stats))
-                    .with_value_count(optional_u64_field(
-                        operation,
-                        value_count,
-                        "file column stats value count",
-                    )?),
-                );
+            [FILE_COLUMN_STATS, stats @ ..] if let Ok(stats) = stats.try_into() => {
+                file_column_stats.push(parse_file_column_stats(operation, stats)?);
             }
             _ => return Err(row.invalid()),
         }
     }
+    apply_file_partition_sets(&mut new_files, &partition_sets)?;
     Ok(CompactionPayload {
         source_files,
         new_files,
@@ -692,11 +522,9 @@ fn compaction_visibility_order(
     if let Some(order) = snapshot_orders.get(&snapshot_id) {
         return Ok(*order);
     }
-    if let Some(snapshot) = crate::snapshot_by_public_sequence(kv, catalog, snapshot_id)? {
-        snapshot_orders.insert(snapshot_id, snapshot.order);
-        return Ok(snapshot.order);
-    }
-    if let Some(snapshot) = snapshot_by_ducklake_sequence(kv, catalog, snapshot_id)? {
+    if let Some(snapshot) =
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(snapshot_id.0))?
+    {
         snapshot_orders.insert(snapshot_id, snapshot.order);
         return Ok(snapshot.order);
     }
@@ -706,25 +534,6 @@ fn compaction_visibility_order(
     )))
 }
 
-fn optional_u64_field(
-    operation: &'static str,
-    value: &str,
-    field: &str,
-) -> CatalogResult<Option<u64>> {
-    if value.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(parse_u64_field(operation, value, field)?))
-}
-
-fn optional_string_field(value: &str) -> Option<String> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_owned())
-    }
-}
-
 struct CompactionFileInput<'a> {
     id: &'a str,
     table_id: &'a str,
@@ -732,8 +541,9 @@ struct CompactionFileInput<'a> {
     row_count: &'a str,
     file_size_bytes: &'a str,
     row_id_start: &'a str,
-    mapping_id: Option<&'a str>,
-    encryption_key: Option<&'a str>,
+    mapping_id: &'a str,
+    encryption_key: &'a str,
+    footer_size: &'a str,
 }
 
 fn compaction_file_row(
@@ -755,12 +565,9 @@ fn compaction_file_row(
             "row id start",
         )?);
     }
-    if let Some(mapping_id) = input.mapping_id
-        && !mapping_id.is_empty()
-    {
-        row.mapping_id = Some(parse_u64_field(operation, mapping_id, "mapping id")?);
-    }
-    row.encryption_key = input.encryption_key.unwrap_or_default().to_owned();
+    row.mapping_id = optional_u64_field(operation, input.mapping_id, "mapping id")?;
+    row.footer_size = optional_u64_field(operation, input.footer_size, "footer size")?;
+    row.encryption_key = input.encryption_key.to_owned();
     Ok(row)
 }
 

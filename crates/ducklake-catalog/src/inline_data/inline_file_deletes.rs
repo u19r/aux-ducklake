@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::runtime_metrics::record_runtime_method_elapsed;
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, DataFileId,
-    InlineTableFlush, KvBatch, MutableCatalogKv, OrderedCatalogKv, RangeDirection, TableId,
-    ValidityWindow,
+    InlineTableFlush, KvBatch, MutableCatalogKv, OrderedCatalogKv, RangeDirection, RangeItem,
+    TableId, ValidityWindow,
     conflict_watermarks::stage_max_file_id_watermark,
+    inline_change_feed::{decode_deletion_runs, inline_row_deletion_entries},
     keys::{
         KeyFamily, family_prefix, inline_file_deletion_file_prefix, inline_file_deletion_key,
         inline_file_deletion_table_prefix,
@@ -38,10 +39,6 @@ pub struct InlineFileDeletionRow {
 }
 
 impl InlineFileDeletionRow {
-    const VERSION: u8 = 2;
-    #[cfg(feature = "foundationdb")]
-    pub(crate) const END_ORDER_BYTES_OFFSET: usize = 1 + 8 + 8 + 8 + STORED_ORDER_LEN + 1 + 1;
-
     #[must_use]
     pub const fn new(
         table_id: TableId,
@@ -56,95 +53,171 @@ impl InlineFileDeletionRow {
             validity: ValidityWindow::new(begin_order, None),
         }
     }
+}
 
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 8 + 8 + 8 + STORED_ORDER_LEN + 1 + STORED_ORDER_LEN);
-        out.push(Self::VERSION);
-        out.extend_from_slice(&self.table_id.0.to_be_bytes());
-        out.extend_from_slice(&self.data_file_id.0.to_be_bytes());
-        out.extend_from_slice(&self.row_id.to_be_bytes());
-        encode_stored_order(&mut out, self.validity.begin_order);
-        match self.validity.end_order {
-            Some(order) => {
-                out.push(1);
-                encode_stored_order(&mut out, order);
-            }
-            None => {
-                out.push(0);
-                encode_stored_order(&mut out, CatalogOrderId::uuid_v7(0));
-            }
+/// The stored form of rows that one commit deleted from a data file. They end
+/// together, so runs of row ids share one key and one validity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineFileDeletionEntry {
+    pub(crate) table_id: TableId,
+    pub(crate) data_file_id: DataFileId,
+    pub(crate) validity: ValidityWindow,
+    first_row_id: u64,
+    runs: Vec<u8>,
+}
+
+impl InlineFileDeletionEntry {
+    const VERSION: u8 = 3;
+    const HEADER_LEN: usize = 1 + STORED_ORDER_LEN + 1 + STORED_ORDER_LEN;
+    #[cfg(feature = "foundationdb")]
+    pub(crate) const END_ORDER_BYTES_OFFSET: usize = 1 + STORED_ORDER_LEN + 1 + 1;
+
+    /// Packs rows. The same rows of a commit always give the same entries.
+    pub(crate) fn from_rows(rows: &[InlineFileDeletionRow]) -> Vec<Self> {
+        let mut grouped = BTreeMap::<_, BTreeSet<u64>>::new();
+        for row in rows {
+            let ValidityWindow {
+                begin_order,
+                end_order,
+            } = row.validity;
+            grouped
+                .entry((row.table_id, row.data_file_id, begin_order, end_order))
+                .or_default()
+                .insert(row.row_id);
         }
+        grouped
+            .into_iter()
+            .flat_map(
+                |((table_id, data_file_id, begin_order, end_order), row_ids)| {
+                    inline_row_deletion_entries(&row_ids).into_iter().map(
+                        move |(first_row_id, runs)| Self {
+                            table_id,
+                            data_file_id,
+                            validity: ValidityWindow::new(begin_order, end_order),
+                            first_row_id,
+                            runs,
+                        },
+                    )
+                },
+            )
+            .collect()
+    }
+
+    pub(crate) fn key(&self, catalog: CatalogId) -> Vec<u8> {
+        inline_file_deletion_key(
+            catalog,
+            self.table_id,
+            self.data_file_id,
+            self.validity.begin_order,
+            self.first_row_id,
+        )
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + self.runs.len());
+        out.push(Self::VERSION);
+        encode_stored_order(&mut out, self.validity.begin_order);
+        out.push(u8::from(self.validity.end_order.is_some()));
+        encode_stored_order(
+            &mut out,
+            self.validity
+                .end_order
+                .unwrap_or_else(|| CatalogOrderId::uuid_v7(0)),
+        );
+        out.extend_from_slice(&self.runs);
         out
     }
 
-    pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
-        let version = match bytes.first().copied() {
-            Some(1..=Self::VERSION) => bytes[0],
-            Some(other) => {
-                return Err(CatalogError::Decode(format!(
-                    "unsupported inline file deletion row version {other}"
-                )));
-            }
-            None => {
-                return Err(CatalogError::Decode(
-                    "inline file deletion row is too short: 0 bytes".to_owned(),
-                ));
-            }
-        };
-        let end_order_len = if version >= 2 { STORED_ORDER_LEN } else { 0 };
-        let expected_len = 1 + 8 + 8 + 8 + STORED_ORDER_LEN + 1 + end_order_len;
-        if bytes.len() != expected_len {
-            return Err(CatalogError::Decode(format!(
-                "inline file deletion row must be {expected_len} bytes, got {}",
-                bytes.len()
-            )));
+    pub(crate) fn decode(catalog: CatalogId, item: &RangeItem) -> CatalogResult<Self> {
+        let invalid =
+            |reason: &str| CatalogError::Decode(format!("inline file deletion entry {reason}"));
+        let (header, runs) = item
+            .value
+            .split_first_chunk::<{ Self::HEADER_LEN }>()
+            .ok_or_else(|| invalid("is truncated"))?;
+        if header[0] != Self::VERSION {
+            return Err(invalid(&format!("has unsupported version {}", header[0])));
         }
-        let table_start = 1;
-        let file_start = table_start + 8;
-        let row_start = file_start + 8;
-        let begin_start = row_start + 8;
-        let end_flag = begin_start + STORED_ORDER_LEN;
-        let end_order_start = end_flag + 1;
-        let end_order = match bytes[end_flag] {
+        let (begin, end) = header[1..].split_at(STORED_ORDER_LEN);
+        let end_order = match end[0] {
             0 => None,
-            1 if version >= 2 => Some(decode_stored_order(
-                &bytes[end_order_start..end_order_start + STORED_ORDER_LEN],
-                "inline deletion end order",
-            )?),
-            1 => {
-                return Err(CatalogError::Decode(
-                    "inline file deletion v1 cannot carry end order".to_owned(),
-                ));
-            }
-            other => {
-                return Err(CatalogError::Decode(format!(
-                    "unsupported inline file deletion end-order flag {other}"
-                )));
-            }
+            1 => Some(decode_stored_order(&end[1..], "inline deletion end order")?),
+            flag => return Err(invalid(&format!("has unsupported end flag {flag}"))),
         };
+        let begin_order = decode_stored_order(begin, "inline deletion begin order")?;
+        let (table_id, data_file_id, begin_order, first_row_id) =
+            decode_entry_key(catalog, &item.key, begin_order)
+                .ok_or_else(|| invalid("has an invalid key"))?;
         Ok(Self {
-            table_id: TableId(u64::from_be_bytes(
-                bytes[table_start..file_start]
-                    .try_into()
-                    .map_err(|_| CatalogError::Decode("inline table id is truncated".to_owned()))?,
-            )),
-            data_file_id: DataFileId(u64::from_be_bytes(
-                bytes[file_start..row_start].try_into().map_err(|_| {
-                    CatalogError::Decode("inline data file id is truncated".to_owned())
-                })?,
-            )),
-            row_id: u64::from_be_bytes(
-                bytes[row_start..begin_start]
-                    .try_into()
-                    .map_err(|_| CatalogError::Decode("inline row id is truncated".to_owned()))?,
-            ),
-            validity: ValidityWindow::new(
-                decode_stored_order(&bytes[begin_start..end_flag], "inline deletion begin order")?,
-                end_order,
-            ),
+            table_id,
+            data_file_id,
+            validity: ValidityWindow::new(begin_order, end_order),
+            first_row_id,
+            runs: runs.to_vec(),
         })
     }
+
+    pub(crate) fn rows(&self) -> CatalogResult<impl Iterator<Item = InlineFileDeletionRow>> {
+        let (table_id, data_file_id, validity) = (self.table_id, self.data_file_id, self.validity);
+        Ok(decode_deletion_runs(self.first_row_id, &self.runs)?
+            .into_iter()
+            .flatten()
+            .map(move |row_id| InlineFileDeletionRow {
+                table_id,
+                data_file_id,
+                row_id,
+                validity,
+            }))
+    }
+}
+
+/// The table, file, begin order and first row id of an entry key. The key has
+/// the order that the commit got; the value only tells its kind.
+fn decode_entry_key(
+    catalog: CatalogId,
+    key: &[u8],
+    value_order: CatalogOrderId,
+) -> Option<(TableId, DataFileId, CatalogOrderId, u64)> {
+    let tail =
+        key.strip_prefix(family_prefix(catalog, KeyFamily::InlineFileDeletion).as_slice())?;
+    let (table_id, tail) = tail.split_first_chunk::<8>()?;
+    let (data_file_id, tail) = tail.strip_prefix(b"/")?.split_first_chunk::<8>()?;
+    let (order, tail) = tail
+        .strip_prefix(b"/")?
+        .split_first_chunk::<{ CatalogOrderId::LEN }>()?;
+    let first_row_id = tail.strip_prefix(b"/")?.try_into().ok()?;
+    let kind = if value_order.as_bytes() == *order {
+        value_order.kind()
+    } else {
+        CatalogOrderKind::FdbVersionstamp
+    };
+    Some((
+        TableId(u64::from_be_bytes(*table_id)),
+        DataFileId(u64::from_be_bytes(*data_file_id)),
+        CatalogOrderId::from_bytes(kind, *order),
+        u64::from_be_bytes(first_row_id),
+    ))
+}
+
+/// The deletions under a key prefix, by table, file and row.
+pub(crate) fn scan_inline_file_deletions(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    prefix: &[u8],
+) -> CatalogResult<Vec<InlineFileDeletionRow>> {
+    let mut rows = Vec::new();
+    for item in kv.scan_prefix(prefix, RangeDirection::Forward, usize::MAX)? {
+        rows.extend(InlineFileDeletionEntry::decode(catalog, &item)?.rows()?);
+    }
+    rows.sort_by_key(|row| {
+        (
+            row.table_id,
+            row.data_file_id,
+            row.row_id,
+            row.validity.begin_order,
+        )
+    });
+    Ok(rows)
 }
 
 pub fn commit_inline_file_deletions(
@@ -162,12 +235,11 @@ pub fn commit_inline_file_deletions(
     stage_snapshot(&mut batch, catalog, &snapshot);
     for row in &mut rows {
         row.validity = ValidityWindow::new(order, None);
-        stage_inline_file_deletion(&mut batch, catalog, row);
     }
+    stage_inline_file_deletions(&mut batch, catalog, &rows);
     stage_max_file_id_watermark(kv, &mut batch, catalog, snapshot.sequence.0)?;
     kv.commit(batch)?;
     crate::store::invalidate_runtime_read_context(catalog);
-    crate::runtime_read_context::invalidate_inline_deletion_read_context(catalog);
     Ok(rows)
 }
 
@@ -178,20 +250,6 @@ pub fn list_inline_file_deletions_at(
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<BTreeMap<DataFileId, BTreeSet<u64>>> {
     let started = RuntimeMetricStage::start();
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        let grouped = crate::runtime_read_context::inline_file_deletions_at(
-            kv,
-            catalog,
-            table_id,
-            snapshot_order,
-        )?;
-        record_inline_file_deletes_stage(
-            "method.inline_file_deletes.list_inline_file_deletions_at",
-            started,
-        );
-        return Ok(grouped);
-    }
     let mut grouped = BTreeMap::<DataFileId, BTreeSet<u64>>::new();
     for row in list_inline_file_deletion_rows_for_table_at(kv, catalog, table_id, snapshot_order)? {
         grouped
@@ -232,7 +290,7 @@ pub(crate) fn list_inline_file_deletions_for_data_files_at(
     Ok(grouped)
 }
 
-pub(crate) fn list_inline_file_deletion_rows_for_data_files_at(
+fn list_inline_file_deletion_rows_for_data_files_at(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
@@ -241,19 +299,6 @@ pub(crate) fn list_inline_file_deletion_rows_for_data_files_at(
 ) -> CatalogResult<Vec<InlineFileDeletionRow>> {
     if data_file_ids.is_empty() {
         return Ok(Vec::new());
-    }
-    if crate::store::runtime_read_context_enabled()
-        && data_file_ids.len() > MAX_FILE_SCOPED_INLINE_DELETION_PREFIX_SCANS
-    {
-        return Ok(
-            crate::runtime_read_context::InlineDeletionReadContext::for_table(
-                kv, catalog, table_id,
-            )?
-            .rows_at(snapshot_order)
-            .into_iter()
-            .filter(|row| data_file_ids.contains(&row.data_file_id))
-            .collect(),
-        );
     }
     if data_file_ids.len() > MAX_FILE_SCOPED_INLINE_DELETION_PREFIX_SCANS {
         return Ok(list_inline_file_deletion_rows_for_table_at(
@@ -268,25 +313,13 @@ pub(crate) fn list_inline_file_deletion_rows_for_data_files_at(
     }
     let mut rows = Vec::new();
     for data_file_id in data_file_ids {
-        if crate::store::runtime_read_context_enabled() {
-            rows.extend(
-                crate::runtime_read_context::InlineDeletionReadContext::for_file(
-                    kv,
-                    catalog,
-                    table_id,
-                    *data_file_id,
-                )?
-                .rows_at(snapshot_order),
-            );
-        } else {
-            rows.extend(list_inline_file_deletion_rows_for_data_file_at_uncached(
-                kv,
-                catalog,
-                table_id,
-                *data_file_id,
-                snapshot_order,
-            )?);
-        }
+        rows.extend(list_inline_file_deletion_rows_for_data_file_at_uncached(
+            kv,
+            catalog,
+            table_id,
+            *data_file_id,
+            snapshot_order,
+        )?);
     }
     rows.sort_by_key(|row| (row.data_file_id, row.row_id, row.validity.begin_order));
     Ok(rows)
@@ -298,15 +331,6 @@ pub(crate) fn list_inline_file_deletion_rows_for_table_at(
     table_id: TableId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<InlineFileDeletionRow>> {
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        return Ok(
-            crate::runtime_read_context::InlineDeletionReadContext::for_table(
-                kv, catalog, table_id,
-            )?
-            .rows_at(snapshot_order),
-        );
-    }
     list_inline_file_deletion_rows_for_table_at_uncached(kv, catalog, table_id, snapshot_order)
 }
 
@@ -330,18 +354,11 @@ pub(crate) fn list_all_inline_file_deletion_rows_for_table_uncached(
     table_id: TableId,
 ) -> CatalogResult<Vec<InlineFileDeletionRow>> {
     let started = RuntimeMetricStage::start();
-    let mut result = Vec::new();
-    for item in kv.scan_prefix(
+    let result = scan_inline_file_deletions(
+        kv,
+        catalog,
         &inline_file_deletion_table_prefix(catalog, table_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let mut row = InlineFileDeletionRow::decode(&item.value)?;
-        row.validity.begin_order =
-            inline_file_deletion_begin_order(catalog, &item.key, row.validity.begin_order)?;
-        result.push(row);
-    }
-    result.sort_by_key(|row| (row.data_file_id, row.row_id, row.validity.begin_order));
+    )?;
     record_inline_file_deletes_stage("method.inline_file_deletes.list_rows_for_table_at", started);
     Ok(result)
 }
@@ -353,21 +370,13 @@ pub(crate) fn list_inline_file_deletion_rows_for_data_file_at_uncached(
     data_file_id: DataFileId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<InlineFileDeletionRow>> {
-    let mut result = Vec::new();
-    for item in kv.scan_prefix(
+    let mut rows = scan_inline_file_deletions(
+        kv,
+        catalog,
         &inline_file_deletion_file_prefix(catalog, table_id, data_file_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let mut row = InlineFileDeletionRow::decode(&item.value)?;
-        row.validity.begin_order =
-            inline_file_deletion_begin_order(catalog, &item.key, row.validity.begin_order)?;
-        if row.validity.is_visible_at(snapshot_order) {
-            result.push(row);
-        }
-    }
-    result.sort_by_key(|row| (row.row_id, row.validity.begin_order));
-    Ok(result)
+    )?;
+    rows.retain(|row| row.validity.is_visible_at(snapshot_order));
+    Ok(rows)
 }
 
 pub(crate) fn inline_file_deletion_rows_for_flush(
@@ -402,20 +411,11 @@ pub(crate) fn stage_flush_inline_file_deletions(
     end_order: CatalogOrderId,
 ) -> CatalogResult<usize> {
     let started = RuntimeMetricStage::start();
-    let rows = inline_file_deletion_rows_for_flush(kv, catalog, flush)?;
-    for mut row in rows.iter().cloned() {
+    let mut rows = inline_file_deletion_rows_for_flush(kv, catalog, flush)?;
+    for row in &mut rows {
         row.validity.end_order = Some(end_order);
-        batch.put(
-            inline_file_deletion_key(
-                catalog,
-                row.table_id,
-                row.data_file_id,
-                row.validity.begin_order,
-                row.row_id,
-            ),
-            row.encode(),
-        );
     }
+    stage_inline_file_deletions(batch, catalog, &rows);
     record_inline_file_deletes_stage("method.inline_file_deletes.stage_flush", started);
     Ok(rows.len())
 }
@@ -428,19 +428,12 @@ pub fn list_inline_file_deletions_between(
     end_order: CatalogOrderId,
 ) -> CatalogResult<Vec<InlineFileDeletionRow>> {
     let started = RuntimeMetricStage::start();
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(
+    let mut rows = scan_inline_file_deletions(
+        kv,
+        catalog,
         &inline_file_deletion_table_prefix(catalog, table_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let mut row = InlineFileDeletionRow::decode(&item.value)?;
-        row.validity.begin_order =
-            inline_file_deletion_begin_order(catalog, &item.key, row.validity.begin_order)?;
-        if start_order <= row.validity.begin_order && row.validity.begin_order <= end_order {
-            rows.push(row);
-        }
-    }
+    )?;
+    rows.retain(|row| (start_order..=end_order).contains(&row.validity.begin_order));
     rows.sort_by_key(|row| (row.validity.begin_order, row.data_file_id, row.row_id));
     record_inline_file_deletes_stage("method.inline_file_deletes.list_between", started);
     Ok(rows)
@@ -457,59 +450,24 @@ pub(crate) fn inline_file_deletion_changed_table_ids_at(
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        let row = InlineFileDeletionRow::decode(&item.value)?;
-        let begin_order =
-            inline_file_deletion_begin_order(catalog, &item.key, row.validity.begin_order)?;
-        if begin_order == order {
-            tables.insert(row.table_id);
+        let entry = InlineFileDeletionEntry::decode(catalog, &item)?;
+        if entry.validity.begin_order == order {
+            tables.insert(entry.table_id);
         }
     }
     Ok(tables)
 }
 
-pub(crate) fn inline_file_deletion_begin_order(
-    catalog: CatalogId,
-    key: &[u8],
-    value_order: CatalogOrderId,
-) -> CatalogResult<CatalogOrderId> {
-    let prefix = inline_file_deletion_table_prefix(catalog, TableId(0));
-    let family_and_catalog_len = prefix.len().saturating_sub(8 + 1);
-    let begin_start = family_and_catalog_len
-        .saturating_add(8)
-        .saturating_add(1)
-        .saturating_add(8)
-        .saturating_add(1);
-    let begin_end = begin_start.saturating_add(CatalogOrderId::LEN);
-    if key.len() < begin_end {
-        return Err(CatalogError::Decode(
-            "inline file deletion key is truncated before begin order".to_owned(),
-        ));
-    }
-    let bytes: [u8; CatalogOrderId::LEN] =
-        key[begin_start..begin_end].try_into().map_err(|_| {
-            CatalogError::Decode("inline file deletion begin order is truncated".to_owned())
-        })?;
-    let kind = if value_order.as_bytes() == bytes {
-        value_order.kind()
-    } else {
-        CatalogOrderKind::FdbVersionstamp
-    };
-    Ok(CatalogOrderId::from_bytes(kind, bytes))
-}
-
-pub(crate) fn stage_inline_file_deletion(
+pub(crate) fn stage_inline_file_deletions(
     batch: &mut KvBatch,
     catalog: CatalogId,
-    row: &InlineFileDeletionRow,
+    rows: &[InlineFileDeletionRow],
 ) {
-    batch.put(
-        inline_file_deletion_key(
-            catalog,
-            row.table_id,
-            row.data_file_id,
-            row.validity.begin_order,
-            row.row_id,
-        ),
-        row.encode(),
-    );
+    for entry in InlineFileDeletionEntry::from_rows(rows) {
+        batch.put(entry.key(catalog), entry.encode());
+    }
 }
+
+#[cfg(test)]
+#[path = "inline_file_deletes_tests.rs"]
+mod inline_file_deletes_tests;

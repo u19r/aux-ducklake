@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
     CatalogError, CatalogResult, ValidityWindow,
     ids::{CatalogOrderId, SchemaId, TableId},
@@ -14,6 +16,8 @@ pub struct ViewRow {
     pub sql: String,
     pub column_aliases: Vec<String>,
     pub comment: Option<String>,
+    /// Comments by column name, in name order.
+    pub column_comments: BTreeMap<String, String>,
     pub validity: ValidityWindow,
 }
 
@@ -46,7 +50,7 @@ impl ViewDefinition {
 }
 
 impl ViewRow {
-    const VERSION: u8 = 1;
+    const VERSION: u8 = 2;
     #[cfg(feature = "foundationdb")]
     pub(crate) const BEGIN_ORDER_BYTES_OFFSET: usize = 1 + 8 + 8 + 1;
     #[cfg(feature = "foundationdb")]
@@ -69,6 +73,7 @@ impl ViewRow {
             sql: definition.sql,
             column_aliases: definition.column_aliases,
             comment: None,
+            column_comments: BTreeMap::new(),
             validity: ValidityWindow::new(begin_order, None),
         }
     }
@@ -104,6 +109,11 @@ impl ViewRow {
         out.extend_from_slice(&(self.column_aliases.len() as u32).to_be_bytes());
         for alias in &self.column_aliases {
             encode_string(&mut out, alias);
+        }
+        out.extend_from_slice(&(self.column_comments.len() as u32).to_be_bytes());
+        for (column, comment) in &self.column_comments {
+            encode_string(&mut out, column);
+            encode_string(&mut out, comment);
         }
         out
     }
@@ -168,6 +178,13 @@ impl ViewRow {
         for _ in 0..alias_count {
             column_aliases.push(decode_string(bytes, &mut offset, "view alias")?);
         }
+        let column_comment_count = decode_u32(bytes, &mut offset, "view column comment count")?;
+        let mut column_comments = BTreeMap::new();
+        for _ in 0..column_comment_count {
+            let column = decode_string(bytes, &mut offset, "view column name")?;
+            let comment = decode_string(bytes, &mut offset, "view column comment")?;
+            column_comments.insert(column, comment);
+        }
         Ok(Self {
             view_id,
             schema_id,
@@ -177,6 +194,7 @@ impl ViewRow {
             sql,
             column_aliases,
             comment,
+            column_comments,
             validity: ValidityWindow::new(begin_order, end_order),
         })
     }

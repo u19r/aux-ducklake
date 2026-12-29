@@ -5,8 +5,7 @@ use std::{
 };
 
 use crate::{
-    CatalogError, CatalogResult, RawSnapshotSequence, SnapshotCommitMetadata, TableColumnRow,
-    TableId, TableRow,
+    CatalogError, CatalogResult, RawSnapshotSequence, SnapshotCommitMetadata, TableId, TableRow,
     runtime_commit_attempt_ops::*,
     runtime_snapshot_range::ProposedCommitSnapshot,
     runtime_tabular_payload::{TabularPayload, parse_u64_field},
@@ -112,12 +111,6 @@ pub(super) fn push_commit_metadata_rows(
     Ok(())
 }
 
-pub(super) fn include_read_snapshot_for_storage_intents(
-    intent: &RuntimeCommitAttemptIntent,
-) -> bool {
-    intent.metadata_intents.is_empty()
-}
-
 pub(super) fn remap_inline_payload<'a>(
     operation: RuntimeInlineOperation,
     payload: &'a [u8],
@@ -138,6 +131,93 @@ pub(super) fn remap_inline_payload<'a>(
             Ok(())
         }
         _ => Ok(()),
+    })
+}
+
+#[cfg(feature = "foundationdb")]
+pub(super) fn remap_column_mapping_payload<'a>(
+    payload: &'a [u8],
+    table_id_remaps: &BTreeMap<TableId, TableId>,
+) -> CatalogResult<Cow<'a, [u8]>> {
+    remap_tabular_payload(payload, table_id_remaps, |fields, remaps| {
+        if fields.len() == 4 && fields[0] == "mapping" {
+            remap_table_id_field(fields, 2, remaps)?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "foundationdb")]
+fn remap_reserved_id_payload<'a>(
+    payload: &'a [u8],
+    table_id_remaps: &BTreeMap<TableId, TableId>,
+) -> CatalogResult<Cow<'a, [u8]>> {
+    remap_tabular_payload(payload, table_id_remaps, |fields, remaps| {
+        if fields[0] != "reserved_catalog_id" {
+            remap_table_id_field(fields, 1, remaps)?;
+        }
+        Ok(())
+    })
+}
+
+/// Ids that a transaction gave out. Its data files can refer to them even when
+/// the committed tables do not.
+#[cfg(feature = "foundationdb")]
+#[derive(Default)]
+pub(crate) struct ReservedIds {
+    pub(crate) columns: Vec<(TableId, crate::ColumnId)>,
+    /// The partition specs that a repartitioned table had in the transaction.
+    pub(crate) partition_specs: BTreeSet<(TableId, u64)>,
+    pub(crate) catalog_ids: Vec<u64>,
+}
+
+#[cfg(feature = "foundationdb")]
+impl ReservedIds {
+    pub(super) fn parse(
+        payload: &[u8],
+        table_id_remaps: &BTreeMap<TableId, TableId>,
+    ) -> CatalogResult<Self> {
+        let payload = remap_reserved_id_payload(payload, table_id_remaps)?;
+        let mut reserved = Self::default();
+        for row in TabularPayload::new(COMMIT_ATTEMPT, &payload)? {
+            let row = row?;
+            match row.fields().as_slice() {
+                ["reserved_column", table_id, column_id] => reserved.columns.push((
+                    TableId(parse_u64_field(COMMIT_ATTEMPT, table_id, "table id")?),
+                    crate::ColumnId(parse_u64_field(COMMIT_ATTEMPT, column_id, "column id")?),
+                )),
+                ["partition_spec", table_id, partition_id] => {
+                    let partition_id =
+                        parse_u64_field(COMMIT_ATTEMPT, partition_id, "partition id")?;
+                    reserved.catalog_ids.push(partition_id);
+                    reserved.partition_specs.insert((
+                        TableId(parse_u64_field(COMMIT_ATTEMPT, table_id, "table id")?),
+                        partition_id,
+                    ));
+                }
+                ["reserved_catalog_id", id] => {
+                    reserved
+                        .catalog_ids
+                        .push(parse_u64_field(COMMIT_ATTEMPT, id, "catalog id")?)
+                }
+                _ => return Err(row.invalid()),
+            }
+        }
+        Ok(reserved)
+    }
+}
+
+#[cfg(feature = "foundationdb")]
+pub(super) fn remap_config_option_payload<'a>(
+    payload: &'a [u8],
+    table_id_remaps: &BTreeMap<TableId, TableId>,
+) -> CatalogResult<Cow<'a, [u8]>> {
+    remap_tabular_payload(payload, table_id_remaps, |fields, remaps| {
+        let scope_id_index = fields.len().saturating_sub(1);
+        if scope_id_index >= 3 && fields[scope_id_index - 1] == "table" {
+            remap_table_id_field(fields, scope_id_index, remaps)?;
+        }
+        Ok(())
     })
 }
 
@@ -163,7 +243,8 @@ pub(super) fn remap_compaction_payload<'a>(
         }
         RuntimeCompactionOperation::MergeAdjacentFiles
         | RuntimeCompactionOperation::RewriteDeleteFiles
-            if fields.len() >= 3 && fields[0] == "file_partition" =>
+            if fields.len() >= 3
+                && matches!(fields[0].as_ref(), "file_partition" | "file_partition_set") =>
         {
             remap_table_id_field(fields, 2, remaps)?;
             Ok(())
@@ -288,36 +369,6 @@ pub(super) fn commit_attempt_sequence(
     commit_snapshot_u64(snapshot).map(RawSnapshotSequence)
 }
 
-pub(super) fn same_column_identity(existing: &TableColumnRow, proposed: &TableColumnRow) -> bool {
-    existing.column_id == proposed.column_id
-        && existing.name.eq_ignore_ascii_case(&proposed.name)
-        && same_column_shape_except_name(existing, proposed)
-}
-
-pub(super) fn same_column_shape_except_name(
-    existing: &TableColumnRow,
-    proposed: &TableColumnRow,
-) -> bool {
-    existing.column_id == proposed.column_id
-        && existing.column_type == proposed.column_type
-        && existing.nulls_allowed == proposed.nulls_allowed
-        && existing.parent_id == proposed.parent_id
-}
-
-pub(super) fn reject_column_shape_change(
-    existing: &TableColumnRow,
-    proposed: &TableColumnRow,
-    table_id: TableId,
-) -> CatalogResult<()> {
-    if same_column_shape_except_name(existing, proposed) {
-        return Ok(());
-    }
-    Err(CatalogError::InvalidMutation(format!(
-        "column {} shape changed unexpectedly on table {}",
-        proposed.column_id.0, table_id.0
-    )))
-}
-
 pub(super) fn reject_duplicate_column_names(
     table: &TableRow,
     table_id: TableId,
@@ -333,10 +384,4 @@ pub(super) fn reject_duplicate_column_names(
         }
     }
     Ok(())
-}
-
-pub(super) fn apply_column_default(existing: &mut TableColumnRow, proposed: &TableColumnRow) {
-    existing.initial_default = proposed.initial_default.clone();
-    existing.default_value = proposed.default_value.clone();
-    existing.default_value_type = proposed.default_value_type.clone();
 }

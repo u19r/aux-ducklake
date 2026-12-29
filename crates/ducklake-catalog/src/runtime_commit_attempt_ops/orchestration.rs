@@ -1,17 +1,38 @@
-use std::collections::BTreeMap;
+#[cfg(feature = "foundationdb")]
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(feature = "runtime-metrics")]
 use crate::runtime_metrics::{RuntimeMetricStatus, record_runtime_request};
 use crate::{
-    CatalogError, CatalogId, CatalogResult, TableId,
-    runtime_commit_attempt_ops::*,
-    runtime_compaction_ops::commit_compaction_intent,
-    runtime_data_mutation_ops::commit_data_and_inline_mutation,
-    runtime_inline_ops::{inline_delete_payload, inline_rows_payloads, register_inline_tables},
-    runtime_mutable_catalog::{RuntimeMutableCatalog, open_runtime_catalog},
-    runtime_protocol::RuntimeCatalogBackend,
-    runtime_trace::RuntimeSpan,
+    CatalogId, CatalogResult, runtime_commit_attempt_ops::*,
+    runtime_protocol::RuntimeCatalogBackend, runtime_trace::RuntimeSpan,
 };
+#[cfg(feature = "foundationdb")]
+use crate::{
+    DataFileId, TableId,
+    column_mappings::stage_column_mappings,
+    conflict_watermarks::stage_reserved_ids,
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest, FdbCommitUnit, ProposedSequence},
+    fdb_metadata_commit::stage_metadata_changes,
+    keys::{
+        current_delete_file_key, current_table_row_key, data_file_key, delete_file_key,
+        inline_file_deletion_table_prefix, inline_row_deletion_prefix, raw_snapshot_row_key,
+        table_file_stats_version_key, table_next_row_id_key, table_object_prefix, table_stats_key,
+    },
+    kv::CatalogReadRange,
+    metadata_settings::stage_metadata_setting_changes,
+    runtime_compaction_ops::stage_compaction,
+    runtime_data_mutation_ops::{RuntimeDataMutation, data_mutation_payload_values},
+    runtime_foundationdb::{RuntimeInlineMutations, stage_runtime_data_mutation},
+    runtime_inline_ops::{
+        inline_delete_payload, inline_rows_payloads, stage_inline_table_registrations,
+    },
+    runtime_inline_snapshot::history::inline_flush_watermark_table_prefix,
+    runtime_metadata_ops::{column_mapping_payload, config_option_changes_payload},
+    snapshot_expiry::SnapshotExpiry,
+};
+
+/// Publishes everything in the payload as one snapshot, or nothing.
 pub(crate) fn commit_attempt(
     backend: RuntimeCatalogBackend,
     catalog: CatalogId,
@@ -23,49 +44,109 @@ pub(crate) fn commit_attempt(
     intent.snapshot_fence = snapshot_fence;
     intent.validate_snapshot_fence()?;
     stage.finish(true);
-    let stage = RuntimeSpan::enter("method.runtime_commit_attempt.OpenForMetadata");
-    let mut kv = open_runtime_catalog(backend)?;
-    let current = current_catalog_state(&kv, catalog, intent.recovery_attempt_id)?;
-    stage.finish(true);
+    let output = publish_commit_attempt(catalog, &intent)?;
+    record_commit_attempt_child_metrics(backend, &intent)?;
+    Ok(output)
+}
+
+#[cfg(feature = "foundationdb")]
+fn publish_commit_attempt(
+    catalog: CatalogId,
+    intent: &RuntimeCommitAttemptIntent,
+) -> CatalogResult<Vec<u8>> {
+    let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
+    // Metadata changes can give tables other ids, which the rows then need.
+    let rows = intent
+        .metadata_intents
+        .is_empty()
+        .then(|| CommitRows::parse(intent, &BTreeMap::new()))
+        .transpose()?;
+    let request = FdbCommitRequest {
+        known_keys: rows
+            .as_ref()
+            .map_or_else(Vec::new, |rows| rows.build_read_keys(catalog)),
+        known_ranges: rows
+            .as_ref()
+            .map_or_else(Vec::new, |rows| rows.build_read_ranges(catalog)),
+        catalog,
+        sequence: ProposedSequence::Exactly(commit_attempt_sequence(
+            intent.proposed_commit_snapshot,
+        )?),
+        commit_metadata: intent.commit_metadata.clone(),
+        recovery_id: intent.recovery_attempt_id,
+    };
+    let expiry = (!intent.expired_snapshots.is_empty())
+        .then(|| SnapshotExpiry::plan(&kv, catalog, &intent.expired_snapshots))
+        .transpose()?;
+    let outcome = kv.commit_unit(&request, |unit| {
+        // The caller reports the proposed snapshot, so it has to exist.
+        unit.mark_changed();
+        if let Some(expiry) = &expiry {
+            expiry.stage(unit)?;
+        }
+        let output = stage_commit_attempt(unit, intent, rows.as_ref())?;
+        unit.record_response(output.clone());
+        Ok(output)
+    })?;
+    match outcome {
+        FdbCommitOutcome::Committed { staged, .. } | FdbCommitOutcome::Unchanged(staged) => {
+            Ok(staged)
+        }
+        FdbCommitOutcome::AlreadyCommitted(receipt) => Ok(receipt.response),
+    }
+}
+
+#[cfg(not(feature = "foundationdb"))]
+fn publish_commit_attempt(
+    _catalog: CatalogId,
+    _intent: &RuntimeCommitAttemptIntent,
+) -> CatalogResult<Vec<u8>> {
+    Err(crate::CatalogError::Backend(
+        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
+    ))
+}
+
+/// Stages the whole attempt and returns its response text. Later parts read
+/// the table rows that earlier parts staged.
+#[cfg(feature = "foundationdb")]
+fn stage_commit_attempt(
+    unit: &FdbCommitUnit,
+    intent: &RuntimeCommitAttemptIntent,
+    rows: Option<&CommitRows>,
+) -> CatalogResult<Vec<u8>> {
     let stage = RuntimeSpan::enter("method.runtime_commit_attempt.MetadataIntents");
-    let metadata = commit_metadata_intents(&mut kv, catalog, &intent, &current)?;
-    stage.finish(true);
-    let schema_version = current.final_schema_version(metadata.public_schema_changed);
+    let current = current_catalog_state(&unit.kv, unit.catalog, unit.require_latest()?.clone())?;
+    let (mut changes, metadata) = plan_metadata_intents(&unit.kv, unit.catalog, intent, &current)?;
+    changes.public_schema_changed |= intent.schema_changed;
+    let schema_version = current.final_schema_version(changes.public_schema_changed);
+    stage_metadata_changes(unit, changes)?;
     let table_id_remaps = metadata.table_id_remaps();
-    #[cfg_attr(
-        not(feature = "foundationdb"),
-        expect(
-            clippy::drop_non_drop,
-            reason = "release the catalog handle before later operations reopen it"
-        )
-    )]
-    drop(kv);
-    let stage = RuntimeSpan::enter("method.runtime_commit_attempt.PrepareInlineIntents");
-    let pending_inline = prepare_inline_intents(backend, catalog, &intent, &table_id_remaps)?;
+    let mapping_payload =
+        remap_column_mapping_payload(&intent.column_mapping_payload, &table_id_remaps)?;
+    stage_column_mappings(unit, &column_mapping_payload(&mapping_payload)?)?;
+    let reserved = ReservedIds::parse(&intent.reserved_id_payload, &table_id_remaps)?;
+    stage_reserved_ids(unit, &reserved);
+    let option_payload =
+        remap_config_option_payload(&intent.config_option_payload, &table_id_remaps)?;
+    stage_metadata_setting_changes(unit, &config_option_changes_payload(&option_payload)?);
+    stage.finish(true);
+    let stage = RuntimeSpan::enter("method.runtime_commit_attempt.InlineIntents");
+    let CommitRows {
+        mut mutation,
+        inline,
+        ..
+    } = match rows {
+        Some(rows) => rows.clone(),
+        None => CommitRows::parse(intent, &table_id_remaps)?,
+    };
+    let inline_output_bytes = stage_inline_registrations(unit, intent, &table_id_remaps, &inline)?;
     stage.finish(true);
     let stage = RuntimeSpan::enter("method.runtime_commit_attempt.CompactionIntents");
-    let compaction_output_bytes =
-        commit_compaction_intents(backend, catalog, &intent, &table_id_remaps)?;
+    let compaction_output_bytes = stage_compaction_intents(unit, intent, &table_id_remaps)?;
     stage.finish(true);
     let stage = RuntimeSpan::enter("method.runtime_commit_attempt.DataMutationIntent");
-    let (data_mutation_payload_bytes, inline_output_bytes) =
-        if intent.data_mutation_payload.is_empty() {
-            (
-                0,
-                commit_pending_inline(backend, catalog, &intent, pending_inline)?,
-            )
-        } else {
-            let inline_output_bytes = pending_inline.output_bytes();
-            let payload = commit_data_mutation_intent(
-                backend,
-                catalog,
-                &intent,
-                &table_id_remaps,
-                pending_inline,
-            )?
-            .ok_or(CatalogError::NotFound("data mutation payload"))?;
-            (payload.len(), inline_output_bytes)
-        };
+    mutation.transaction_partition_specs = reserved.partition_specs;
+    stage_runtime_data_mutation(unit, mutation, inline)?;
     stage.finish(true);
     let mut output = format!(
         concat!(
@@ -84,7 +165,7 @@ pub(crate) fn commit_attempt(
         intent.metadata_intents.len(),
         intent.inline_payloads.len(),
         intent.compaction_intents.len(),
-        data_mutation_payload_bytes,
+        intent.data_mutation_payload.len(),
         inline_output_bytes,
         compaction_output_bytes,
         metadata.changed_table_count,
@@ -92,11 +173,10 @@ pub(crate) fn commit_attempt(
     );
     for table in metadata.created_tables {
         output.push_str(&format!(
-            "created_table\t{}\t{}\t{}\t{}\n",
-            table.requested_table_id.0, table.table_id.0, table.schema_id.0, table.name
+            "created_table\t{}\t{}\n",
+            table.requested_table_id.0, table.table_id.0
         ));
     }
-    record_commit_attempt_child_metrics(backend, &intent)?;
     Ok(output.into_bytes())
 }
 
@@ -132,165 +212,203 @@ pub(super) fn record_commit_attempt_child_metrics(
     Ok(())
 }
 
-pub(super) fn commit_compaction_intents(
-    backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
+#[cfg(feature = "foundationdb")]
+fn stage_compaction_intents(
+    unit: &FdbCommitUnit,
     intent: &RuntimeCommitAttemptIntent,
     table_id_remaps: &BTreeMap<TableId, TableId>,
 ) -> CatalogResult<usize> {
     let mut output_bytes = 0;
     for compaction in &intent.compaction_intents {
-        let operation = compaction.operation.name();
-        let compaction_payload =
+        let payload =
             remap_compaction_payload(compaction.operation, &compaction.payload, table_id_remaps)?;
-        let output = commit_compaction_intent(
-            backend,
-            catalog,
-            operation,
-            &compaction_payload,
+        output_bytes += stage_compaction(
+            unit,
+            compaction.operation.name(),
+            &payload,
             intent.read_snapshot,
-            intent.proposed_commit_snapshot,
-            intent.commit_metadata.clone(),
-        )?;
-        output_bytes += output.len();
+        )?
+        .len();
     }
     Ok(output_bytes)
 }
 
-pub(super) fn commit_data_mutation_intent(
-    backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    intent: &RuntimeCommitAttemptIntent,
-    table_id_remaps: &BTreeMap<TableId, TableId>,
-    pending_inline: PendingInlineMutations,
-) -> CatalogResult<Option<Vec<u8>>> {
-    if intent.data_mutation_payload.is_empty() {
-        return Ok(None);
-    }
-    let data_mutation_payload =
-        remap_data_mutation_payload(&intent.data_mutation_payload, table_id_remaps)?;
-    let payload = payload_with_commit_header(
-        intent,
-        "CommitDataMutation",
-        &data_mutation_payload,
-        include_read_snapshot_for_storage_intents(intent),
-        true,
-    )?;
-    let commit_snapshot = u64::try_from(intent.proposed_commit_snapshot.commit_attempt_id().0)
-        .map_err(|_| CatalogError::Decode("commit snapshot exceeds u64".to_owned()))?;
-    commit_data_and_inline_mutation(
-        backend,
-        catalog,
-        &payload,
-        pending_inline.rows,
-        pending_inline.deletes,
-        Some(crate::DuckLakeSnapshotId(commit_snapshot)),
-    )
-    .map(Some)
+/// The row changes of an attempt.
+#[cfg(feature = "foundationdb")]
+#[derive(Clone)]
+struct CommitRows {
+    /// Empty when the attempt only changes inline rows, but it still carries
+    /// the attempt's read snapshot and fence.
+    mutation: RuntimeDataMutation,
+    inline: RuntimeInlineMutations,
+    compaction_sources: Vec<(TableId, DataFileId)>,
 }
 
-pub(super) struct PendingInlineMutations {
-    rows: Vec<crate::runtime_inline_ops::RuntimeInlineRows>,
-    deletes: Vec<crate::runtime_inline_ops::RuntimeInlineDelete>,
-    registered_table_output_bytes: usize,
-}
-
-impl PendingInlineMutations {
-    fn output_bytes(&self) -> usize {
-        let mut output_bytes = self.registered_table_output_bytes;
-        if !self.rows.is_empty() {
-            output_bytes += format!("inline_chunk_count={}\n", self.rows.len()).len();
-        }
-        if !self.deletes.is_empty() {
-            output_bytes += "deleted_inline_row_count=0\nrewritten_inline_payload_count=0\n".len();
-        }
-        output_bytes
-    }
-}
-
-pub(super) fn prepare_inline_intents(
-    backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    intent: &RuntimeCommitAttemptIntent,
-    table_id_remaps: &BTreeMap<TableId, TableId>,
-) -> CatalogResult<PendingInlineMutations> {
-    let mut output_bytes = 0;
-    let mut row_requests = Vec::new();
-    let mut delete_requests = Vec::new();
-    for inline in &intent.inline_payloads {
-        let operation = inline.operation.name();
-        let inline_payload =
-            remap_inline_payload(inline.operation, &inline.payload, table_id_remaps)?;
-        let (include_read_snapshot, include_commit_metadata) = match inline.operation {
-            RuntimeInlineOperation::RegisterInlineRows => {
-                (include_read_snapshot_for_storage_intents(intent), true)
-            }
-            RuntimeInlineOperation::RegisterInlineTables
-            | RuntimeInlineOperation::DeleteInlineRows => (false, false),
-        };
-        let payload = payload_with_commit_header(
+#[cfg(feature = "foundationdb")]
+impl CommitRows {
+    fn parse(
+        intent: &RuntimeCommitAttemptIntent,
+        table_id_remaps: &BTreeMap<TableId, TableId>,
+    ) -> CatalogResult<Self> {
+        let payload = remap_data_mutation_payload(&intent.data_mutation_payload, table_id_remaps)?;
+        let mutation = data_mutation_payload_values(&payload_with_commit_header(
             intent,
-            operation,
-            &inline_payload,
-            include_read_snapshot,
-            include_commit_metadata,
-        )?;
-        match inline.operation {
-            RuntimeInlineOperation::RegisterInlineTables => {
-                output_bytes += register_inline_tables(backend, catalog, &payload)?.len();
+            "CommitDataMutation",
+            &payload,
+            true,
+            true,
+        )?)?;
+        let mut inline = RuntimeInlineMutations::default();
+        for section in &intent.inline_payloads {
+            if section.operation == RuntimeInlineOperation::RegisterInlineTables {
+                continue;
             }
-            RuntimeInlineOperation::RegisterInlineRows => {
-                row_requests.extend(inline_rows_payloads(&payload)?);
-            }
-            RuntimeInlineOperation::DeleteInlineRows => {
-                delete_requests.push(inline_delete_payload(&payload)?);
+            let payload = inline_section_payload(intent, section, table_id_remaps)?;
+            if section.operation == RuntimeInlineOperation::RegisterInlineRows {
+                inline.rows.extend(inline_rows_payloads(&payload)?);
+            } else {
+                inline.deletes.push(inline_delete_payload(&payload)?);
             }
         }
+        let mut compaction_sources = Vec::new();
+        for compaction in &intent.compaction_intents {
+            compaction_sources.extend(crate::runtime_compaction_ops::compaction_sources(
+                compaction.operation.name(),
+                &compaction.payload,
+            )?);
+        }
+        Ok(Self {
+            mutation,
+            inline,
+            compaction_sources,
+        })
     }
-    Ok(PendingInlineMutations {
-        rows: row_requests,
-        deletes: delete_requests,
-        registered_table_output_bytes: output_bytes,
-    })
+
+    /// The tables whose rows a flush or a compaction stores in other files.
+    fn moved_tables(&self) -> impl Iterator<Item = TableId> {
+        self.mutation
+            .inline_flushes
+            .iter()
+            .map(|flush| flush.table_id)
+            .chain(self.compaction_sources.iter().map(|(table, _)| *table))
+    }
+
+    /// The ranges that staging a flush or a compaction scans.
+    fn build_read_ranges(&self, catalog: CatalogId) -> Vec<CatalogReadRange> {
+        let mut prefixes = BTreeSet::new();
+        for table in self.moved_tables() {
+            prefixes.insert(table_object_prefix(catalog, table));
+            prefixes.insert(inline_file_deletion_table_prefix(catalog, table));
+            prefixes.insert(inline_flush_watermark_table_prefix(catalog, table));
+        }
+        for flush in &self.mutation.inline_flushes {
+            prefixes.insert(inline_row_deletion_prefix(
+                catalog,
+                flush.table_id,
+                flush.schema_id,
+            ));
+        }
+        prefixes
+            .iter()
+            .map(|prefix| CatalogReadRange::of_prefix(prefix))
+            .collect()
+    }
+
+    /// The keys that staging these rows reads and that are known before it.
+    fn build_read_keys(&self, catalog: CatalogId) -> Vec<Vec<u8>> {
+        let mutation = &self.mutation;
+        let mut keys = Vec::new();
+        keys.extend(
+            mutation
+                .read_snapshot
+                .map(|id| raw_snapshot_row_key(catalog, crate::RawSnapshotSequence(id.0))),
+        );
+        let targets = mutation
+            .delete_files
+            .iter()
+            .map(|row| row.data_file_id)
+            .chain(mutation.dropped_data_file_ids.iter().copied())
+            .chain(self.compaction_sources.iter().map(|(_, id)| *id))
+            .collect::<BTreeSet<_>>();
+        let appended = mutation.data_files.iter().map(|row| row.data_file_id);
+        keys.extend(
+            appended
+                .chain(targets.iter().copied())
+                .map(|id| data_file_key(catalog, id)),
+        );
+        keys.extend(
+            targets
+                .iter()
+                .map(|id| current_delete_file_key(catalog, *id)),
+        );
+        keys.extend(
+            mutation
+                .delete_files
+                .iter()
+                .map(|row| delete_file_key(catalog, row.delete_file_id)),
+        );
+        let tables = mutation
+            .data_files
+            .iter()
+            .map(|row| row.table_id)
+            .chain(self.inline.table_ids())
+            .chain(self.moved_tables())
+            .collect::<BTreeSet<_>>();
+        for table in tables {
+            keys.extend([
+                current_table_row_key(catalog, table),
+                table_next_row_id_key(catalog, table),
+                table_file_stats_version_key(catalog, table),
+                table_stats_key(catalog, table),
+            ]);
+        }
+        keys.extend(self.inline.build_read_keys(catalog));
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
 }
 
-fn commit_pending_inline(
-    backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
+#[cfg(feature = "foundationdb")]
+fn inline_section_payload(
     intent: &RuntimeCommitAttemptIntent,
-    pending: PendingInlineMutations,
-) -> CatalogResult<usize> {
-    let output_bytes = pending.output_bytes();
-    if pending.rows.is_empty() && pending.deletes.is_empty() {
-        return Ok(output_bytes);
-    }
-    let payload = payload_with_commit_header(
+    section: &RuntimeInlineIntent,
+    table_id_remaps: &BTreeMap<TableId, TableId>,
+) -> CatalogResult<Vec<u8>> {
+    let payload = remap_inline_payload(section.operation, &section.payload, table_id_remaps)?;
+    let has_rows = section.operation == RuntimeInlineOperation::RegisterInlineRows;
+    payload_with_commit_header(
         intent,
-        "CommitDataMutation",
-        &[],
-        include_read_snapshot_for_storage_intents(intent),
-        true,
-    )?;
-    commit_data_and_inline_mutation(
-        backend,
-        catalog,
+        section.operation.name(),
         &payload,
-        pending.rows,
-        pending.deletes,
-        Some(crate::DuckLakeSnapshotId(commit_snapshot_u64(
-            intent.proposed_commit_snapshot,
-        )?)),
-    )?;
-    Ok(output_bytes)
+        has_rows,
+        has_rows,
+    )
 }
 
-pub(super) fn commit_metadata_intents(
-    kv: &mut RuntimeMutableCatalog,
-    catalog: CatalogId,
+/// Stages the inline tables that the attempt registers, and returns the size of
+/// the response to its inline sections.
+#[cfg(feature = "foundationdb")]
+fn stage_inline_registrations(
+    unit: &FdbCommitUnit,
     intent: &RuntimeCommitAttemptIntent,
-    current: &CurrentCatalogState,
-) -> CatalogResult<CommitMetadataResult> {
-    commit_metadata_intents_with_current_kv(kv, catalog, intent, current)
+    table_id_remaps: &BTreeMap<TableId, TableId>,
+    inline: &RuntimeInlineMutations,
+) -> CatalogResult<usize> {
+    let mut output_bytes = 0;
+    for section in &intent.inline_payloads {
+        if section.operation == RuntimeInlineOperation::RegisterInlineTables {
+            let payload = inline_section_payload(intent, section, table_id_remaps)?;
+            output_bytes += stage_inline_table_registrations(unit, &payload)?.len();
+        }
+    }
+    if !inline.rows.is_empty() {
+        output_bytes += format!("inline_chunk_count={}\n", inline.rows.len()).len();
+    }
+    if !inline.deletes.is_empty() {
+        output_bytes += "deleted_inline_row_count=0\nrewritten_inline_payload_count=0\n".len();
+    }
+    Ok(output_bytes)
 }
 
 #[cfg(test)]
@@ -299,6 +417,15 @@ pub(super) fn commit_metadata_intents_with_kv(
     catalog: CatalogId,
     intent: &RuntimeCommitAttemptIntent,
 ) -> CatalogResult<CommitMetadataResult> {
-    let current = current_catalog_state(kv, catalog, intent.recovery_attempt_id)?;
-    commit_metadata_intents_with_current_kv(kv, catalog, intent, &current)
+    let latest = crate::latest_snapshot(kv, catalog)?
+        .ok_or(crate::CatalogError::NotFound("catalog snapshot"))?;
+    let current = current_catalog_state(kv, catalog, latest)?;
+    let (changes, result) = plan_metadata_intents(kv, catalog, intent, &current)?;
+    kv.commit_metadata_changes(
+        catalog,
+        commit_attempt_sequence(intent.proposed_commit_snapshot)?,
+        &intent.commit_metadata,
+        changes,
+    )?;
+    Ok(result)
 }

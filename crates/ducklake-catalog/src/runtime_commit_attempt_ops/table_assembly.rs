@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    CatalogError, CatalogId, CatalogResult, OrderedCatalogKv, TableColumnRow, TableId, TableRow,
-    TableVersionReplacement, load_table_at, runtime_commit_attempt_ops::*,
-    table_store::list_tables_at,
+    CatalogError, CatalogId, CatalogResult, ColumnId, OrderedCatalogKv, TableColumnRow, TableId,
+    TableRow, TableVersionReplacement, conflict_watermarks::load_max_catalog_id_watermark,
+    load_table_at, runtime_commit_attempt_ops::*,
 };
 pub(super) struct TableIntentAssembler<'a, K>
 where K: OrderedCatalogKv
@@ -86,10 +86,12 @@ where K: OrderedCatalogKv
         Ok(())
     }
 
-    pub(super) fn apply_add_column_fact(
+    /// Adds a column, or replaces the one with this id. A replaced column keeps
+    /// its comment.
+    pub(super) fn apply_write_column_fact(
         &mut self,
         table_id: TableId,
-        column: TableColumnRow,
+        mut column: TableColumnRow,
     ) -> CatalogResult<()> {
         let table = self.table_mut(table_id)?;
         match table
@@ -97,153 +99,49 @@ where K: OrderedCatalogKv
             .iter_mut()
             .find(|existing| existing.column_id == column.column_id)
         {
-            Some(existing) if same_column_identity(existing, &column) => {
-                apply_column_default(existing, &column);
-                Ok(())
-            }
-            Some(existing) if same_column_shape_except_name(existing, &column) => {
-                apply_column_default(existing, &column);
-                existing.name = column.name;
-                Ok(())
-            }
             Some(existing) => {
-                apply_column_default(existing, &column);
-                existing.name = column.name;
-                existing.column_type = column.column_type;
-                existing.nulls_allowed = column.nulls_allowed;
-                existing.parent_id = column.parent_id;
-                Ok(())
+                column.comment = existing.comment.take();
+                *existing = column;
             }
-            None => {
-                if let Some(existing_index) = table.columns.iter().position(|existing| {
-                    existing.parent_id == column.parent_id
-                        && existing.name.eq_ignore_ascii_case(&column.name)
-                }) {
-                    table.columns[existing_index] = column;
-                    return Ok(());
-                }
-                table.columns.push(column);
-                Ok(())
+            None => table.columns.push(column),
+        }
+        Ok(())
+    }
+
+    /// Drops columns together with the columns nested in them.
+    pub(super) fn apply_drop_columns_fact(
+        &mut self,
+        table_id: TableId,
+        mut column_ids: BTreeSet<ColumnId>,
+    ) -> CatalogResult<()> {
+        let table = self.table_mut(table_id)?;
+        let existing = table
+            .columns
+            .iter()
+            .map(|column| column.column_id)
+            .collect::<BTreeSet<_>>();
+        if !column_ids.is_subset(&existing) {
+            return Err(CatalogError::NotFound("column"));
+        }
+        loop {
+            let nested = table
+                .columns
+                .iter()
+                .filter(|column| {
+                    column
+                        .parent_id
+                        .is_some_and(|parent_id| column_ids.contains(&parent_id))
+                })
+                .map(|column| column.column_id)
+                .collect::<BTreeSet<_>>();
+            if nested.is_subset(&column_ids) {
+                break;
             }
+            column_ids.extend(nested);
         }
-    }
-
-    pub(super) fn apply_rename_column_fact(
-        &mut self,
-        table_id: TableId,
-        column: TableColumnRow,
-    ) -> CatalogResult<()> {
-        let table = self.table_mut(table_id)?;
-        let Some(existing_index) = table
+        table
             .columns
-            .iter()
-            .position(|existing| existing.column_id == column.column_id)
-        else {
-            return Err(CatalogError::NotFound("column"));
-        };
-        if table.columns.iter().enumerate().any(|(index, existing)| {
-            index != existing_index && existing.name.eq_ignore_ascii_case(&column.name)
-        }) {
-            return Err(CatalogError::InvalidMutation(format!(
-                "column name {} already exists on table {}",
-                column.name, table_id.0
-            )));
-        }
-        let existing = &mut table.columns[existing_index];
-        reject_column_shape_change(existing, &column, table_id)?;
-        apply_column_default(existing, &column);
-        existing.name = column.name;
-        Ok(())
-    }
-
-    pub(super) fn apply_column_default_fact(
-        &mut self,
-        table_id: TableId,
-        column: TableColumnRow,
-    ) -> CatalogResult<()> {
-        let table = self.table_mut(table_id)?;
-        let Some(existing) = table
-            .columns
-            .iter_mut()
-            .find(|existing| existing.column_id == column.column_id)
-        else {
-            return Err(CatalogError::NotFound("column"));
-        };
-        reject_column_shape_change(existing, &column, table_id)?;
-        if !existing.name.eq_ignore_ascii_case(&column.name) {
-            return Err(CatalogError::InvalidMutation(format!(
-                "column {} default change cannot rename column on table {}",
-                column.column_id.0, table_id.0
-            )));
-        }
-        apply_column_default(existing, &column);
-        Ok(())
-    }
-
-    pub(super) fn apply_column_type_fact(
-        &mut self,
-        table_id: TableId,
-        column: TableColumnRow,
-    ) -> CatalogResult<()> {
-        let table = self.table_mut(table_id)?;
-        let Some(existing_index) = table
-            .columns
-            .iter()
-            .position(|existing| existing.column_id == column.column_id)
-        else {
-            return Err(CatalogError::NotFound("column"));
-        };
-        if table
-            .columns
-            .iter()
-            .any(|existing| existing.parent_id == Some(column.column_id))
-        {
-            return Err(CatalogError::InvalidMutation(format!(
-                "column {} type change cannot change a parent column on table {}",
-                column.column_id.0, table_id.0
-            )));
-        }
-        let existing = &mut table.columns[existing_index];
-        if !existing.name.eq_ignore_ascii_case(&column.name)
-            || existing.parent_id != column.parent_id
-        {
-            return Err(CatalogError::InvalidMutation(format!(
-                "column {} type change cannot change identity metadata on table {}",
-                column.column_id.0, table_id.0
-            )));
-        }
-        if existing.parent_id.is_none() && existing.nulls_allowed != column.nulls_allowed {
-            return Err(CatalogError::InvalidMutation(format!(
-                "column {} type change cannot change top-level nullability on table {}",
-                column.column_id.0, table_id.0
-            )));
-        }
-        if existing.column_type == column.column_type {
-            return Err(CatalogError::InvalidMutation(format!(
-                "column {} type is unchanged on table {}",
-                column.column_id.0, table_id.0
-            )));
-        }
-        existing.column_type = column.column_type.clone();
-        existing.nulls_allowed = column.nulls_allowed;
-        apply_column_default(existing, &column);
-        Ok(())
-    }
-
-    pub(super) fn apply_drop_column_fact(
-        &mut self,
-        table_id: TableId,
-        column_id: crate::ColumnId,
-    ) -> CatalogResult<()> {
-        let table = self.table_mut(table_id)?;
-        let Some(index) = table
-            .columns
-            .iter()
-            .position(|column| column.column_id == column_id)
-        else {
-            return Err(CatalogError::NotFound("column"));
-        };
-        table.columns.remove(index);
+            .retain(|column| !column_ids.contains(&column.column_id));
         Ok(())
     }
 
@@ -275,7 +173,6 @@ where K: OrderedCatalogKv
     }
 
     pub(super) fn into_commit_parts(self) -> CatalogResult<TableCommitParts> {
-        self.reject_duplicate_table_names()?;
         let replacements = self
             .tables
             .into_iter()
@@ -303,54 +200,27 @@ where K: OrderedCatalogKv
         })
     }
 
-    fn reject_duplicate_table_names(&self) -> CatalogResult<()> {
-        let mut tables = list_tables_at(self.kv, self.catalog, self.base_order)?;
-        let indexes = tables
-            .iter()
-            .enumerate()
-            .map(|(index, table)| (table.table_id, index))
-            .collect::<BTreeMap<_, _>>();
-        for (table_id, table) in &self.tables {
-            if let Some(index) = indexes.get(table_id) {
-                tables[*index] = table.next.clone();
-            }
-        }
-        tables.extend(self.created_tables.values().cloned());
-        let mut names = BTreeSet::new();
-        for table in &tables {
-            if !names.insert((table.schema_id, table.name.to_ascii_lowercase())) {
-                return Err(CatalogError::InvalidMutation(format!(
-                    "conflict creating table {}: name already exists in schema {}",
-                    table.name, table.schema_id.0
-                )));
-            }
-        }
-        Ok(())
-    }
-
+    /// Keeps the requested id unless some relation, live or dropped, had it.
     fn persisted_table_id_for_create(&self, requested_table_id: TableId) -> CatalogResult<TableId> {
-        let current_tables = list_tables_at(self.kv, self.catalog, self.base_order)?;
-        if !current_tables
-            .iter()
-            .any(|table| table.table_id == requested_table_id)
-            && !self
-                .created_tables
-                .values()
-                .any(|table| table.table_id == requested_table_id)
-        {
-            return Ok(requested_table_id);
-        }
-        let max_current = current_tables
-            .iter()
-            .map(|table| table.table_id.0)
-            .max()
-            .unwrap_or(0);
-        let max_created = self
+        let last_used = load_max_catalog_id_watermark(self.kv, self.catalog)?;
+        let last_created = self
             .created_tables
             .values()
             .map(|table| table.table_id.0)
-            .max()
-            .unwrap_or(0);
-        Ok(TableId(max_current.max(max_created).saturating_add(1)))
+            .max();
+        let is_used = last_used.is_some_and(|last| requested_table_id.0 <= last)
+            || self
+                .created_tables
+                .values()
+                .any(|table| table.table_id == requested_table_id);
+        if !is_used {
+            return Ok(requested_table_id);
+        }
+        last_used
+            .max(last_created)
+            .unwrap_or(0)
+            .checked_add(1)
+            .map(TableId)
+            .ok_or_else(|| CatalogError::InvalidMutation("catalog ID range overflow".to_owned()))
     }
 }

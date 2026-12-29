@@ -1584,7 +1584,7 @@ fn given_append_mutation_partition_value_for_other_table_then_commit_is_rejected
 }
 
 #[test]
-fn given_delete_files_and_rewrite_when_listing_table_deletions_then_partial_and_full_delete_scans_are_returned()
+fn given_delete_files_and_rewrite_when_listing_table_deletions_then_the_newest_delete_file_answers_and_the_rewrite_deletes_nothing()
  {
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
@@ -1626,17 +1626,21 @@ fn given_delete_files_and_rewrite_when_listing_table_deletions_then_partial_and_
     .remove(0);
     let first_delete_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
+    let second_delete_order = next_order(&mut kv);
     let second_delete = commit_register_delete_files(
         &mut kv,
         catalog,
-        vec![DeleteFileRow::new(
-            DeleteFileId(12),
-            data_file.data_file_id,
-            "main/orders/file-0001-delete-b.parquet",
-            2,
-            256,
-            CatalogOrderId::uuid_v7(0),
-        )],
+        vec![
+            DeleteFileRow::new(
+                DeleteFileId(12),
+                data_file.data_file_id,
+                "main/orders/file-0001-delete-b.parquet",
+                2,
+                256,
+                first_delete.validity.begin_order,
+            )
+            .with_max_partial_order(Some(second_delete_order)),
+        ],
     )
     .unwrap()
     .remove(0);
@@ -1647,17 +1651,14 @@ fn given_delete_files_and_rewrite_when_listing_table_deletions_then_partial_and_
         catalog,
         RewriteDeleteCompaction {
             source_file_ids: vec![data_file.data_file_id],
-            new_files: vec![
-                DataFileRow::new(
-                    DataFileId(2),
-                    table,
-                    "main/orders/file-0002.parquet",
-                    8,
-                    1024,
-                    CatalogOrderId::uuid_v7(0),
-                )
-                .with_row_id_start(0),
-            ],
+            new_files: vec![DataFileRow::new(
+                DataFileId(2),
+                table,
+                "main/orders/file-0002.parquet",
+                8,
+                1024,
+                CatalogOrderId::uuid_v7(0),
+            )],
             partition_values: Vec::new(),
             file_column_stats: Vec::new(),
         },
@@ -1665,99 +1666,47 @@ fn given_delete_files_and_rewrite_when_listing_table_deletions_then_partial_and_
     .unwrap();
     let rewrite_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
-    let first_partial_scans = list_table_deletion_scan_files(
-        &kv,
-        catalog,
-        table,
-        first_delete_snapshot.order,
-        first_delete_snapshot.order,
-    )
-    .unwrap();
-    assert_eq!(first_partial_scans.len(), 1);
-    assert_eq!(
-        first_partial_scans[0]
-            .delete_file
-            .as_ref()
+    let scanned_ids = |start, end| {
+        list_table_deletion_scan_files(&kv, catalog, table, start, end)
             .unwrap()
-            .delete_file_id,
-        first_delete.delete_file_id
+            .into_iter()
+            .map(|scan| {
+                (
+                    scan.snapshot_order,
+                    scan.full_file_delete,
+                    scan.delete_file.map(|row| row.delete_file_id),
+                    scan.previous_delete_file.map(|row| row.delete_file_id),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let newest = Some(second_delete.delete_file_id);
+    // The second file holds both deletes, so it also answers for the first.
+    for (start, end) in [
+        (first_delete_snapshot.order, first_delete_snapshot.order),
+        (append_snapshot.order, second_delete_snapshot.order),
+        (append_snapshot.order, rewrite_snapshot.order),
+    ] {
+        assert_eq!(
+            scanned_ids(start, end),
+            [(first_delete_snapshot.order, false, newest, None)]
+        );
+    }
+    // The file is then also the one that holds the earlier deletes to skip.
+    assert_eq!(
+        scanned_ids(second_delete_snapshot.order, second_delete_snapshot.order),
+        [(first_delete_snapshot.order, false, newest, newest)]
     );
-    assert!(first_partial_scans[0].previous_delete_file.is_none());
+    assert_eq!(
+        scanned_ids(rewrite_snapshot.order, rewrite_snapshot.order),
+        []
+    );
+}
 
-    let partial_scans = list_table_deletion_scan_files(
-        &kv,
-        catalog,
-        table,
-        append_snapshot.order,
-        second_delete_snapshot.order,
-    )
-    .unwrap();
-    assert_eq!(partial_scans.len(), 2);
-    assert_eq!(
-        partial_scans[0]
-            .delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        first_delete.delete_file_id
-    );
-    assert!(partial_scans[0].previous_delete_file.is_none());
-    assert_eq!(
-        partial_scans[1]
-            .delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        second_delete.delete_file_id
-    );
-    assert_eq!(
-        partial_scans[1]
-            .previous_delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        first_delete.delete_file_id
-    );
-
-    let full_scans = list_table_deletion_scan_files(
-        &kv,
-        catalog,
-        table,
-        rewrite_snapshot.order,
-        rewrite_snapshot.order,
-    )
-    .unwrap();
-    assert_eq!(full_scans.len(), 1);
-    assert!(full_scans[0].full_file_delete);
-    assert_eq!(full_scans[0].data_file.data_file_id, data_file.data_file_id);
-    assert!(full_scans[0].delete_file.is_none());
-    assert_eq!(
-        full_scans[0]
-            .previous_delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        second_delete.delete_file_id
-    );
-
-    let reloaded_first_delete = list_table_deletion_scan_files(
-        &kv,
-        catalog,
-        table,
-        first_delete_snapshot.order,
-        first_delete_snapshot.order,
-    )
-    .unwrap()
-    .remove(0);
-    assert_eq!(
-        reloaded_first_delete
-            .delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        first_delete.delete_file_id
-    );
-    assert!(reloaded_first_delete.previous_delete_file.is_none());
+/// The order that the next commit gets.
+fn next_order(kv: &mut FakeOrderedCatalogKv) -> CatalogOrderId {
+    let used = kv.generated_order_id();
+    CatalogOrderId::from_u128(u128::from_be_bytes(used.as_bytes()) + 1)
 }
 
 #[test]
@@ -2403,8 +2352,8 @@ fn given_merge_compaction_after_unrelated_concurrent_append_when_checked_then_re
                     DataFileId(3),
                     table,
                     "main/orders/replacement.parquet",
-                    15,
-                    3072,
+                    10,
+                    2048,
                     CatalogOrderId::uuid_v7(0),
                 )
                 .with_row_id_start(0),
@@ -2422,7 +2371,8 @@ fn given_merge_compaction_after_unrelated_concurrent_append_when_checked_then_re
             .any(|file| file.data_file_id == DataFileId(2))
     );
     assert!(current.iter().any(|file| file.data_file_id == DataFileId(3)
-        && file.validity.begin_order > concurrent_snapshot.order));
+        && file.validity.begin_order == base_snapshot.order
+        && file.published_order > Some(concurrent_snapshot.order)));
     assert!(
         !current
             .iter()
@@ -2867,13 +2817,9 @@ fn given_current_and_historical_files_when_listing_known_orphan_cleanup_files_th
             ducklake_catalog::KnownCleanupFileRow::Data(file) => {
                 format!("data:{}:{}", file.data_file_id.0, file.path)
             }
-            ducklake_catalog::KnownCleanupFileRow::Delete {
-                delete_file,
-                table_id,
-            } => format!(
-                "delete:{}:{}:{}",
-                delete_file.delete_file_id.0, table_id.0, delete_file.path
-            ),
+            ducklake_catalog::KnownCleanupFileRow::Delete(file) => {
+                format!("delete:{}:{}", file.delete_file_id.0, file.path)
+            }
         })
         .collect::<Vec<_>>();
 
@@ -2882,7 +2828,7 @@ fn given_current_and_historical_files_when_listing_known_orphan_cleanup_files_th
         vec![
             "data:1:main/orders/file-0001.parquet",
             "data:2:main/orders/file-0002.parquet",
-            "delete:11:10:main/orders/file-0001-delete.parquet",
+            "delete:11:main/orders/file-0001-delete.parquet",
         ]
     );
 }
@@ -3186,11 +3132,10 @@ fn given_rewritten_delete_file_when_snapshots_expire_then_delete_cleanup_removes
     )
     .unwrap();
 
-    let cleanup_before_expiry = list_old_delete_files_for_cleanup(&kv, catalog).unwrap();
-    assert_eq!(cleanup_before_expiry.len(), 1);
     assert_eq!(
-        cleanup_before_expiry[0].delete_file.delete_file_id,
-        DeleteFileId(10)
+        list_old_delete_files_for_cleanup(&kv, catalog).unwrap(),
+        Vec::new(),
+        "earlier snapshots still read the rewritten file"
     );
 
     expire_snapshots(
@@ -3237,17 +3182,21 @@ fn given_inline_payload_flushed_then_cleanup_waits_until_old_snapshot_expires() 
         ducklake_catalog::RawSnapshotSequence(1)
     );
 
-    commit_append_data_files_with_inline_flushes(
+    ducklake_catalog::commit_data_mutation(
         &mut kv,
         catalog,
-        vec![DataFileRow::new(
-            DataFileId(20),
-            table,
-            "main/inline/file-0001.parquet",
-            1,
-            1024,
-            CatalogOrderId::uuid_v7(0),
-        )],
+        vec![
+            DataFileRow::new(
+                DataFileId(20),
+                table,
+                "main/inline/file-0001.parquet",
+                1,
+                1024,
+                inline_snapshot.order,
+            )
+            .with_max_partial_order(Some(inline_snapshot.order)),
+        ],
+        Vec::new(),
         &[InlineTableFlush::new(
             table,
             schema,
@@ -3257,15 +3206,15 @@ fn given_inline_payload_flushed_then_cleanup_waits_until_old_snapshot_expires() 
     .unwrap();
     let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
-    let old_payloads =
-        list_inline_table_payloads_at(&kv, catalog, table, schema, inline_snapshot.order).unwrap();
-    assert_eq!(old_payloads.len(), 1);
-    assert_eq!(old_payloads[0].payload, b"row\t1\tone\n");
-    assert!(
-        list_inline_table_payloads_at(&kv, catalog, table, schema, latest.order)
-            .unwrap()
-            .is_empty()
-    );
+    for order in [inline_snapshot.order, latest.order] {
+        assert_eq!(
+            list_inline_table_payloads_at(&kv, catalog, table, schema, order).unwrap(),
+            Vec::new()
+        );
+        let files = list_data_files_at(&kv, catalog, table, order).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].data_file_id, DataFileId(20));
+    }
     assert!(
         list_old_inline_table_payloads_for_cleanup(&kv, catalog)
             .unwrap()
@@ -3423,17 +3372,21 @@ fn given_multiple_inline_payloads_flushed_then_cleanup_waits_until_all_visible_s
         .unwrap();
     let second_inline_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
-    commit_append_data_files_with_inline_flushes(
+    ducklake_catalog::commit_data_mutation(
         &mut kv,
         catalog,
-        vec![DataFileRow::new(
-            DataFileId(20),
-            table,
-            "main/inline/file-0001.parquet",
-            2,
-            1024,
-            CatalogOrderId::uuid_v7(0),
-        )],
+        vec![
+            DataFileRow::new(
+                DataFileId(20),
+                table,
+                "main/inline/file-0001.parquet",
+                2,
+                1024,
+                first_inline_snapshot.order,
+            )
+            .with_max_partial_order(Some(second_inline_snapshot.order)),
+        ],
+        Vec::new(),
         &[InlineTableFlush::new(
             table,
             schema,
@@ -3443,23 +3396,19 @@ fn given_multiple_inline_payloads_flushed_then_cleanup_waits_until_all_visible_s
     .unwrap();
     let flush_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
-    assert_eq!(
-        list_inline_table_payloads_at(&kv, catalog, table, schema, first_inline_snapshot.order)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        list_inline_table_payloads_at(&kv, catalog, table, schema, second_inline_snapshot.order)
-            .unwrap()
-            .len(),
-        2
-    );
-    assert!(
-        list_inline_table_payloads_at(&kv, catalog, table, schema, flush_snapshot.order)
-            .unwrap()
-            .is_empty()
-    );
+    for order in [
+        first_inline_snapshot.order,
+        second_inline_snapshot.order,
+        flush_snapshot.order,
+    ] {
+        assert_eq!(
+            list_inline_table_payloads_at(&kv, catalog, table, schema, order).unwrap(),
+            Vec::new()
+        );
+        let files = list_data_files_at(&kv, catalog, table, order).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].data_file_id, DataFileId(20));
+    }
     assert!(
         list_old_inline_table_payloads_for_cleanup(&kv, catalog)
             .unwrap()
@@ -3519,7 +3468,7 @@ fn commit_inline_flush(
 }
 
 #[test]
-fn given_flush_watermark_when_reading_before_at_and_after_then_visibility_follows_end_order() {
+fn given_flush_watermark_when_reading_any_snapshot_then_the_file_replaces_the_inline_rows() {
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
     let table = TableId(10);
@@ -3537,11 +3486,10 @@ fn given_flush_watermark_when_reading_before_at_and_after_then_visibility_follow
         inline_snapshot.sequence,
     );
 
-    assert_eq!(
+    assert!(
         list_inline_table_payloads_at(&kv, catalog, table, schema, inline_snapshot.order)
             .unwrap()
-            .len(),
-        1
+            .is_empty()
     );
     assert!(
         list_inline_table_payloads_at(&kv, catalog, table, schema, flush_snapshot.order)

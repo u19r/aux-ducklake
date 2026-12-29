@@ -1,7 +1,6 @@
 use ducklake_catalog::{
     CatalogId, CatalogOrderId, DataFileId, DataFileRow, FakeOrderedCatalogKv,
     FilePartitionValueRow, PartitionKeyIndex, TableId, append_data_file, expire_data_file,
-    keys::{decode_key, partition_value_lookup_key},
     list_current_data_files_by_partition_value, register_file_partition_value,
 };
 
@@ -17,23 +16,6 @@ fn given_partition_value_row_when_round_tripped_then_partition_metadata_is_prese
     let decoded = FilePartitionValueRow::decode(&row.encode()).unwrap();
 
     assert_eq!(decoded, row);
-}
-
-#[test]
-fn given_partition_value_when_lookup_key_is_decoded_then_key_is_readable() {
-    let key = partition_value_lookup_key(
-        CatalogId(7),
-        TableId(42),
-        PartitionKeyIndex(1),
-        "us-east-1",
-        DataFileId(2),
-    );
-
-    let decoded = decode_key(&key).unwrap();
-
-    assert!(decoded.contains("catalog=7"));
-    assert!(decoded.contains("family=partition-value-lookup"));
-    assert!(decoded.contains("000000000000002a"));
 }
 
 #[test]

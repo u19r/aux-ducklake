@@ -4,7 +4,7 @@ use ducklake_catalog::{
     OrderedCatalogKv, SchemaId, TableColumnRow, TableId, TableRow, commit_append_table_columns,
     commit_change_table_column_defaults, commit_create_table_row, commit_data_mutation,
     commit_data_mutation_with_details, initialize_catalog_if_absent, keys::InlineFlushWatermarkKey,
-    latest_snapshot, list_file_column_stats_for_table_column, list_inline_row_changes,
+    latest_snapshot, list_file_column_stats_for_table_column, list_inline_row_payload_changes,
     load_table_at, register_inline_table_payload_with_table,
 };
 
@@ -43,7 +43,7 @@ fn mirrors_not_null_test_column_nullability_is_persisted_in_table_metadata() {
 }
 
 #[test]
-fn mirrors_data_inlining_flush_test_flush_ends_payload_but_preserves_insert_change_feed() {
+fn mirrors_data_inlining_flush_test_flush_ends_payload() {
     // Mirrors: third_party/ducklake/test/sql/data_inlining/data_inlining_flush.
     // test
     //
@@ -84,6 +84,22 @@ fn mirrors_data_inlining_flush_test_flush_ends_payload_but_preserves_insert_chan
     }
     let first_insert = first_insert.unwrap();
     let last_insert = last_insert.unwrap();
+    assert_eq!(
+        list_inline_row_payload_changes(
+            &kv,
+            catalog,
+            table,
+            schema,
+            first_insert.order,
+            last_insert.order,
+            InlineRowChangeKind::Inserted,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.change.row_id)
+        .collect::<Vec<_>>(),
+        (0..10).collect::<Vec<_>>()
+    );
 
     commit_data_mutation(
         &mut kv,
@@ -95,15 +111,6 @@ fn mirrors_data_inlining_flush_test_flush_ends_payload_but_preserves_insert_chan
     .unwrap();
     let flush = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
-    assert_eq!(
-        list_inline_row_changes(&kv, catalog, table, first_insert.order, last_insert.order)
-            .unwrap()
-            .into_iter()
-            .filter(|change| change.kind == InlineRowChangeKind::Inserted)
-            .map(|change| change.row_id)
-            .collect::<Vec<_>>(),
-        (0..10).collect::<Vec<_>>()
-    );
     let watermark = InlineFlushWatermarkKey {
         table_id: table,
         end_order: flush.order,

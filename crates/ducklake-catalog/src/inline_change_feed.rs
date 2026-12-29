@@ -1,22 +1,25 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+};
+
 #[cfg(feature = "runtime-metrics")]
 use crate::runtime_metrics::record_runtime_method_elapsed;
 use crate::{
-    CatalogError, CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, DataFileId,
-    DataFileRow, KvBatch, OrderedCatalogKv, RangeDirection, SchemaId, TableId,
-    inline_data::{
-        InlineTableChunkRow, assemble_inline_payload, decode_inline_table_item,
-        inline_table_end_orders_at, inline_table_prefix,
-    },
+    CatalogError, CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, KvBatch,
+    OrderedCatalogKv, RangeDirection, RangeItem, SchemaId, TableId,
+    inline_data::inline_payloads_between,
     keys::{
-        data_file_begin_prefix, data_file_begin_scan_end, data_file_key, inline_table_change_key,
-        table_inline_row_change_key, table_inline_row_change_prefix,
-        table_inline_row_change_scan_end, table_inline_row_change_scan_start,
-        table_schema_kind_inline_row_change_key, table_schema_kind_inline_row_change_prefix,
-        table_schema_kind_inline_row_change_scan_end,
-        table_schema_kind_inline_row_change_scan_start,
+        inline_row_deletion_key, inline_row_deletion_prefix, inline_row_deletion_scan_end,
+        inline_row_deletion_scan_start, inline_table_change_key, prefix_end,
     },
     runtime_metrics::RuntimeMetricStage,
+    table_rows::{decode_varint, encode_varint},
 };
+
+/// A deletion entry takes no more runs once its value has this many bytes. The
+/// value then stays well below the size limit of a value.
+const DELETION_ENTRY_BYTES: usize = 32_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineRowChangeKind {
@@ -59,28 +62,25 @@ pub struct InlineRowPayloadChange {
     pub payload: Vec<u8>,
 }
 
-pub(crate) fn stage_inline_row_changes_for_payload(
+/// Records that the table received the rows of `payload`. The rows themselves
+/// are read from the payload.
+pub(crate) fn stage_inline_insertion(
     batch: &mut KvBatch,
     catalog: CatalogId,
     table_id: TableId,
-    schema_id: SchemaId,
     order: CatalogOrderId,
-    kind: InlineRowChangeKind,
     payload: &[u8],
 ) -> CatalogResult<()> {
-    let row_ids = optional_inline_payload_row_ids(payload)?;
-    if !row_ids.is_empty() {
-        stage_inline_table_change(batch, catalog, table_id, order, kind);
-    }
-    for row_id in row_ids {
-        stage_inline_row_change_key(batch, catalog, table_id, schema_id, order, kind, row_id);
+    if !optional_inline_payload_rows(payload)?.is_empty() {
+        stage_inline_table_change(
+            batch,
+            catalog,
+            table_id,
+            order,
+            InlineRowChangeKind::Inserted,
+        );
     }
     Ok(())
-}
-
-fn optional_inline_payload_row_ids(payload: &[u8]) -> CatalogResult<Vec<u64>> {
-    optional_inline_payload_rows(payload)
-        .map(|rows| rows.into_iter().map(|(row_id, _)| row_id).collect())
 }
 
 pub(crate) fn optional_inline_payload_rows(payload: &[u8]) -> CatalogResult<Vec<(u64, Vec<u8>)>> {
@@ -104,40 +104,69 @@ pub(crate) fn inline_payload_rows(payload: &[u8]) -> CatalogResult<Vec<(u64, Vec
         .collect()
 }
 
-pub(crate) fn stage_inline_row_change(
+pub(crate) fn stage_inline_row_deletions(
     batch: &mut KvBatch,
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
     order: CatalogOrderId,
-    kind: InlineRowChangeKind,
-    row_id: u64,
+    row_ids: &BTreeSet<u64>,
 ) {
-    stage_inline_table_change(batch, catalog, table_id, order, kind);
-    stage_inline_row_change_key(batch, catalog, table_id, schema_id, order, kind, row_id);
-}
-
-fn stage_inline_row_change_key(
-    batch: &mut KvBatch,
-    catalog: CatalogId,
-    table_id: TableId,
-    schema_id: SchemaId,
-    order: CatalogOrderId,
-    kind: InlineRowChangeKind,
-    row_id: u64,
-) {
-    batch.put(
-        table_inline_row_change_key(catalog, table_id, order, kind, schema_id, row_id),
-        Vec::new(),
+    if row_ids.is_empty() {
+        return;
+    }
+    stage_inline_table_change(
+        batch,
+        catalog,
+        table_id,
+        order,
+        InlineRowChangeKind::Deleted,
     );
-    if kind == InlineRowChangeKind::Deleted {
+    for (first_row_id, value) in inline_row_deletion_entries(row_ids) {
         batch.put(
-            table_schema_kind_inline_row_change_key(
-                catalog, table_id, schema_id, kind, order, row_id,
-            ),
-            Vec::new(),
+            inline_row_deletion_key(catalog, table_id, schema_id, order, first_row_id),
+            value,
         );
     }
+}
+
+/// The ranges of consecutive ids among `row_ids`.
+pub(crate) fn consecutive_row_ids(row_ids: &BTreeSet<u64>) -> Vec<RangeInclusive<u64>> {
+    let mut runs = Vec::<RangeInclusive<u64>>::new();
+    for row_id in row_ids {
+        match runs.last_mut() {
+            Some(run) if run.end().checked_add(1) == Some(*row_id) => {
+                *run = *run.start()..=*row_id;
+            }
+            _ => runs.push(*row_id..=*row_id),
+        }
+    }
+    runs
+}
+
+/// The entries that record the deletion of `row_ids`: the first row id of each
+/// entry, for its key, and its value. A value holds the length of the first run
+/// of consecutive ids, then for each further run the number of ids skipped
+/// before it and its length.
+pub(crate) fn inline_row_deletion_entries(row_ids: &BTreeSet<u64>) -> Vec<(u64, Vec<u8>)> {
+    let mut entries = Vec::<(u64, Vec<u8>)>::new();
+    let mut previous_end = None;
+    for run in consecutive_row_ids(row_ids) {
+        let length = (run.end() - run.start()).saturating_add(1);
+        match (entries.last_mut(), previous_end) {
+            (Some((_, value)), Some(end)) if value.len() < DELETION_ENTRY_BYTES => {
+                encode_varint(value, run.start() - end - 1);
+                encode_varint(value, length);
+            }
+            _ => {
+                let mut value = Vec::new();
+                encode_varint(&mut value, length);
+                entries.push((*run.start(), value));
+            }
+        }
+        previous_end = Some(*run.end());
+    }
+    entries
 }
 
 pub(crate) fn stage_inline_table_change(
@@ -153,41 +182,7 @@ pub(crate) fn stage_inline_table_change(
     );
 }
 
-pub fn list_inline_row_changes(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    start_order: CatalogOrderId,
-    end_order: CatalogOrderId,
-) -> CatalogResult<Vec<InlineRowChange>> {
-    let started = RuntimeMetricStage::start();
-    if end_order < start_order {
-        return Err(CatalogError::InvalidMutation(
-            "inline change-feed end order cannot precede start order".to_owned(),
-        ));
-    }
-    let prefix = table_inline_row_change_prefix(catalog, table_id);
-    let order_kind = if start_order.kind() == end_order.kind() {
-        end_order.kind()
-    } else {
-        CatalogOrderKind::UuidV7
-    };
-    let mut changes = Vec::new();
-    for item in kv.scan_range(
-        &table_inline_row_change_scan_start(catalog, table_id, start_order),
-        &table_inline_row_change_scan_end(catalog, table_id, end_order),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        changes.push(decode_inline_row_change_key(
-            table_id, &prefix, &item.key, order_kind,
-        )?);
-    }
-    record_runtime_method_stage("method.inline_change_feed.list_inline_row_changes", started);
-    Ok(changes)
-}
-
-pub(crate) fn list_inline_deleted_row_changes_for_schema(
+pub fn list_inline_row_deletions(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
@@ -196,13 +191,8 @@ pub(crate) fn list_inline_deleted_row_changes_for_schema(
     end_order: CatalogOrderId,
 ) -> CatalogResult<Vec<InlineRowChange>> {
     let started = RuntimeMetricStage::start();
-    if end_order < start_order {
-        return Err(CatalogError::InvalidMutation(
-            "inline change-feed end order cannot precede start order".to_owned(),
-        ));
-    }
-    let kind = InlineRowChangeKind::Deleted;
-    let prefix = table_schema_kind_inline_row_change_prefix(catalog, table_id, schema_id, kind);
+    reject_reversed_range(start_order, end_order)?;
+    let prefix = inline_row_deletion_prefix(catalog, table_id, schema_id);
     let order_kind = if start_order.kind() == end_order.kind() {
         end_order.kind()
     } else {
@@ -210,28 +200,60 @@ pub(crate) fn list_inline_deleted_row_changes_for_schema(
     };
     let mut changes = Vec::new();
     for item in kv.scan_range(
-        &table_schema_kind_inline_row_change_scan_start(
-            catalog,
-            table_id,
-            schema_id,
-            kind,
-            start_order,
-        ),
-        &table_schema_kind_inline_row_change_scan_end(
-            catalog, table_id, schema_id, kind, end_order,
-        ),
+        &inline_row_deletion_scan_start(catalog, table_id, schema_id, start_order),
+        &inline_row_deletion_scan_end(catalog, table_id, schema_id, end_order),
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        changes.push(decode_schema_kind_inline_row_change_key(
-            table_id, schema_id, kind, &prefix, &item.key, order_kind,
-        )?);
+        let deletion = InlineRowDeletion::decode(&prefix, &item, order_kind)?;
+        changes.extend(
+            deletion
+                .runs
+                .into_iter()
+                .flatten()
+                .map(|row_id| InlineRowChange {
+                    table_id,
+                    schema_id,
+                    order: deletion.order,
+                    kind: InlineRowChangeKind::Deleted,
+                    row_id,
+                }),
+        );
     }
     record_runtime_method_stage(
-        "method.inline_change_feed.list_inline_deleted_row_changes_for_schema",
+        "method.inline_change_feed.list_inline_row_deletions",
         started,
     );
     Ok(changes)
+}
+
+fn reject_reversed_range(
+    start_order: CatalogOrderId,
+    end_order: CatalogOrderId,
+) -> CatalogResult<()> {
+    if end_order < start_order {
+        return Err(CatalogError::InvalidMutation(
+            "inline change-feed end order cannot precede start order".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a commit after `start_order` deleted inline rows of this schema.
+pub(crate) fn has_inline_row_deletion_after(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    table_id: TableId,
+    schema_id: SchemaId,
+    start_order: CatalogOrderId,
+) -> CatalogResult<bool> {
+    let prefix = inline_row_deletion_prefix(catalog, table_id, schema_id);
+    let last_change = kv.scan_range(&prefix, &prefix_end(&prefix), RangeDirection::Reverse, 1)?;
+    let Some(item) = last_change.first() else {
+        return Ok(false);
+    };
+    InlineRowDeletion::decode(&prefix, item, start_order.kind())
+        .map(|deletion| deletion.order > start_order)
 }
 
 pub fn list_inline_row_payload_changes(
@@ -244,24 +266,18 @@ pub fn list_inline_row_payload_changes(
     kind: InlineRowChangeKind,
 ) -> CatalogResult<Vec<InlineRowPayloadChange>> {
     let started = RuntimeMetricStage::start();
-    let mut rows = Vec::new();
-    let mut context =
-        InlinePayloadChangeContext::load(kv, catalog, table_id, schema_id, end_order, kind)?;
-    for change in list_inline_row_changes(kv, catalog, table_id, start_order, end_order)? {
-        if change.schema_id != schema_id || change.kind != kind {
-            continue;
+    reject_reversed_range(start_order, end_order)?;
+    let rows = match kind {
+        InlineRowChangeKind::Inserted => {
+            inserted_rows(kv, catalog, table_id, schema_id, start_order..=end_order)?
         }
-        let Some(payload) = context.payload_at_change(change.row_id, change.order)? else {
-            if kind == InlineRowChangeKind::Inserted {
-                continue;
-            }
-            return Err(CatalogError::Decode(format!(
-                "inline row {} is missing at change order {}",
-                change.row_id, change.order
-            )));
-        };
-        rows.push(InlineRowPayloadChange { change, payload });
-    }
+        InlineRowChangeKind::Deleted => {
+            deleted_rows(kv, catalog, table_id, schema_id, start_order..=end_order)?
+        }
+    };
+    crate::file_history::FileHistory::load(kv, catalog, end_order)?
+        .reject_reclaimed_rows(kv, catalog, table_id)?;
+    crate::file_history::reject_rows_removed_since_pin(kv, catalog, table_id, start_order)?;
     record_runtime_method_stage(
         "method.inline_change_feed.list_inline_row_payload_changes",
         started,
@@ -269,301 +285,76 @@ pub fn list_inline_row_payload_changes(
     Ok(rows)
 }
 
-struct InlinePayloadChangeContext {
-    kind: InlineRowChangeKind,
-    insertion_files: Vec<DataFileRow>,
-    payloads: Vec<InlinePayloadChunks>,
-}
-
-struct InlinePayloadChunks {
-    begin_order: CatalogOrderId,
-    end_order: Option<CatalogOrderId>,
-    chunks: Vec<InlineTableChunkRow>,
-}
-
-impl InlinePayloadChangeContext {
-    fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        table_id: TableId,
-        schema_id: SchemaId,
-        feed_end_order: CatalogOrderId,
-        kind: InlineRowChangeKind,
-    ) -> CatalogResult<Self> {
-        let started = RuntimeMetricStage::start();
-        let insertion_files = if kind == InlineRowChangeKind::Inserted {
-            insertion_data_files_through(kv, catalog, table_id, feed_end_order)?
-        } else {
-            Vec::new()
-        };
-        record_runtime_method_stage(
-            "method.inline_change_feed.payload_context.insertion_files",
-            started,
-        );
-        let started = RuntimeMetricStage::start();
-        let end_orders =
-            inline_table_end_orders_at(kv, catalog, table_id, schema_id, feed_end_order)?;
-        record_runtime_method_stage(
-            "method.inline_change_feed.payload_context.end_orders",
-            started,
-        );
-        let started = RuntimeMetricStage::start();
-        let payloads = load_inline_payload_chunks(
-            kv,
-            catalog,
-            table_id,
-            schema_id,
-            feed_end_order,
-            &end_orders,
-        )?;
-        record_runtime_method_stage(
-            "method.inline_change_feed.payload_context.inline_payloads",
-            started,
-        );
-        Ok(Self {
-            kind,
-            insertion_files,
-            payloads,
-        })
-    }
-
-    fn payload_at_change(
-        &mut self,
-        row_id: u64,
-        change_order: CatalogOrderId,
-    ) -> CatalogResult<Option<Vec<u8>>> {
-        if self.kind == InlineRowChangeKind::Inserted
-            && self
-                .insertion_files
-                .iter()
-                .any(|file| data_file_covers_inline_begin(file, change_order))
-        {
-            return Ok(None);
-        }
-        for payload in self.payloads.iter().rev() {
-            let visible = match self.kind {
-                InlineRowChangeKind::Inserted => {
-                    payload.begin_order <= change_order
-                        && payload
-                            .end_order
-                            .is_none_or(|end_order| end_order >= change_order)
-                }
-                InlineRowChangeKind::Deleted => {
-                    payload.begin_order < change_order
-                        && payload
-                            .end_order
-                            .is_none_or(|end_order| change_order <= end_order)
-                }
-            };
-            if !visible {
-                continue;
-            }
-            let assembled = assemble_inline_payload(payload.chunks.clone())?;
-            if let Some(row) = inline_payload_row(&assembled, row_id)? {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
-    }
-}
-
-fn load_inline_payload_chunks(
+/// The rows inserted at the orders of the feed that are still inline at its
+/// end. A flush moved the others to data files.
+fn inserted_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
-    feed_end_order: CatalogOrderId,
-    end_orders: &crate::inline_data::InlineTableEndOrders,
-) -> CatalogResult<Vec<InlinePayloadChunks>> {
-    let mut payloads_by_begin =
-        std::collections::BTreeMap::<CatalogOrderId, Vec<InlineTableChunkRow>>::new();
-    let mut end_order_by_begin = std::collections::BTreeMap::new();
-    for item in kv.scan_prefix(
-        &inline_table_prefix(catalog, table_id, schema_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = decode_inline_table_item(catalog, &item.key, &item.value)?;
-        let end_order = row
-            .validity
-            .end_order
-            .or_else(|| end_orders.end_order_for(row.validity.begin_order));
-        if row.validity.begin_order <= feed_end_order {
-            end_order_by_begin.insert(row.validity.begin_order, end_order);
-            payloads_by_begin
-                .entry(row.validity.begin_order)
-                .or_default()
-                .push(row);
+    feed: RangeInclusive<CatalogOrderId>,
+) -> CatalogResult<Vec<InlineRowPayloadChange>> {
+    let mut changes = Vec::new();
+    for (order, payload) in inline_payloads_between(kv, catalog, table_id, schema_id, feed)? {
+        for (row_id, mut payload) in inline_payload_rows(&payload)? {
+            payload.push(b'\n');
+            changes.push(InlineRowPayloadChange {
+                change: InlineRowChange {
+                    table_id,
+                    schema_id,
+                    order,
+                    kind: InlineRowChangeKind::Inserted,
+                    row_id,
+                },
+                payload,
+            });
         }
     }
-    Ok(payloads_by_begin
+    changes.sort_by_key(|row| (row.change.order, row.change.row_id));
+    Ok(changes)
+}
+
+/// The rows deleted at the orders of the feed, with their last values. A row
+/// that a flush moved to data and delete files is not among them.
+fn deleted_rows(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    table_id: TableId,
+    schema_id: SchemaId,
+    feed: RangeInclusive<CatalogOrderId>,
+) -> CatalogResult<Vec<InlineRowPayloadChange>> {
+    let (start_order, end_order) = feed.into_inner();
+    let deletions =
+        list_inline_row_deletions(kv, catalog, table_id, schema_id, start_order, end_order)?;
+    if deletions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let deleted_ids = deletions
+        .iter()
+        .map(|change| change.row_id)
+        .collect::<BTreeSet<_>>();
+    let oldest = CatalogOrderId::from_bytes(end_order.kind(), [0; CatalogOrderId::LEN]);
+    let mut versions = BTreeMap::<(u64, CatalogOrderId), Vec<u8>>::new();
+    for (order, payload) in
+        inline_payloads_between(kv, catalog, table_id, schema_id, oldest..=end_order)?
+    {
+        for (row_id, mut payload) in inline_payload_rows(&payload)? {
+            if deleted_ids.contains(&row_id) {
+                payload.push(b'\n');
+                versions.insert((row_id, order), payload);
+            }
+        }
+    }
+    Ok(deletions
         .into_iter()
-        .map(|(begin_order, chunks)| InlinePayloadChunks {
-            begin_order,
-            end_order: end_order_by_begin.remove(&begin_order).flatten(),
-            chunks,
+        .filter_map(|change| {
+            versions
+                .range((change.row_id, oldest)..(change.row_id, change.order))
+                .next_back()
+                .map(|(_, payload)| payload.clone())
+                .map(|payload| InlineRowPayloadChange { change, payload })
         })
         .collect())
-}
-
-pub(crate) fn insertion_data_files_through(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let mut rows = std::collections::BTreeMap::new();
-    for item in kv.scan_range(
-        &data_file_begin_prefix(catalog, table_id),
-        &data_file_begin_scan_end(catalog, table_id, snapshot_order),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = data_file_from_begin_index_item(kv, catalog, table_id, &item.key, &item.value)?;
-        rows.insert(row.data_file_id, row);
-    }
-    for row in list_table_partial_data_files(kv, catalog, table_id)? {
-        if data_file_covers_snapshot_order(&row, snapshot_order) {
-            rows.insert(row.data_file_id, row);
-        }
-    }
-    let mut rows = rows.into_values().collect::<Vec<_>>();
-    rows.sort_by_key(|file| (file.validity.begin_order, file.data_file_id));
-    Ok(without_compacted_sources(rows))
-}
-
-fn list_table_partial_data_files(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(
-        &data_file_begin_prefix(catalog, table_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = data_file_from_begin_index_item(kv, catalog, table_id, &item.key, &item.value)?;
-        if row.max_partial_order.is_some() {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
-}
-
-fn data_file_from_begin_index_item(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    key: &[u8],
-    value: &[u8],
-) -> CatalogResult<DataFileRow> {
-    match DataFileRow::decode(value) {
-        Ok(mut row) => {
-            row.validity.begin_order = data_file_begin_order_from_key(
-                catalog,
-                table_id,
-                key,
-                row.validity.begin_order.kind(),
-            )?;
-            Ok(row)
-        }
-        Err(_) => {
-            let data_file_id = decode_data_file_id(value)?;
-            let Some(value) = kv.get(&data_file_key(catalog, data_file_id))? else {
-                return Err(CatalogError::NotFound("data file"));
-            };
-            DataFileRow::decode(&value)
-        }
-    }
-}
-
-fn data_file_begin_order_from_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    key: &[u8],
-    kind: CatalogOrderKind,
-) -> CatalogResult<CatalogOrderId> {
-    let prefix = data_file_begin_prefix(catalog, table_id);
-    let Some(tail) = key.strip_prefix(prefix.as_slice()) else {
-        return Err(CatalogError::InvalidKey(
-            "data file begin key has wrong prefix".to_owned(),
-        ));
-    };
-    let minimum_len = CatalogOrderId::LEN + 1 + 8;
-    if tail.len() != minimum_len || tail[CatalogOrderId::LEN] != b'/' {
-        return Err(CatalogError::InvalidKey(format!(
-            "data file begin key tail must be {minimum_len} bytes with separator, got {}",
-            tail.len()
-        )));
-    }
-    let bytes: [u8; CatalogOrderId::LEN] = tail[..CatalogOrderId::LEN]
-        .try_into()
-        .map_err(|_| CatalogError::InvalidKey("data file begin order is truncated".to_owned()))?;
-    Ok(CatalogOrderId::from_bytes(kind, bytes))
-}
-
-pub(crate) fn data_file_covers_inline_begin(
-    file: &DataFileRow,
-    inline_begin_order: CatalogOrderId,
-) -> bool {
-    data_file_covers_snapshot_order(file, inline_begin_order)
-}
-
-fn data_file_covers_snapshot_order(file: &DataFileRow, snapshot_order: CatalogOrderId) -> bool {
-    file.max_partial_order.is_some_and(|max_partial_order| {
-        let span_start = file.validity.begin_order.min(max_partial_order);
-        let span_end = file.validity.begin_order.max(max_partial_order);
-        span_start <= snapshot_order && snapshot_order <= span_end
-    })
-}
-
-fn decode_data_file_id(bytes: &[u8]) -> CatalogResult<DataFileId> {
-    if bytes.len() != 8 {
-        return Err(CatalogError::Decode(format!(
-            "data file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(DataFileId(u64::from_be_bytes(bytes.try_into().map_err(
-        |_| CatalogError::Decode("data file id pointer is truncated".to_owned()),
-    )?)))
-}
-
-fn without_compacted_sources(rows: Vec<DataFileRow>) -> Vec<DataFileRow> {
-    let compacted_ranges = rows
-        .iter()
-        .filter_map(|file| {
-            if file.validity.end_order.is_some() {
-                return None;
-            }
-            file.max_partial_order
-                .map(|max_order| (file.data_file_id, file.validity.begin_order, max_order))
-        })
-        .collect::<Vec<_>>();
-    rows.into_iter()
-        .filter(|file| {
-            !compacted_ranges
-                .iter()
-                .any(|(replacement_id, begin_order, max_order)| {
-                    *replacement_id != file.data_file_id
-                        && *begin_order <= file.validity.begin_order
-                        && file.validity.begin_order <= *max_order
-                })
-        })
-        .collect()
-}
-
-fn inline_payload_row(payload: &[u8], wanted_row_id: u64) -> CatalogResult<Option<Vec<u8>>> {
-    let text = inline_payload_text(payload)?;
-    for line in text.lines() {
-        if inline_row_id(line)? == wanted_row_id {
-            let mut row = line.as_bytes().to_vec();
-            row.push(b'\n');
-            return Ok(Some(row));
-        }
-    }
-    Ok(None)
 }
 
 fn inline_payload_text(payload: &[u8]) -> CatalogResult<&str> {
@@ -583,100 +374,64 @@ pub(crate) fn inline_row_id(line: &str) -> CatalogResult<u64> {
     }
 }
 
-fn decode_inline_row_change_key(
-    table_id: TableId,
-    prefix: &[u8],
-    key: &[u8],
-    order_kind: CatalogOrderKind,
-) -> CatalogResult<InlineRowChange> {
-    let Some(tail) = key.strip_prefix(prefix) else {
-        return Err(CatalogError::InvalidKey(
-            "inline row change key has wrong prefix".to_owned(),
-        ));
-    };
-    let expected_len = CatalogOrderId::LEN + 1 + 1 + 1 + 8 + 1 + 8;
-    if tail.len() != expected_len {
-        return Err(CatalogError::InvalidKey(format!(
-            "inline row change key tail must be {expected_len} bytes, got {}",
-            tail.len()
-        )));
-    }
-    let order_end = CatalogOrderId::LEN;
-    if tail[order_end] != b'/' || tail[order_end + 2] != b'/' || tail[order_end + 11] != b'/' {
-        return Err(CatalogError::InvalidKey(
-            "inline row change key separator is invalid".to_owned(),
-        ));
-    }
-    let order = CatalogOrderId::from_bytes(
-        order_kind,
-        tail[..order_end].try_into().map_err(|_| {
-            CatalogError::InvalidKey("inline row change order is truncated".to_owned())
-        })?,
-    );
-    let kind = InlineRowChangeKind::from_code(tail[order_end + 1])?;
-    let schema_start = order_end + 3;
-    let row_id_start = schema_start + 9;
-    let schema_id = SchemaId(u64::from_be_bytes(
-        tail[schema_start..schema_start + 8]
-            .try_into()
-            .map_err(|_| {
-                CatalogError::InvalidKey("inline row change schema id is truncated".to_owned())
-            })?,
-    ));
-    let row_id = u64::from_be_bytes(tail[row_id_start..].try_into().map_err(|_| {
-        CatalogError::InvalidKey("inline row change row id is truncated".to_owned())
-    })?);
-    Ok(InlineRowChange {
-        table_id,
-        schema_id,
-        order,
-        kind,
-        row_id,
-    })
+/// The inline rows of one deletion entry, as runs of consecutive ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineRowDeletion {
+    pub(crate) order: CatalogOrderId,
+    pub(crate) runs: Vec<RangeInclusive<u64>>,
 }
 
-pub(crate) fn decode_schema_kind_inline_row_change_key(
-    table_id: TableId,
-    schema_id: SchemaId,
-    kind: InlineRowChangeKind,
-    prefix: &[u8],
-    key: &[u8],
-    order_kind: CatalogOrderKind,
-) -> CatalogResult<InlineRowChange> {
-    let Some(tail) = key.strip_prefix(prefix) else {
-        return Err(CatalogError::InvalidKey(
-            "schema-kind inline row change key has wrong prefix".to_owned(),
-        ));
-    };
-    let expected_len = CatalogOrderId::LEN + 1 + 8;
-    if tail.len() != expected_len {
-        return Err(CatalogError::InvalidKey(format!(
-            "schema-kind inline row change key tail must be {expected_len} bytes, got {}",
-            tail.len()
-        )));
+impl InlineRowDeletion {
+    pub(crate) fn decode(
+        prefix: &[u8],
+        item: &RangeItem,
+        order_kind: CatalogOrderKind,
+    ) -> CatalogResult<Self> {
+        let invalid =
+            |reason: &str| CatalogError::InvalidKey(format!("inline row deletion key {reason}"));
+        let tail = item
+            .key
+            .strip_prefix(prefix)
+            .ok_or_else(|| invalid("has the wrong prefix"))?;
+        let (order, tail) = tail
+            .split_first_chunk::<{ CatalogOrderId::LEN }>()
+            .ok_or_else(|| invalid("has a truncated order"))?;
+        let first_row_id = tail
+            .strip_prefix(b"/")
+            .and_then(|row_id| row_id.try_into().ok())
+            .map(u64::from_be_bytes)
+            .ok_or_else(|| invalid("has an invalid row id"))?;
+        Ok(Self {
+            order: CatalogOrderId::from_bytes(order_kind, *order),
+            runs: decode_deletion_runs(first_row_id, &item.value)?,
+        })
     }
-    let order_end = CatalogOrderId::LEN;
-    if tail[order_end] != b'/' {
-        return Err(CatalogError::InvalidKey(
-            "schema-kind inline row change key separator is invalid".to_owned(),
-        ));
+}
+
+pub(crate) fn decode_deletion_runs(
+    first_row_id: u64,
+    value: &[u8],
+) -> CatalogResult<Vec<RangeInclusive<u64>>> {
+    let exceeded = || CatalogError::Decode("inline row deletion exceeds the row ids".to_owned());
+    let mut runs = Vec::new();
+    let mut offset = 0;
+    let mut start = first_row_id;
+    loop {
+        let length = decode_varint(value, &mut offset, "inline row deletion length")?;
+        let extent = length.checked_sub(1).ok_or_else(|| {
+            CatalogError::Decode("inline row deletion has an empty run".to_owned())
+        })?;
+        let end = start.checked_add(extent).ok_or_else(exceeded)?;
+        runs.push(start..=end);
+        if offset == value.len() {
+            return Ok(runs);
+        }
+        let skipped = decode_varint(value, &mut offset, "inline row deletion gap")?;
+        start = end
+            .checked_add(1)
+            .and_then(|next| next.checked_add(skipped))
+            .ok_or_else(exceeded)?;
     }
-    let order = CatalogOrderId::from_bytes(
-        order_kind,
-        tail[..order_end].try_into().map_err(|_| {
-            CatalogError::InvalidKey("schema-kind inline row change order is truncated".to_owned())
-        })?,
-    );
-    let row_id = u64::from_be_bytes(tail[order_end + 1..].try_into().map_err(|_| {
-        CatalogError::InvalidKey("schema-kind inline row change row id is truncated".to_owned())
-    })?);
-    Ok(InlineRowChange {
-        table_id,
-        schema_id,
-        order,
-        kind,
-        row_id,
-    })
 }
 
 #[cfg(feature = "runtime-metrics")]

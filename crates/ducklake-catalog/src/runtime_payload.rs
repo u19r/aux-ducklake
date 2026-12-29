@@ -1,12 +1,5 @@
 use crate::CatalogResult;
 
-pub(crate) fn payload_u32_value(payload: &[u8], key: &str, missing: &str) -> CatalogResult<u32> {
-    let value = payload_u64_value(payload, key, missing)?;
-    value.try_into().map_err(|error| {
-        crate::CatalogError::Decode(format!("invalid runtime {key} {value}: {error}"))
-    })
-}
-
 pub(crate) fn payload_string_value(
     payload: &[u8],
     key: &str,

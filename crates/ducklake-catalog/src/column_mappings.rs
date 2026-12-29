@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use crate::{
-    CatalogId, CatalogResult, ColumnId, KvBatch, MutableCatalogKv, OrderedCatalogKv,
-    RangeDirection, TableId,
+    CatalogId, CatalogResult, ColumnId, OrderedCatalogKv, RangeDirection, TableId,
+    constants::MAX_VALUE_CHUNK_BYTES,
     keys::{KeyFamily, family_prefix},
 };
 
@@ -33,17 +35,47 @@ impl ColumnMappingRow {
     }
 }
 
+/// Stages new mappings. A mapping id comes from the file id sequence, and data
+/// files point to it, so an id that is already used is a conflict.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn stage_column_mappings(
+    unit: &crate::fdb_commit_unit::FdbCommitUnit,
+    rows: &[ColumnMappingRow],
+) -> CatalogResult<()> {
+    let mapping_ids = rows.iter().map(|row| row.mapping_id).collect::<Vec<_>>();
+    for (proposed, claimed) in unit.claim_file_ids(&mapping_ids)? {
+        if proposed != claimed {
+            return Err(crate::CatalogError::InvalidMutation(format!(
+                "conflict creating column mapping {proposed}: the id is already used"
+            )));
+        }
+    }
+    for row in rows {
+        for (key, value) in mapping_entries(unit.catalog, row) {
+            unit.trx.set(&unit.kv.namespaced_key(&key), &value);
+        }
+        crate::conflict_watermarks::stage_fdb_max_file_id_watermark(
+            &unit.kv,
+            &unit.trx,
+            unit.catalog,
+            row.mapping_id,
+        );
+        unit.mark_changed();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn put_column_mappings(
-    kv: &mut impl MutableCatalogKv,
+    kv: &mut impl crate::MutableCatalogKv,
     catalog: CatalogId,
     rows: Vec<ColumnMappingRow>,
 ) -> CatalogResult<()> {
-    let mut batch = KvBatch::default();
+    let mut batch = crate::KvBatch::default();
     for row in rows {
-        batch.put(
-            column_mapping_key(catalog, row.mapping_id),
-            encode_mapping(&row),
-        );
+        for (key, value) in mapping_entries(catalog, &row) {
+            batch.put(key, value);
+        }
     }
     kv.commit(batch)
 }
@@ -53,14 +85,23 @@ pub fn list_column_mappings(
     catalog: CatalogId,
     start_from: Option<u64>,
 ) -> CatalogResult<Vec<ColumnMappingRow>> {
-    let mut rows = kv
-        .scan_prefix(
-            &family_prefix(catalog, KeyFamily::ColumnMapping),
-            RangeDirection::Forward,
-            usize::MAX,
-        )?
-        .into_iter()
-        .map(|item| ColumnMappingRow::decode(&item.value))
+    let prefix = family_prefix(catalog, KeyFamily::ColumnMapping);
+    let mut encoded = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+    for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
+        let id = item
+            .key
+            .get(prefix.len()..prefix.len() + size_of::<u64>())
+            .ok_or_else(|| {
+                crate::CatalogError::InvalidKey("column mapping key is truncated".to_owned())
+            })?;
+        encoded
+            .entry(id.to_vec())
+            .or_default()
+            .extend_from_slice(&item.value);
+    }
+    let mut rows = encoded
+        .values()
+        .map(|value| ColumnMappingRow::decode(value))
         .collect::<CatalogResult<Vec<_>>>()?;
     rows.sort_by_key(|row| row.mapping_id);
     if let Some(start) = start_from {
@@ -69,10 +110,22 @@ pub fn list_column_mappings(
     Ok(rows)
 }
 
-fn column_mapping_key(catalog: CatalogId, mapping_id: u64) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::ColumnMapping);
-    key.extend_from_slice(&mapping_id.to_be_bytes());
-    key
+/// The entries that store a mapping. The mapping of a wide table does not fit
+/// into one value.
+pub(crate) fn mapping_entries(
+    catalog: CatalogId,
+    row: &ColumnMappingRow,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    encode_mapping(row)
+        .chunks(MAX_VALUE_CHUNK_BYTES)
+        .zip(0_u32..)
+        .map(|(chunk, index)| {
+            let mut key = family_prefix(catalog, KeyFamily::ColumnMapping);
+            key.extend_from_slice(&row.mapping_id.to_be_bytes());
+            key.extend_from_slice(&index.to_be_bytes());
+            (key, chunk.to_vec())
+        })
+        .collect()
 }
 
 fn encode_mapping(row: &ColumnMappingRow) -> Vec<u8> {

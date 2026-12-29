@@ -7,30 +7,27 @@ mod tests {
 
     use super::super::{
         ListSnapshotsPayload, SchemaVersionSnapshotScope, SnapshotMetadataChangeIndex,
-        SnapshotReadContext, catalog_schema_change_orders, list_snapshots_payload,
-        snapshot_by_ducklake_sequence, snapshot_by_public_sequence, snapshot_changes_after_payload,
+        list_snapshots_payload, snapshot_by_public_sequence, snapshot_changes_after_payload,
         snapshot_changes_made, snapshot_schema_version, snapshot_schema_versions_by_order,
     };
     use crate::{
         CatalogId, CatalogOrderId, ColumnDrop, ColumnId, DataFileId, DataFileRow, DeleteFileId,
         DeleteFileRow, DuckLakeSnapshotId, FakeOrderedCatalogKv, InlineFileDeletionRow,
-        InlineRowChangeKind, InlineTableFlush, InlinedTableRow, KvBatch, MacroId,
-        MacroImplementationRow, MacroRow, OrderedCatalogKv, RangeDirection, RangeItem,
-        RawSnapshotSequence, SchemaId, SchemaRow, SnapshotRow, SnapshotTimestampBound,
-        TableColumnRow, TableId, TablePartitionChange, TablePartitionFieldRow, TablePartitionRow,
-        TableRow, ValidityWindow, commit_append_data_files,
-        commit_append_data_files_with_inline_flushes, commit_append_table_columns,
-        commit_change_table_partition, commit_create_macro_rows, commit_create_schema_rows,
-        commit_create_table_row, commit_drop_table_columns, commit_inline_file_deletions,
-        commit_register_delete_files,
+        InlineTableFlush, InlinedTableRow, KvBatch, MacroId, MacroImplementationRow, MacroRow,
+        OrderedCatalogKv, RangeDirection, RangeItem, RawSnapshotSequence, SchemaId, SchemaRow,
+        SnapshotRow, SnapshotTimestampBound, TableColumnRow, TableId, TablePartitionChange,
+        TablePartitionFieldRow, TablePartitionRow, TableRow, ValidityWindow,
+        commit_append_data_files, commit_append_data_files_with_inline_flushes,
+        commit_append_table_columns, commit_change_table_partition, commit_create_macro_rows,
+        commit_create_schema_rows, commit_create_table_row, commit_drop_table_columns,
+        commit_inline_file_deletions, commit_register_delete_files,
         conflict::write_data_file_change,
         data_file_store::stage_append_data_file,
         expire_snapshots, initialize_catalog_if_absent,
-        inline_change_feed::stage_inline_row_change,
         keys::{
             KeyFamily, conflict_max_catalog_id_key, conflict_max_file_id_key,
             conflict_watermarks_initialized_key, family_prefix, inline_table_change_prefix,
-            order_delete_file_change_key, order_delete_file_change_prefix, schema_object_key,
+            order_delete_file_change_key, order_delete_file_change_prefix,
             snapshot_data_file_change_prefix, snapshot_timestamp_prefix,
             table_delete_file_change_key, table_object_key,
         },
@@ -45,50 +42,7 @@ mod tests {
     };
 
     #[test]
-    fn given_snapshot_context_when_cloned_then_loaded_facts_are_shared() {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        let context = SnapshotReadContext::for_current_catalog(&kv, catalog).unwrap();
-
-        let cloned = context.clone();
-
-        assert!(context.shares_loaded_facts_with(&cloned));
-    }
-
-    #[test]
-    fn given_large_public_order_map_when_cloning_then_answers_remain_equal() {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        let mut batch = KvBatch::new();
-        for value in 1..=5_000_u128 {
-            stage_snapshot(
-                &mut batch,
-                catalog,
-                &SnapshotRow::new(
-                    CatalogOrderId::uuid_v7(value),
-                    RawSnapshotSequence(value as u64),
-                ),
-            );
-        }
-        kv.commit(batch).unwrap();
-        let context = SnapshotReadContext::for_current_catalog(&kv, catalog).unwrap();
-        let sequences = context.sequences_by_order();
-        assert_eq!(sequences.as_ref().len(), 5_000);
-        let started = std::time::Instant::now();
-        for _ in 0..100 {
-            let cloned = sequences.clone();
-            assert_eq!(cloned.as_ref().len(), 5_000);
-            std::hint::black_box(cloned);
-        }
-        eprintln!("public-order-map 100 clones {:?}", started.elapsed());
-        let cloned = sequences.clone();
-        assert_eq!(sequences.as_ref(), cloned.as_ref());
-        assert!(std::ptr::eq(sequences.as_ref(), cloned.as_ref()));
-    }
-
-    #[test]
-    fn given_snapshot_context_when_selecting_by_timestamp_then_bounds_use_loaded_snapshots() {
+    fn given_snapshots_when_selecting_by_timestamp_then_the_nearest_one_is_found() {
         let catalog = CatalogId(1);
         let mut kv = FakeOrderedCatalogKv::new();
         let mut batch = KvBatch::new();
@@ -107,16 +61,18 @@ mod tests {
         }
         kv.commit(batch).unwrap();
 
-        let context = SnapshotReadContext::for_current_catalog(&kv, catalog).unwrap();
-
-        let lower = context
-            .snapshot_at_timestamp(1_500, SnapshotTimestampBound::Lower)
-            .unwrap();
-        let upper = context
-            .snapshot_at_timestamp(1_500, SnapshotTimestampBound::Upper)
-            .unwrap();
-        assert_eq!(lower.sequence, RawSnapshotSequence(2));
-        assert_eq!(upper.sequence, RawSnapshotSequence(1));
+        let selected = |timestamp, bound| {
+            crate::snapshot_by_timestamp(&kv, catalog, timestamp, bound)
+                .unwrap()
+                .map(|row| row.sequence.0)
+        };
+        assert_eq!(selected(1_500, SnapshotTimestampBound::Lower), Some(2));
+        assert_eq!(selected(1_500, SnapshotTimestampBound::Upper), Some(1));
+        assert_eq!(selected(2_000, SnapshotTimestampBound::Lower), Some(2));
+        assert_eq!(selected(2_000, SnapshotTimestampBound::Upper), Some(2));
+        assert_eq!(selected(999, SnapshotTimestampBound::Upper), None);
+        assert_eq!(selected(3_001, SnapshotTimestampBound::Lower), None);
+        assert_eq!(selected(i64::MAX, SnapshotTimestampBound::Upper), Some(3));
     }
 
     #[test]
@@ -252,60 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn given_cached_active_schema_orders_when_context_ends_then_expiry_is_visible_on_reuse() {
-        let catalog = CatalogId(1);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        let created = commit_create_table_row(
-            &mut inner,
-            catalog,
-            TableRow::new(TableId(10), "orders", CatalogOrderId::uuid_v7(0)),
-        )
-        .unwrap();
-        let original = latest_snapshot(&inner, catalog).unwrap().unwrap();
-        commit_append_table_columns(
-            &mut inner,
-            catalog,
-            TableId(10),
-            vec![TableColumnRow::new(
-                ColumnId(2),
-                "added",
-                "INTEGER",
-                true,
-                None,
-            )],
-        )
-        .unwrap();
-        let mut kv = SnapshotTimestampScanRecordingKv::new(inner, catalog);
-        let guard = crate::store::begin_runtime_read_request(Some(42));
-        let raw = snapshot_schema_versions_by_order(&kv, catalog, SchemaVersionSnapshotScope::All)
-            .unwrap();
-        let active =
-            snapshot_schema_versions_by_order(&kv, catalog, SchemaVersionSnapshotScope::Active)
-                .unwrap();
-        let repeated =
-            snapshot_schema_versions_by_order(&kv, catalog, SchemaVersionSnapshotScope::Active)
-                .unwrap();
-        assert!(std::ptr::eq(active.as_ref(), repeated.as_ref()));
-        assert_eq!(kv.snapshot_timestamp_scan_count(), 1);
-        assert_eq!(active.get(&created.validity.begin_order), Some(&1));
-        expire_snapshots(&mut kv.inner, catalog, &[original.sequence]).unwrap();
-        super::super::end_snapshot_schema_read_context(kv.catalog_cache_namespace(), catalog, 42);
-        drop(guard);
-        let _guard = crate::store::begin_runtime_read_request(Some(42));
-        let refreshed =
-            snapshot_schema_versions_by_order(&kv, catalog, SchemaVersionSnapshotScope::Active)
-                .unwrap();
-        assert_eq!(refreshed.get(&created.validity.begin_order), None);
-        assert_eq!(kv.snapshot_timestamp_scan_count(), 2);
-        let raw_again =
-            snapshot_schema_versions_by_order(&kv, catalog, SchemaVersionSnapshotScope::All)
-                .unwrap();
-        assert!(std::ptr::eq(raw.as_ref(), raw_again.as_ref()));
-        assert_eq!(raw_again.get(&created.validity.begin_order), Some(&1));
-    }
-
-    #[test]
     fn given_expired_snapshot_when_indexing_schema_versions_then_active_and_raw_scopes_stay_separate()
      {
         let catalog = CatalogId(1);
@@ -344,27 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn given_many_equivalent_table_versions_when_indexing_schema_changes_then_work_stays_bounded() {
-        let version_count = 5_000;
-        let tables = (0..version_count)
-            .map(|version| {
-                let begin = CatalogOrderId::uuid_v7(version);
-                let mut table = table_with_columns(TableId(1), "events", begin);
-                table.validity = ValidityWindow::new(
-                    begin,
-                    (version + 1 < version_count).then(|| CatalogOrderId::uuid_v7(version + 1)),
-                );
-                table
-            })
-            .collect::<Vec<_>>();
-        let initial_order = tables[0].validity.begin_order;
-
-        let changes = catalog_schema_change_orders(&[], &tables, &[], &[]);
-
-        assert_eq!(changes, [initial_order].into_iter().collect());
-    }
-
-    #[test]
     fn given_many_equivalent_table_versions_when_rendering_changes_then_work_stays_bounded() {
         let catalog = CatalogId(1);
         let kv = FakeOrderedCatalogKv::new();
@@ -393,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn given_added_and_removed_files_without_delete_evidence_when_getting_snapshot_changes_then_reports_merge_adjacent()
+    fn given_added_and_removed_files_with_rewrite_marker_when_getting_snapshot_changes_then_reports_rewrite_delete()
      {
         let catalog = CatalogId(1);
         let table_id = TableId(10);
@@ -417,45 +298,12 @@ mod tests {
             crate::DataFileChangeKind::Added,
             DataFileId(2),
         );
-        kv.commit(batch).unwrap();
-
-        let changes = snapshot_changes_made(&kv, catalog, order).unwrap();
-
-        assert_eq!(changes, "merge_adjacent:10");
-    }
-
-    #[test]
-    fn given_added_and_removed_files_with_delete_evidence_when_getting_snapshot_changes_then_reports_rewrite_delete()
-     {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let order = CatalogOrderId::uuid_v7(7);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        let mut batch = KvBatch::new();
-        write_data_file_change(
+        stage_snapshot_operation(
             &mut batch,
             catalog,
-            table_id,
             order,
-            crate::DataFileChangeKind::Removed,
-            DataFileId(1),
-        );
-        write_data_file_change(
-            &mut batch,
-            catalog,
+            SnapshotOperationKind::RewriteDelete,
             table_id,
-            order,
-            crate::DataFileChangeKind::Added,
-            DataFileId(2),
-        );
-        batch.put(
-            table_delete_file_change_key(catalog, table_id, order, DeleteFileId(20)),
-            Vec::new(),
-        );
-        batch.put(
-            order_delete_file_change_key(catalog, order, table_id, DeleteFileId(20)),
-            Vec::new(),
         );
         kv.commit(batch).unwrap();
 
@@ -503,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn given_rewrite_has_only_historical_delete_evidence_when_getting_snapshot_changes_then_requires_explicit_rewrite_marker()
+    fn given_added_and_removed_files_without_rewrite_marker_when_getting_snapshot_changes_then_reports_insert_and_delete()
      {
         let catalog = CatalogId(1);
         let table_id = TableId(10);
@@ -536,13 +384,13 @@ mod tests {
         )
         .unwrap();
 
-        let rewrite_order = CatalogOrderId::uuid_v7(7);
+        let order = CatalogOrderId::uuid_v7(7);
         let mut batch = KvBatch::new();
         write_data_file_change(
             &mut batch,
             catalog,
             table_id,
-            rewrite_order,
+            order,
             crate::DataFileChangeKind::Removed,
             DataFileId(1),
         );
@@ -550,15 +398,15 @@ mod tests {
             &mut batch,
             catalog,
             table_id,
-            rewrite_order,
+            order,
             crate::DataFileChangeKind::Added,
             DataFileId(2),
         );
         kv.commit(batch).unwrap();
 
-        let changes = snapshot_changes_made(&kv, catalog, rewrite_order).unwrap();
+        let changes = snapshot_changes_made(&kv, catalog, order).unwrap();
 
-        assert_eq!(changes, "merge_adjacent:10");
+        assert_eq!(changes, "inserted_into_table:10,deleted_from_table:10");
     }
 
     #[test]
@@ -663,156 +511,6 @@ mod tests {
             0,
             "flush classification must use the order-first snapshot operation index"
         );
-    }
-
-    #[test]
-    fn given_table_created_and_partitioned_for_same_ducklake_commit_then_public_snapshots_are_coalesced()
-     {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            table_with_columns(table_id, "orders", CatalogOrderId::uuid_v7(0)),
-        )
-        .unwrap();
-        commit_change_table_partition(
-            &mut kv,
-            catalog,
-            &TablePartitionChange::new(table_id, Some(identity_partition(ColumnId(1)))),
-            Some(crate::RawSnapshotSequence(1)),
-        )
-        .unwrap();
-
-        let payload = decode_test_text(
-            list_snapshots_payload(
-                &kv,
-                catalog,
-                ListSnapshotsPayload {
-                    older_than_micros: None,
-                    requested_ducklake_ids: None,
-                    protect_latest: false,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("snapshot_count=2"));
-        assert!(payload.contains("snapshot\t0\t"));
-        assert!(payload.contains("snapshot\t1\t"));
-        assert!(payload.contains("created_table:\"main\".\"orders\",altered_table:10"));
-        assert_eq!(public_snapshot_schema_version(&payload, 1), Some(1));
-        for snapshot_row in payload
-            .lines()
-            .filter(|line| line.starts_with("snapshot\t"))
-        {
-            assert_eq!(snapshot_row.split('\t').count(), 8);
-        }
-    }
-
-    #[test]
-    fn given_transaction_schema_and_table_then_later_partition_alter_public_schema_version_counts_transaction_once()
-     {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_schema_snapshot(&mut kv, catalog, 10, SchemaId(1), "s1", 1);
-        stage_table_snapshot_in_schema(&mut kv, catalog, 20, table_id, SchemaId(1), "orders", 1);
-
-        let alter_order = CatalogOrderId::uuid_v7(30);
-        let mut previous = table_with_columns(table_id, "orders", CatalogOrderId::uuid_v7(20));
-        previous.schema_id = SchemaId(1);
-        previous.validity = ValidityWindow::new(CatalogOrderId::uuid_v7(20), Some(alter_order));
-        let mut next = previous.clone();
-        next.validity = ValidityWindow::new(alter_order, None);
-        next.partition = Some(identity_partition(ColumnId(1)));
-        let mut batch = KvBatch::new();
-        stage_snapshot(
-            &mut batch,
-            catalog,
-            &SnapshotRow::new(alter_order, crate::RawSnapshotSequence(2)),
-        );
-        batch.put(
-            table_object_key(catalog, table_id, previous.validity.begin_order),
-            previous.encode(),
-        );
-        batch.put(
-            table_object_key(catalog, table_id, alter_order),
-            next.encode(),
-        );
-        kv.commit(batch).unwrap();
-
-        let payload = decode_test_text(
-            list_snapshots_payload(
-                &kv,
-                catalog,
-                ListSnapshotsPayload {
-                    older_than_micros: None,
-                    requested_ducklake_ids: None,
-                    protect_latest: false,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("snapshot_count=3"), "{payload}");
-        assert_eq!(public_snapshot_schema_version(&payload, 1), Some(1));
-        assert_eq!(public_snapshot_schema_version(&payload, 2), Some(2));
-        assert!(payload.contains("created_schema:\"s1\""), "{payload}");
-        assert!(
-            payload.contains("created_table:\"s1\".\"orders\""),
-            "{payload}"
-        );
-        assert!(payload.contains("altered_table:10"), "{payload}");
-    }
-
-    #[test]
-    fn given_implicit_main_schema_created_before_first_table_then_public_snapshot_is_one_commit() {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_create_schema_rows(
-            &mut kv,
-            catalog,
-            vec![SchemaRow::new(
-                SchemaId(0),
-                "main-uuid",
-                "main",
-                "main/",
-                CatalogOrderId::uuid_v7(0),
-            )],
-        )
-        .unwrap();
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            table_with_columns(table_id, "orders", CatalogOrderId::uuid_v7(0)),
-        )
-        .unwrap();
-
-        let payload = decode_test_text(
-            list_snapshots_payload(
-                &kv,
-                catalog,
-                ListSnapshotsPayload {
-                    older_than_micros: None,
-                    requested_ducklake_ids: None,
-                    protect_latest: false,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("snapshot_count=2"));
-        assert!(payload.contains("snapshot\t1\t"));
-        assert!(payload.contains("created_schema:\"main\",created_table:\"main\".\"orders\""));
     }
 
     #[test]
@@ -922,43 +620,10 @@ mod tests {
             "catalog_snapshot_exists=false\n"
         );
         assert!(
-            snapshot_by_ducklake_sequence(&kv, catalog, DuckLakeSnapshotId(expired.sequence.0))
+            crate::snapshot_by_raw_sequence(&kv, catalog, expired.sequence)
                 .unwrap()
                 .is_some()
         );
-    }
-
-    #[test]
-    fn given_multiple_rows_share_ducklake_id_when_requested_then_storage_returns_one_snapshot() {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_schema_snapshot(&mut kv, catalog, 10, SchemaId(1), "s1", 1);
-        stage_table_snapshot_in_schema(&mut kv, catalog, 20, TableId(10), SchemaId(1), "orders", 1);
-        stage_data_snapshot(&mut kv, catalog, 30, 2, DataFileId(20), TableId(10));
-        stage_data_snapshot(&mut kv, catalog, 40, 3, DataFileId(21), TableId(10));
-
-        let payload = decode_test_text(
-            list_snapshots_payload(
-                &kv,
-                catalog,
-                ListSnapshotsPayload {
-                    older_than_micros: None,
-                    requested_ducklake_ids: Some(vec![
-                        DuckLakeSnapshotId(1),
-                        DuckLakeSnapshotId(2),
-                    ]),
-                    protect_latest: true,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("snapshot_count=2"), "{payload}");
-        assert_eq!(payload.matches("snapshot\t1\t").count(), 1, "{payload}");
-        assert_eq!(payload.matches("snapshot\t2\t").count(), 1, "{payload}");
-        assert!(!payload.contains("snapshot\t3\t"), "{payload}");
     }
 
     #[test]
@@ -987,8 +652,13 @@ mod tests {
             snapshot_schema_version(&kv, catalog, current.order).unwrap(),
             1
         );
+        // Files that the current snapshot reads still name their snapshot.
         assert_eq!(
             public_snapshot_sequence_for_order(&kv, catalog, first_file_order).unwrap(),
+            Some(DuckLakeSnapshotId(2))
+        );
+        assert_eq!(
+            snapshot_by_public_sequence(&kv, catalog, DuckLakeSnapshotId(2)).unwrap(),
             None
         );
     }
@@ -1170,71 +840,6 @@ mod tests {
     }
 
     #[test]
-    fn given_explicit_transaction_creates_schema_table_and_data_then_public_snapshot_merges_them() {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_schema_snapshot(&mut kv, catalog, 10, SchemaId(1), "s1", 1);
-        stage_table_snapshot_in_schema(&mut kv, catalog, 20, table_id, SchemaId(1), "orders", 1);
-        stage_data_snapshot(&mut kv, catalog, 30, 1, DataFileId(20), table_id);
-
-        let payload = decode_test_text(
-            list_snapshots_payload(
-                &kv,
-                catalog,
-                ListSnapshotsPayload {
-                    older_than_micros: None,
-                    requested_ducklake_ids: None,
-                    protect_latest: false,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("snapshot_count=2"));
-        assert!(payload.contains("snapshot\t1\t"));
-        assert!(payload.contains("created_schema:\"s1\""));
-        assert!(payload.contains("created_table:\"s1\".\"orders\""));
-        assert!(payload.contains("inserted_into_table:10"));
-    }
-
-    #[test]
-    fn given_explicit_transaction_creates_table_and_inline_rows_then_public_snapshot_merges_them() {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_schema_snapshot(&mut kv, catalog, 10, SchemaId(1), "s1", 1);
-        stage_table_snapshot_in_schema(&mut kv, catalog, 20, table_id, SchemaId(1), "orders", 1);
-        stage_inline_insert_snapshot(&mut kv, catalog, 30, 1, table_id, SchemaId(1));
-
-        let payload = decode_test_text(
-            list_snapshots_payload(
-                &kv,
-                catalog,
-                ListSnapshotsPayload {
-                    older_than_micros: None,
-                    requested_ducklake_ids: None,
-                    protect_latest: false,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("snapshot_count=2"), "{payload}");
-        assert_eq!(payload.matches("snapshot\t1\t").count(), 1, "{payload}");
-        assert!(payload.contains("created_schema:\"s1\""), "{payload}");
-        assert!(
-            payload.contains("created_table:\"s1\".\"orders\""),
-            "{payload}"
-        );
-        assert!(payload.contains("inlined_insert:10"), "{payload}");
-    }
-
-    #[test]
     fn given_table_renamed_when_listing_snapshots_then_new_table_name_is_findable() {
         let catalog = CatalogId(1);
         let table_id = TableId(10);
@@ -1276,35 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn given_public_snapshot_id_after_helper_commit_then_it_maps_to_last_raw_snapshot_in_group() {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            table_with_columns(table_id, "orders", CatalogOrderId::uuid_v7(0)),
-        )
-        .unwrap();
-        commit_change_table_partition(
-            &mut kv,
-            catalog,
-            &TablePartitionChange::new(table_id, Some(identity_partition(ColumnId(1)))),
-            Some(crate::RawSnapshotSequence(1)),
-        )
-        .unwrap();
-        let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
-
-        let public = snapshot_by_public_sequence(&kv, catalog, DuckLakeSnapshotId(1))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(public.order, latest.order);
-        assert_eq!(public.sequence, crate::RawSnapshotSequence(1));
-    }
-
-    #[test]
     fn given_latest_public_snapshot_when_resolving_then_snapshot_history_is_not_scanned() {
         let catalog = CatalogId(1);
         let mut inner = FakeOrderedCatalogKv::new();
@@ -1325,111 +901,6 @@ mod tests {
 
         assert_eq!(public, latest);
         assert_eq!(kv.snapshot_timestamp_scan_count(), 0);
-    }
-
-    #[test]
-    fn given_latest_ducklake_snapshot_when_resolving_then_snapshot_history_is_not_scanned() {
-        let catalog = CatalogId(1);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        commit_create_table_row(
-            &mut inner,
-            catalog,
-            table_with_columns(TableId(10), "orders", CatalogOrderId::uuid_v7(0)),
-        )
-        .unwrap();
-        let latest = latest_snapshot(&inner, catalog).unwrap().unwrap();
-        let kv = SnapshotTimestampScanRecordingKv::new(inner, catalog);
-
-        let resolved =
-            snapshot_by_ducklake_sequence(&kv, catalog, DuckLakeSnapshotId(latest.sequence.0))
-                .unwrap()
-                .unwrap();
-
-        assert_eq!(resolved, latest);
-        assert_eq!(kv.snapshot_timestamp_scan_count(), 0);
-    }
-
-    #[test]
-    fn given_older_ducklake_snapshot_when_resolving_then_latest_raw_snapshot_in_group_is_used() {
-        let catalog = CatalogId(1);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        stage_table_snapshot(&mut inner, catalog, 10, TableId(1), "orders", 1);
-        stage_data_snapshot(&mut inner, catalog, 20, 1, DataFileId(20), TableId(1));
-        stage_table_snapshot(&mut inner, catalog, 30, TableId(2), "returns", 2);
-        let kv = SnapshotTimestampScanRecordingKv::new(inner, catalog);
-
-        let resolved = snapshot_by_ducklake_sequence(&kv, catalog, DuckLakeSnapshotId(1))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(resolved.order, CatalogOrderId::uuid_v7(20));
-        assert_eq!(
-            kv.snapshot_timestamp_scan_count(),
-            0,
-            "maintained DuckLake rows resolve without scanning snapshot history"
-        );
-        let mut inner = kv.inner;
-        let mut batch = KvBatch::new();
-        batch.delete(crate::keys::raw_snapshot_row_key(
-            catalog,
-            crate::RawSnapshotSequence(1),
-        ));
-        inner.commit(batch).unwrap();
-        let legacy = SnapshotTimestampScanRecordingKv::new(inner, catalog);
-        let resolved = snapshot_by_ducklake_sequence(&legacy, catalog, DuckLakeSnapshotId(1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(resolved.order, CatalogOrderId::uuid_v7(20));
-        assert_eq!(legacy.snapshot_timestamp_scan_count(), 1);
-    }
-
-    #[test]
-    fn given_older_coalesced_public_snapshot_when_resolving_then_canonical_mapping_is_used() {
-        let catalog = CatalogId(1);
-        let table_id = TableId(10);
-        let mut inner = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        commit_create_table_row(
-            &mut inner,
-            catalog,
-            table_with_columns(table_id, "orders", CatalogOrderId::uuid_v7(0)),
-        )
-        .unwrap();
-        commit_change_table_partition(
-            &mut inner,
-            catalog,
-            &TablePartitionChange::new(table_id, Some(identity_partition(ColumnId(1)))),
-            Some(RawSnapshotSequence(1)),
-        )
-        .unwrap();
-        let coalesced_order = latest_snapshot(&inner, catalog).unwrap().unwrap().order;
-        commit_create_schema_rows(
-            &mut inner,
-            catalog,
-            vec![SchemaRow::new(
-                SchemaId(20),
-                "archive-uuid",
-                "archive",
-                "archive/",
-                CatalogOrderId::uuid_v7(0),
-            )],
-        )
-        .unwrap();
-        let kv = SnapshotTimestampScanRecordingKv::new(inner, catalog);
-
-        let public = snapshot_by_public_sequence(&kv, catalog, DuckLakeSnapshotId(1))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(public.order, coalesced_order);
-        assert_eq!(public.sequence, RawSnapshotSequence(1));
-        assert_eq!(
-            kv.snapshot_timestamp_scan_count(),
-            1,
-            "historical public snapshots must use the canonical coalescing context"
-        );
     }
 
     #[test]
@@ -1489,24 +960,18 @@ mod tests {
         let orders = [append_public.order, delete_public.order]
             .into_iter()
             .collect();
-        let sequences = crate::inline_data_snapshot_sequences::active_data_snapshot_sequences(
-            &kv, catalog, &orders,
-        )
-        .unwrap();
+        let sequences = crate::snapshot_ids::snapshot_ids_at(&kv, catalog, &orders).unwrap();
         assert_eq!(sequences[&append_public.order], 2);
         assert_eq!(sequences[&delete_public.order], 3);
 
         expire_snapshots(&mut kv, catalog, &[RawSnapshotSequence(2)]).unwrap();
-        let sequences = crate::inline_data_snapshot_sequences::active_data_snapshot_sequences(
-            &kv, catalog, &orders,
-        )
-        .unwrap();
-        assert!(!sequences.contains_key(&append_public.order));
+        let sequences = crate::snapshot_ids::snapshot_ids_at(&kv, catalog, &orders).unwrap();
+        assert_eq!(sequences[&append_public.order], 2);
         assert_eq!(sequences[&delete_public.order], 3);
     }
 
     #[test]
-    fn given_data_change_after_schema_change_then_public_snapshots_do_not_merge_data_commit() {
+    fn given_table_changes_and_append_when_listing_snapshots_then_each_commit_is_one_snapshot() {
         let catalog = CatalogId(1);
         let table_id = TableId(10);
         let mut kv = FakeOrderedCatalogKv::new();
@@ -1521,7 +986,7 @@ mod tests {
             &mut kv,
             catalog,
             &TablePartitionChange::new(table_id, Some(identity_partition(ColumnId(1)))),
-            Some(crate::RawSnapshotSequence(1)),
+            None,
         )
         .unwrap();
         commit_append_data_files(
@@ -1552,8 +1017,22 @@ mod tests {
         )
         .unwrap();
 
-        assert!(payload.contains("snapshot_count=3"));
-        assert!(payload.contains("inserted_into_table:10"));
+        let changes = payload
+            .lines()
+            .filter_map(|line| line.strip_prefix("snapshot\t"))
+            .map(|line| line.split('\t').collect::<Vec<_>>())
+            .map(|fields| (fields[0], fields[4]))
+            .collect::<Vec<_>>();
+        assert!(payload.contains("snapshot_count=4"), "{payload}");
+        assert_eq!(
+            changes,
+            [
+                ("0", "created_schema:\"main\""),
+                ("1", "created_table:\"main\".\"orders\""),
+                ("2", "altered_table:10"),
+                ("3", "inserted_into_table:10"),
+            ]
+        );
     }
 
     #[test]
@@ -1584,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn given_snapshot_history_when_rendering_all_snapshots_then_change_indexes_and_watermarks_are_loaded_once()
+    fn given_recorded_changes_when_rendering_all_snapshots_then_change_indexes_are_not_read_and_watermarks_are_loaded_once()
      {
         let catalog = CatalogId(1);
         let mut inner = FakeOrderedCatalogKv::new();
@@ -1592,6 +1071,12 @@ mod tests {
         stage_table_snapshot(&mut inner, catalog, 10, TableId(1), "orders", 1);
         stage_data_snapshot(&mut inner, catalog, 20, 2, DataFileId(20), TableId(1));
         stage_data_snapshot(&mut inner, catalog, 30, 3, DataFileId(21), TableId(1));
+        let mut changes = KvBatch::new();
+        for mut snapshot in crate::list_all_snapshots(&inner, catalog).unwrap() {
+            snapshot.changes_made = Some(format!("recorded:{}", snapshot.sequence));
+            stage_snapshot(&mut changes, catalog, &snapshot);
+        }
+        inner.commit(changes).unwrap();
         let mut watermarks = KvBatch::new();
         watermarks.put(
             conflict_max_catalog_id_key(catalog),
@@ -1619,59 +1104,17 @@ mod tests {
         .unwrap();
 
         assert!(payload.contains("snapshot_count=4"), "{payload}");
-        assert_eq!(kv.data_change_scans.get(), 1);
-        assert_eq!(kv.delete_change_scans.get(), 1);
-        assert_eq!(kv.inline_change_scans.get(), 1);
-        assert_eq!(kv.operation_scans.get(), 1);
+        for sequence in 0..=3 {
+            assert!(
+                payload.contains(&format!("\trecorded:{sequence}\t")),
+                "{payload}"
+            );
+        }
+        assert_eq!(kv.data_change_scans.get(), 0);
+        assert_eq!(kv.delete_change_scans.get(), 0);
+        assert_eq!(kv.inline_change_scans.get(), 0);
+        assert_eq!(kv.operation_scans.get(), 0);
         assert_eq!(kv.watermark_batch_gets.get(), 1);
-    }
-
-    #[test]
-    fn given_concurrent_data_commits_reuse_proposed_snapshot_then_public_snapshots_stay_separate() {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_table_snapshot(&mut kv, catalog, 10, TableId(1), "orders", 1);
-        stage_table_snapshot(&mut kv, catalog, 20, TableId(2), "returns", 2);
-        stage_data_snapshot(&mut kv, catalog, 30, 2, DataFileId(20), TableId(2));
-        stage_data_snapshot(&mut kv, catalog, 40, 2, DataFileId(21), TableId(1));
-
-        let current = latest_snapshot(&kv, catalog).unwrap().unwrap();
-        let current_public =
-            public_snapshot_sequence_for_order(&kv, catalog, current.order).unwrap();
-
-        assert_eq!(current_public, Some(DuckLakeSnapshotId(2)));
-    }
-
-    #[test]
-    fn given_multiple_public_groups_share_snapshot_id_when_resolving_snapshot_then_latest_group_is_used()
-     {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_table_snapshot(&mut kv, catalog, 10, TableId(1), "orders", 1);
-        stage_data_snapshot(&mut kv, catalog, 20, 1, DataFileId(20), TableId(1));
-
-        let public = snapshot_by_public_sequence(&kv, catalog, DuckLakeSnapshotId(1))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(public.order, CatalogOrderId::uuid_v7(20));
-    }
-
-    #[test]
-    fn given_first_insert_reuses_helper_snapshot_id_then_it_gets_next_public_snapshot() {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        stage_table_snapshot(&mut kv, catalog, 10, TableId(1), "orders", 1);
-        stage_table_replacement_snapshot(&mut kv, catalog, 10, 20, TableId(1), "orders", 2);
-        stage_data_snapshot(&mut kv, catalog, 30, 2, DataFileId(20), TableId(1));
-
-        let file_snapshot =
-            public_snapshot_sequence_for_order(&kv, catalog, CatalogOrderId::uuid_v7(30)).unwrap();
-
-        assert_eq!(file_snapshot, Some(DuckLakeSnapshotId(2)));
     }
 
     struct SnapshotTimestampScanRecordingKv {
@@ -1916,55 +1359,6 @@ mod tests {
         kv.commit(batch).unwrap();
     }
 
-    fn stage_schema_snapshot(
-        kv: &mut FakeOrderedCatalogKv,
-        catalog: CatalogId,
-        order_number: u128,
-        schema_id: SchemaId,
-        name: &str,
-        sequence: u64,
-    ) {
-        let order = CatalogOrderId::uuid_v7(order_number);
-        let schema = SchemaRow::new(
-            schema_id,
-            format!("{name}-uuid"),
-            name,
-            format!("{name}/"),
-            order,
-        );
-        let mut batch = KvBatch::new();
-        let snapshot = SnapshotRow::new(order, crate::RawSnapshotSequence(sequence));
-        stage_snapshot(&mut batch, catalog, &snapshot);
-        stage_next_schema_version(kv, &mut batch, catalog, &snapshot).unwrap();
-        batch.put(
-            schema_object_key(catalog, schema_id, order),
-            schema.encode(),
-        );
-        kv.commit(batch).unwrap();
-    }
-
-    fn stage_table_snapshot_in_schema(
-        kv: &mut FakeOrderedCatalogKv,
-        catalog: CatalogId,
-        order_number: u128,
-        table_id: TableId,
-        schema_id: SchemaId,
-        name: &str,
-        sequence: u64,
-    ) {
-        let order = CatalogOrderId::uuid_v7(order_number);
-        let mut table = table_with_columns(table_id, name, order);
-        table.schema_id = schema_id;
-        table.path = format!("{}/{}", schema_id.0, name);
-        table.validity = ValidityWindow::new(order, None);
-        let mut batch = KvBatch::new();
-        let snapshot = SnapshotRow::new(order, crate::RawSnapshotSequence(sequence));
-        stage_snapshot(&mut batch, catalog, &snapshot);
-        stage_next_schema_version(kv, &mut batch, catalog, &snapshot).unwrap();
-        batch.put(table_object_key(catalog, table_id, order), table.encode());
-        kv.commit(batch).unwrap();
-    }
-
     fn stage_data_snapshot(
         kv: &mut FakeOrderedCatalogKv,
         catalog: CatalogId,
@@ -1990,33 +1384,6 @@ mod tests {
             &SnapshotRow::new(order, crate::RawSnapshotSequence(sequence)),
         );
         stage_append_data_file(kv, &mut batch, catalog, &file).unwrap();
-        kv.commit(batch).unwrap();
-    }
-
-    fn stage_inline_insert_snapshot(
-        kv: &mut FakeOrderedCatalogKv,
-        catalog: CatalogId,
-        order_number: u128,
-        sequence: u64,
-        table_id: TableId,
-        schema_id: SchemaId,
-    ) {
-        let order = CatalogOrderId::uuid_v7(order_number);
-        let mut batch = KvBatch::new();
-        stage_snapshot(
-            &mut batch,
-            catalog,
-            &SnapshotRow::new(order, crate::RawSnapshotSequence(sequence)),
-        );
-        stage_inline_row_change(
-            &mut batch,
-            catalog,
-            table_id,
-            schema_id,
-            order,
-            InlineRowChangeKind::Inserted,
-            0,
-        );
         kv.commit(batch).unwrap();
     }
 
@@ -2082,53 +1449,6 @@ mod tests {
             next.encode(),
         );
         kv.commit(batch).unwrap();
-    }
-
-    fn stage_table_replacement_snapshot(
-        kv: &mut FakeOrderedCatalogKv,
-        catalog: CatalogId,
-        previous_order_number: u128,
-        next_order_number: u128,
-        table_id: TableId,
-        name: &str,
-        sequence: u64,
-    ) {
-        let previous_order = CatalogOrderId::uuid_v7(previous_order_number);
-        let next_order = CatalogOrderId::uuid_v7(next_order_number);
-        let mut previous = table_with_columns(table_id, name, previous_order);
-        previous.validity = ValidityWindow::new(previous_order, Some(next_order));
-        let mut next = table_with_columns(table_id, name, next_order);
-        next.validity = ValidityWindow::new(next_order, None);
-        next.inlined_data_tables
-            .push(InlinedTableRow::new("orders_inlined_1", 1));
-        let mut batch = KvBatch::new();
-        stage_snapshot(
-            &mut batch,
-            catalog,
-            &SnapshotRow::new(next_order, crate::RawSnapshotSequence(sequence)),
-        );
-        batch.put(
-            table_object_key(catalog, table_id, previous_order),
-            previous.encode(),
-        );
-        batch.put(
-            table_object_key(catalog, table_id, next_order),
-            next.encode(),
-        );
-        kv.commit(batch).unwrap();
-    }
-
-    fn public_snapshot_schema_version(payload: &str, snapshot_id: u64) -> Option<u64> {
-        payload
-            .lines()
-            .filter(|line| line.starts_with("snapshot\t"))
-            .find_map(|line| {
-                let fields = line.split('\t').collect::<Vec<_>>();
-                if fields.get(1).and_then(|value| value.parse::<u64>().ok()) == Some(snapshot_id) {
-                    return fields.get(3).and_then(|value| value.parse::<u64>().ok());
-                }
-                None
-            })
     }
 
     fn decode_test_text(payload: impl AsRef<[u8]>) -> Result<String, std::str::Utf8Error> {

@@ -1,11 +1,5 @@
 use std::collections::BTreeSet;
-#[cfg(not(test))]
-use std::sync::OnceLock;
 
-#[cfg(not(test))]
-use crate::CatalogCacheNamespace;
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
     CatalogError, CatalogId, CatalogResult, KvBatch, MacroId, MacroRow, MutableCatalogKv,
     OrderedCatalogKv, RangeDirection, RawSnapshotSequence, SnapshotRow, ValidityWindow,
@@ -15,11 +9,6 @@ use crate::{
     schema_version_state::stage_next_schema_version,
     store::{latest_snapshot, stage_snapshot},
 };
-
-#[cfg(not(test))]
-static MACRO_ROWS_CACHE: OnceLock<
-    BoundedCache<(CatalogCacheNamespace, CatalogId, CatalogOrderId), Vec<MacroRow>>,
-> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedMacro {
@@ -37,7 +26,7 @@ pub fn commit_create_macro_rows(
     }
     let latest = latest_snapshot(kv, catalog)?;
     if let Some(latest) = &latest {
-        reject_macro_create_conflicts(kv, catalog, latest.order, &macros)?;
+        reject_macro_create_conflicts(kv, catalog, latest.order, &[], &macros)?;
     }
     let order = kv.generated_order_id()?;
     let snapshot = commit_raw_snapshot.map_or_else(
@@ -120,47 +109,15 @@ pub(crate) fn list_macro_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<MacroRow>> {
-    #[cfg(test)]
-    {
-        list_macro_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let Some(latest) = latest_snapshot(kv, catalog)? else {
-            return list_macro_rows_uncached(kv, catalog);
-        };
-        let key = (kv.catalog_cache_namespace(), catalog, latest.order);
-        let cache = static_bounded_cache(&MACRO_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_macro_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_macro_rows_uncached(kv, catalog)
 }
 
 pub(crate) fn list_macro_rows_for_snapshot_cache(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
+    _snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<MacroRow>> {
-    #[cfg(test)]
-    {
-        let _ = snapshot_order;
-        list_macro_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let key = (kv.catalog_cache_namespace(), catalog, snapshot_order);
-        let cache = static_bounded_cache(&MACRO_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_macro_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_macro_rows_uncached(kv, catalog)
 }
 
 pub(crate) fn list_macro_rows_uncached(
@@ -203,9 +160,11 @@ pub(crate) fn reject_macro_create_conflicts(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     latest_order: CatalogOrderId,
+    dropped_ids: &[MacroId],
     macros: &[MacroRow],
 ) -> CatalogResult<()> {
-    let current_macros = list_macros_at(kv, catalog, latest_order)?;
+    let mut current_macros = list_macros_at(kv, catalog, latest_order)?;
+    current_macros.retain(|current| !dropped_ids.contains(&current.macro_id));
     let mut requested = BTreeSet::new();
     let mut requested_ids = BTreeSet::new();
     for macro_row in macros {
@@ -225,7 +184,11 @@ pub(crate) fn reject_macro_create_conflicts(
             )));
         }
         for macro_type in macro_types(macro_row) {
-            let identity = (macro_row.schema_id, macro_row.name.as_str(), macro_type);
+            let identity = (
+                macro_row.schema_id,
+                macro_row.name.to_ascii_lowercase(),
+                macro_type,
+            );
             if !requested.insert(identity) {
                 return Err(CatalogError::InvalidMutation(format!(
                     "conflict creating macro {}: duplicate {} macro in schema {}",
@@ -234,7 +197,7 @@ pub(crate) fn reject_macro_create_conflicts(
             }
             if current_macros.iter().any(|current| {
                 current.schema_id == macro_row.schema_id
-                    && current.name == macro_row.name
+                    && current.name.eq_ignore_ascii_case(&macro_row.name)
                     && macro_types(current).contains(&macro_type)
             }) {
                 return Err(CatalogError::InvalidMutation(format!(

@@ -4,25 +4,29 @@ use foundationdb::options::{ConflictRangeType, MutationType};
 
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogResult, FdbOrderedCatalogKv,
-    InlineFileDeletionRow, InlineTableFlush,
+    InlineFileDeletionRow, InlineTableFlush, SchemaId, TableId, ValidityWindow,
     conflict_watermarks::stage_fdb_max_file_id_watermark,
+    fdb_inline_tables::stage_live_rows,
     fdb_runtime::map_fdb_error,
     fdb_versionstamp::{incomplete_order, versionstamped_value},
     inline_data::{
-        flush_inline_table_payload_rows_at_snapshot_order, inline_table_payload_prefix,
-        list_inline_current_rows, list_inline_file_deletion_rows_for_table_at,
+        InlineFileDeletionEntry, inline_table_payload_prefix, inline_table_prefix,
+        last_order_to_flush, list_inline_file_deletion_rows_for_table_at,
     },
     keys::{
-        InlineFlushWatermarkKey, KeyFamily, family_prefix, inline_current_row_key,
-        inline_file_deletion_key, prefix_end,
+        InlineFlushWatermarkKey, KeyFamily, family_prefix, inline_live_rows_prefix, prefix_end,
     },
     kv::OrderedCatalogKv,
     object_keys::conflict_fence_key,
+    runtime_inline_snapshot::live_rows::InlineRowsRequest,
     snapshot_operations::{
         SnapshotOperationKind, snapshot_operation_key, snapshot_operation_order_offset,
     },
     store::snapshot_by_raw_sequence,
 };
+
+/// The keys of the inline file deletions that a commit has already ended.
+type EndedDeletions = std::collections::BTreeSet<Vec<u8>>;
 
 pub(crate) fn stage_prepared_inline_flushes(
     kv: &FdbOrderedCatalogKv,
@@ -31,12 +35,13 @@ pub(crate) fn stage_prepared_inline_flushes(
     prepared: &[PreparedInlineFlush],
 ) -> CatalogResult<usize> {
     let mut fenced = std::collections::BTreeSet::new();
+    let mut ended_deletions = std::collections::BTreeSet::new();
     let mut staged_items = 0_usize;
     for flush in prepared {
         if fenced.insert(flush.flush.table_id) {
             stage_inline_flush_fence(kv, trx, catalog, flush)?;
         }
-        let staged = stage_inline_flush(kv, trx, catalog, flush)?;
+        let staged = stage_inline_flush(kv, trx, catalog, flush, &mut ended_deletions)?;
         staged_items = staged_items.saturating_add(staged);
     }
     Ok(staged_items)
@@ -47,11 +52,12 @@ fn stage_inline_flush(
     trx: &foundationdb::Transaction,
     catalog: CatalogId,
     prepared: &PreparedInlineFlush,
+    ended_deletions: &mut EndedDeletions,
 ) -> CatalogResult<usize> {
-    stage_file_deletion_ends(kv, trx, catalog, prepared)?;
+    stage_file_deletion_ends(kv, trx, catalog, prepared, ended_deletions)?;
     if prepared.flush.flush_inline_data {
         stage_payload_watermark(kv, trx, catalog, prepared)?;
-        clear_observed_current_rows(kv, trx, catalog, prepared)?;
+        stage_flushed_rows(kv, trx, catalog, prepared);
         trx.atomic_op(
             &kv.versionstamped_key(
                 &snapshot_operation_key(
@@ -70,19 +76,39 @@ fn stage_inline_flush(
     }
     stage_fdb_max_file_id_watermark(kv, trx, catalog, prepared.flush.flush_snapshot_sequence.0);
     Ok(prepared
-        .table_chunk_count
-        .saturating_add(prepared.inline_file_deletions.len()))
+        .inline_file_deletions
+        .len()
+        .saturating_add(usize::from(prepared.last_order.is_some())))
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedInlineFlush {
     flush: InlineTableFlush,
     fence_value: Option<Vec<u8>>,
-    table_chunk_count: usize,
     inline_file_deletions: Vec<InlineFileDeletionRow>,
-    min_begin_order: Option<CatalogOrderId>,
-    max_begin_order: Option<CatalogOrderId>,
-    current_row_ids: Vec<u64>,
+    /// The newest commit whose inline rows the flush moves.
+    last_order: Option<CatalogOrderId>,
+    flushed_row_ids: Vec<u64>,
+    /// The live rows of commits after the flushed snapshot.
+    kept_row_ids: Vec<u64>,
+}
+
+impl PreparedInlineFlush {
+    pub(crate) fn table_id(&self) -> TableId {
+        self.flush.table_id
+    }
+
+    pub(crate) fn moves_rows_of(&self, table_id: TableId, schema_id: SchemaId) -> bool {
+        self.flush.flush_inline_data
+            && (self.flush.table_id, self.flush.schema_id) == (table_id, schema_id)
+    }
+
+    /// The inline rows that this flush moves out of their inline table.
+    pub(crate) fn flushed_rows(&self) -> impl Iterator<Item = (TableId, SchemaId, u64)> {
+        self.flushed_row_ids
+            .iter()
+            .map(|row_id| (self.flush.table_id, self.flush.schema_id, *row_id))
+    }
 }
 
 pub(crate) fn prepare_inline_flushes(
@@ -135,35 +161,56 @@ fn prepare_inline_flush(
         return Ok(PreparedInlineFlush {
             flush,
             fence_value,
-            table_chunk_count: 0,
             inline_file_deletions,
-            min_begin_order: None,
-            max_begin_order: None,
-            current_row_ids: Vec::new(),
+            last_order: None,
+            flushed_row_ids: Vec::new(),
+            kept_row_ids: Vec::new(),
         });
     }
-    let flushed = flush_inline_table_payload_rows_at_snapshot_order(
-        kv,
-        catalog,
-        flush,
-        flush_snapshot.order,
-        incomplete_order(),
-    )?;
-    let min_begin_order = flushed.iter().map(|row| row.validity.begin_order).min();
-    let max_begin_order = flushed.iter().map(|row| row.validity.begin_order).max();
-    let current_row_ids = list_inline_current_rows(kv, catalog, flush.table_id, flush.schema_id)?
-        .into_iter()
-        .filter_map(|(row_id, row)| (row.begin_order <= flush_snapshot.order).then_some(row_id))
-        .collect();
+    let last_order =
+        last_order_to_flush(kv, catalog, flush, flush_snapshot.order, incomplete_order())?;
+    let (flushed_row_ids, kept_row_ids) =
+        list_live_row_orders(kv, catalog, flush.table_id, flush.schema_id)?
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, begin_order)| *begin_order <= flush_snapshot.order);
+    let into_row_ids =
+        |rows: Vec<(u64, CatalogOrderId)>| rows.into_iter().map(|(row_id, _)| row_id).collect();
     Ok(PreparedInlineFlush {
         flush,
         fence_value,
-        table_chunk_count: flushed.len(),
         inline_file_deletions,
-        min_begin_order,
-        max_begin_order,
-        current_row_ids,
+        last_order,
+        flushed_row_ids: into_row_ids(flushed_row_ids),
+        kept_row_ids: into_row_ids(kept_row_ids),
     })
+}
+
+fn list_live_row_orders(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    table_id: TableId,
+    schema_id: SchemaId,
+) -> CatalogResult<Vec<(u64, CatalogOrderId)>> {
+    let latest =
+        crate::latest_snapshot(kv, catalog)?.ok_or(CatalogError::NotFound("catalog snapshot"))?;
+    let table = crate::table_store::load_current_table_row(kv, catalog, table_id)?;
+    let rows = InlineRowsRequest {
+        catalog,
+        table: table_id,
+        table_uuid: table.as_ref().map_or("", |table| table.uuid.as_str()),
+        schemas: vec![schema_id],
+        snapshot: latest.order,
+    }
+    .fetch(kv, usize::MAX)?;
+    Ok(rows
+        .get(&schema_id)
+        .map(|rows| {
+            rows.rows
+                .iter()
+                .map(|(row_id, row)| (*row_id, row.begin_order))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn stage_inline_flush_fence(
@@ -214,24 +261,26 @@ fn stage_file_deletion_ends(
     trx: &foundationdb::Transaction,
     catalog: CatalogId,
     prepared: &PreparedInlineFlush,
+    ended: &mut EndedDeletions,
 ) -> CatalogResult<()> {
-    for row in &prepared.inline_file_deletions {
-        let mut ended = row.clone();
-        ended.validity.end_order = Some(incomplete_order());
-        trx.atomic_op(
-            &kv.namespaced_key(&inline_file_deletion_key(
-                catalog,
-                ended.table_id,
-                ended.data_file_id,
-                ended.validity.begin_order,
-                ended.row_id,
-            )),
-            &versionstamped_value(
-                &ended.encode(),
-                crate::inline_data::InlineFileDeletionRow::END_ORDER_BYTES_OFFSET,
-            )?,
-            MutationType::SetVersionstampedValue,
-        );
+    let rows = prepared
+        .inline_file_deletions
+        .iter()
+        .map(|row| InlineFileDeletionRow {
+            validity: ValidityWindow::new(row.validity.begin_order, Some(incomplete_order())),
+            ..row.clone()
+        })
+        .collect::<Vec<_>>();
+    for entry in InlineFileDeletionEntry::from_rows(&rows) {
+        let key = kv.namespaced_key(&entry.key(catalog));
+        let value = versionstamped_value(
+            &entry.encode(),
+            InlineFileDeletionEntry::END_ORDER_BYTES_OFFSET,
+        )?;
+        // The flushes of the other inline schemas of a table list it again.
+        if ended.insert(key.clone()) {
+            trx.atomic_op(&key, &value, MutationType::SetVersionstampedValue);
+        }
     }
     Ok(())
 }
@@ -242,75 +291,61 @@ fn stage_payload_watermark(
     catalog: CatalogId,
     prepared: &PreparedInlineFlush,
 ) -> CatalogResult<()> {
-    if let Some(max_begin_order) = prepared.max_begin_order {
-        trx.atomic_op(
-            &kv.versionstamped_key(
-                &InlineFlushWatermarkKey {
-                    table_id: prepared.flush.table_id,
-                    end_order: incomplete_order(),
-                    schema_id: prepared.flush.schema_id,
-                    max_begin_order,
-                }
-                .encode(catalog),
-                inline_flush_watermark_order_offset(catalog),
-            )?,
-            &[],
-            MutationType::SetVersionstampedKey,
-        );
-    }
-    // Protect only the begin-order range this flush covers. A concurrent
-    // insert appends a later begin order and must not conflict with a
-    // flush that cannot see it.
-    if let (Some(min_begin_order), Some(max_begin_order)) =
-        (prepared.min_begin_order, prepared.max_begin_order)
-    {
-        let chunk_start = kv.namespaced_key(&inline_table_payload_prefix(
-            catalog,
-            prepared.flush.table_id,
-            prepared.flush.schema_id,
-            min_begin_order,
-        ));
-        let chunk_end = prefix_end(&kv.namespaced_key(&inline_table_payload_prefix(
-            catalog,
-            prepared.flush.table_id,
-            prepared.flush.schema_id,
-            max_begin_order,
-        )));
-        trx.add_conflict_range(&chunk_start, &chunk_end, ConflictRangeType::Read)
-            .map_err(map_fdb_error)?;
-    }
-    Ok(())
+    let Some(max_begin_order) = prepared.last_order else {
+        return Ok(());
+    };
+    let InlineTableFlush {
+        table_id,
+        schema_id,
+        ..
+    } = prepared.flush;
+    trx.atomic_op(
+        &kv.versionstamped_key(
+            &InlineFlushWatermarkKey {
+                table_id,
+                end_order: incomplete_order(),
+                schema_id,
+                max_begin_order,
+            }
+            .encode(catalog),
+            inline_flush_watermark_order_offset(catalog),
+        )?,
+        &[],
+        MutationType::SetVersionstampedKey,
+    );
+    // Protect only the commits this flush covers. A concurrent insert appends a
+    // later begin order and must not conflict with a flush that cannot see it.
+    let start = kv.namespaced_key(&inline_table_prefix(catalog, table_id, schema_id));
+    let end = prefix_end(&kv.namespaced_key(&inline_table_payload_prefix(
+        catalog,
+        table_id,
+        schema_id,
+        max_begin_order,
+    )));
+    trx.add_conflict_range(&start, &end, ConflictRangeType::Read)
+        .map_err(map_fdb_error)
 }
 
-fn clear_observed_current_rows(
+/// A flushed row is no longer live: an update may move it inline again.
+fn stage_flushed_rows(
     kv: &FdbOrderedCatalogKv,
     trx: &foundationdb::Transaction,
     catalog: CatalogId,
     prepared: &PreparedInlineFlush,
-) -> CatalogResult<()> {
-    // Clear exactly the observed IDs. Contiguous IDs share one mutation;
-    // gaps and any later allocated IDs remain outside these ranges. The
-    // read conflict covers only the cleared range, not the whole prefix.
-    let row_key = |row_id| {
-        kv.namespaced_key(&inline_current_row_key(
-            catalog,
-            prepared.flush.table_id,
-            prepared.flush.schema_id,
-            row_id,
-        ))
-    };
-    for rows in prepared
-        .current_row_ids
-        .chunk_by(|left, right| left.checked_add(1) == Some(*right))
-    {
-        let start = row_key(rows[0]);
-        let mut end = row_key(rows[rows.len() - 1]);
-        end.push(0);
-        trx.add_conflict_range(&start, &end, ConflictRangeType::Read)
-            .map_err(map_fdb_error)?;
-        trx.clear_range(&start, &end);
-    }
-    Ok(())
+) {
+    let InlineTableFlush {
+        table_id,
+        schema_id,
+        ..
+    } = prepared.flush;
+    kv.clear_prefix_in_transaction(trx, &inline_live_rows_prefix(catalog, table_id, schema_id));
+    stage_live_rows(
+        kv,
+        trx,
+        catalog,
+        (table_id, schema_id),
+        prepared.kept_row_ids.iter().copied(),
+    );
 }
 
 fn protect_file_deletion_range(

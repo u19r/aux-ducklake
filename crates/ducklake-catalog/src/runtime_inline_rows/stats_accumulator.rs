@@ -2,7 +2,9 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use crate::{
     CatalogResult, TableRow,
+    retyped_file_bounds::widen_float,
     runtime_inline_rows::*,
+    runtime_tabular_payload::encode_optional_text,
     typed_scalar::{CatalogScalarType, compare_typed_scalars, normalize_catalog_scalar_type},
 };
 
@@ -14,42 +16,35 @@ pub(super) struct InlineCatalogStats {
 }
 
 pub(super) struct InlineStatsColumn {
-    column_id: u64,
-    pub(super) column_type: String,
-    scalar_type: CatalogScalarType,
-    pub(super) children: Vec<InlineStatsChildColumn>,
-}
-
-pub(super) struct InlineStatsChildColumn {
     pub(super) column_id: u64,
     pub(super) name: String,
+    pub(super) column_type: String,
     pub(super) scalar_type: CatalogScalarType,
+    pub(super) children: Vec<InlineStatsColumn>,
+}
+
+impl InlineStatsColumn {
+    /// The columns of one parent, each with its nested fields.
+    fn children_of(schema_table: &TableRow, parent_id: Option<crate::ColumnId>) -> Vec<Self> {
+        schema_table
+            .columns
+            .iter()
+            .filter(|column| column.parent_id == parent_id)
+            .map(|column| Self {
+                column_id: column.column_id.0,
+                name: column.name.clone(),
+                column_type: column.column_type.clone(),
+                scalar_type: normalize_catalog_scalar_type(&column.column_type),
+                children: Self::children_of(schema_table, Some(column.column_id)),
+            })
+            .collect()
+    }
 }
 
 impl InlineCatalogStats {
     pub(super) fn for_inline_schema(schema_table: &TableRow) -> Self {
-        let columns = schema_table
-            .columns
-            .iter()
-            .filter(|column| column.parent_id.is_none())
-            .map(|column| InlineStatsColumn {
-                column_id: column.column_id.0,
-                column_type: column.column_type.clone(),
-                scalar_type: normalize_catalog_scalar_type(&column.column_type),
-                children: schema_table
-                    .columns
-                    .iter()
-                    .filter(|child| child.parent_id == Some(column.column_id))
-                    .map(|child| InlineStatsChildColumn {
-                        column_id: child.column_id.0,
-                        name: child.name.clone(),
-                        scalar_type: normalize_catalog_scalar_type(&child.column_type),
-                    })
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
         Self {
-            columns,
+            columns: InlineStatsColumn::children_of(schema_table, None),
             record_count: 0,
             next_row_id: 0,
             stats: BTreeMap::new(),
@@ -129,14 +124,16 @@ impl InlineCatalogStats {
         for (column_id, stats) in &self.stats {
             writeln!(
                 out,
-                "inline_column_stats\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "inline_column_stats\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 column_id,
                 stats.has_contains_null,
                 stats.contains_null,
                 stats.min_value.is_some(),
-                stats.min_value.as_deref().unwrap_or_default(),
+                encode_optional_text(stats.min_value.as_deref()),
                 stats.max_value.is_some(),
-                stats.max_value.as_deref().unwrap_or_default()
+                encode_optional_text(stats.max_value.as_deref()),
+                stats.contains_nan,
+                stats.non_null_count > 0
             )
             .map_err(|error| {
                 crate::CatalogError::Decode(format!("failed to render inline stats: {error}"))
@@ -170,17 +167,14 @@ impl InlineCatalogStats {
             let stats = self.stats.get(&column.column_id);
             writeln!(
                 out,
-                "inline_aggregate_column_stats\t{}\t{}\t{}\t{}\t{}\t{}",
+                "inline_aggregate_column_stats\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 column.column_id,
                 stats.map(|stats| stats.non_null_count).unwrap_or(0),
                 stats.and_then(|stats| stats.min_value.as_deref()).is_some(),
-                stats
-                    .and_then(|stats| stats.min_value.as_deref())
-                    .unwrap_or_default(),
+                encode_optional_text(stats.and_then(|stats| stats.min_value.as_deref())),
                 stats.and_then(|stats| stats.max_value.as_deref()).is_some(),
-                stats
-                    .and_then(|stats| stats.max_value.as_deref())
-                    .unwrap_or_default()
+                encode_optional_text(stats.and_then(|stats| stats.max_value.as_deref())),
+                stats.is_some_and(|stats| stats.contains_nan)
             )
             .map_err(|error| {
                 crate::CatalogError::Decode(format!(
@@ -201,6 +195,7 @@ pub(super) struct LiveColumnStats {
     pub(super) min_value: Option<String>,
     pub(super) max_value: Option<String>,
     pub(super) extra_stats: Option<InlineGeometryStats>,
+    pub(super) contains_nan: bool,
     invalid_extrema: bool,
 }
 
@@ -251,12 +246,23 @@ impl LiveColumnStats {
     pub(super) fn accumulate_unknown(&mut self) {
         self.has_contains_null = true;
         self.contains_null = true;
+        self.non_null_count += 1;
         self.invalidate_extrema();
     }
 
     pub(super) fn accumulate_comparable(&mut self, value: String) {
         self.has_contains_null = true;
         self.non_null_count += 1;
+        if self.scalar_type.is_float() && value.trim().eq_ignore_ascii_case("nan") {
+            self.contains_nan = true;
+            return;
+        }
+        // The column can be a DOUBLE by now, and the text of a FLOAT names
+        // another DOUBLE.
+        let value = match self.scalar_type {
+            CatalogScalarType::Float32 => widen_float(&value).unwrap_or(value),
+            _ => value,
+        };
         if self.invalid_extrema || compare_typed_scalars(self.scalar_type, &value, &value).is_none()
         {
             self.invalidate_extrema();

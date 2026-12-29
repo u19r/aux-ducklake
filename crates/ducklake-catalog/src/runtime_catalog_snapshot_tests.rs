@@ -15,24 +15,21 @@ mod tests {
     use crate::FdbOrderedCatalogKv;
     use crate::{
         CatalogId, CatalogOrderId, CatalogResult, ColumnDrop, ColumnId, DataFileId, DataFileRow,
-        DuckLakeSnapshotId, FakeOrderedCatalogKv, InlineTableFlush, InlinedTableRow, KvBatch,
-        MacroId, MacroImplementationRow, MacroParameterRow, MacroRow, OrderedCatalogKv,
-        RangeDirection, RangeItem, RawSnapshotSequence, SchemaId, SchemaRow, TableColumnRow,
-        TableId, TableRow, ViewDefinition, ViewRow, commit_append_data_files,
-        commit_append_table_columns, commit_create_macro_rows, commit_create_schema_rows,
-        commit_create_table_row, commit_create_view_row, commit_data_mutation_with_file_partitions,
-        commit_drop_table_columns, expire_snapshots, initialize_catalog_if_absent,
-        initialize_empty_catalog,
+        DuckLakeSnapshotId, FakeOrderedCatalogKv, KvBatch, MacroId, MacroImplementationRow,
+        MacroParameterRow, MacroRow, OrderedCatalogKv, RangeDirection, RangeItem,
+        RawSnapshotSequence, SchemaId, SchemaRow, TableColumnRow, TableId, TableRow,
+        ViewDefinition, ViewRow, commit_append_data_files, commit_append_table_columns,
+        commit_create_macro_rows, commit_create_schema_rows, commit_create_table_row,
+        commit_create_view_row, commit_drop_table_columns, expire_snapshots,
+        initialize_catalog_if_absent, initialize_empty_catalog,
         keys::{
             KeyFamily, conflict_watermarks_initialized_key, current_table_row_prefix,
             family_prefix, macro_object_scan_prefix, schema_object_scan_prefix,
             snapshot_timestamp_prefix, table_object_scan_prefix, view_object_scan_prefix,
         },
         kv::MutableCatalogKv,
-        latest_snapshot, public_snapshot_sequence_for_order, register_inline_table_payload,
-        register_inline_table_payload_with_table,
+        latest_snapshot, public_snapshot_sequence_for_order,
         runtime_read_context::CatalogSnapshotRequestContext,
-        snapshot_by_ducklake_sequence,
     };
 
     #[test]
@@ -64,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn given_missing_or_invalid_current_schema_when_rendering_conflict_then_history_fallback_and_errors_are_preserved()
+    fn given_missing_or_other_current_schema_when_rendering_conflict_then_history_gives_the_version()
      {
         for current in [None, Some(Vec::new()), Some(vec![1])] {
             let catalog = CatalogId(1);
@@ -87,15 +84,11 @@ mod tests {
             kv.commit(batch).unwrap();
             assert!(snapshot_watermarks(&kv, catalog, snapshot.order).is_ok());
             let result = super::super::conflict_snapshot_payload_for_row(&kv, catalog, snapshot);
-            if current.is_none() {
-                assert!(
-                    decode_test_text(result.unwrap())
-                        .unwrap()
-                        .contains("ducklake_schema_version=1\n")
-                );
-            } else {
-                assert!(matches!(result, Err(crate::CatalogError::InvalidKey(_))));
-            }
+            assert!(
+                decode_test_text(result.unwrap())
+                    .unwrap()
+                    .contains("ducklake_schema_version=1\n")
+            );
         }
     }
 
@@ -330,50 +323,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             (1..=5_000).collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn given_helper_schema_commit_coalesces_with_table_then_public_snapshot_loads_table() {
-        let catalog = CatalogId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_create_schema_rows(
-            &mut kv,
-            catalog,
-            vec![SchemaRow::new(
-                SchemaId(0),
-                "main-uuid",
-                "main",
-                "main/",
-                CatalogOrderId::uuid_v7(0),
-            )],
-        )
-        .unwrap();
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            TableRow::with_catalog_metadata(
-                TableId(10),
-                SchemaId(0),
-                "orders-uuid",
-                "orders",
-                "main/orders",
-                vec![TableColumnRow::new(
-                    ColumnId(1),
-                    "id",
-                    "INTEGER",
-                    false,
-                    None,
-                )],
-                CatalogOrderId::uuid_v7(0),
-            ),
-        )
-        .unwrap();
-
-        let payload = decode_test_text(catalog_snapshot_payload(&kv, catalog, 1).unwrap()).unwrap();
-
-        assert!(payload.contains("schema\t0\tmain-uuid\tmain\tmain/\t"));
-        assert!(payload.contains("table\t10\t0\torders-uuid\torders\tmain/orders\t"));
     }
 
     #[test]
@@ -885,116 +834,13 @@ mod tests {
 
         assert!(payload.contains("schema_count=1\n"), "{payload}");
         assert!(
-            payload.contains("schema\t0\t00000000-0000-0000-0000-000000000000\tmain\tmain/\t\n"),
+            payload.contains("schema\t0\t00000000-0000-0000-0000-000000000000\tmain\td:main/\t\n"),
             "{payload}"
         );
         assert!(
             payload.contains("table\t2\t0\torders-uuid\torders\tmain/orders\t\n"),
             "{payload}"
         );
-    }
-
-    #[test]
-    fn given_public_version_differs_from_raw_sequence_when_getting_snapshot_at_then_payload_uses_raw_snapshot_state()
-     {
-        let catalog = CatalogId(1);
-        let table = TableId(1);
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        commit_create_table_row(
-            &mut kv,
-            catalog,
-            table_with_inline(
-                table,
-                "orders",
-                &[InlinedTableRow::new("ducklake_inlined_data_1_1", 1)],
-            ),
-        )
-        .unwrap();
-        register_inline_table_payload(
-            &mut kv,
-            catalog,
-            table,
-            SchemaId(1),
-            b"row\t0\ti:100\n".to_vec(),
-        )
-        .unwrap();
-        commit_data_mutation_with_file_partitions(
-            &mut kv,
-            catalog,
-            vec![snapshot_payload_data_file(1, table)],
-            Vec::new(),
-            &[InlineTableFlush::new(
-                table,
-                SchemaId(1),
-                crate::RawSnapshotSequence(2),
-            )],
-            Vec::new(),
-        )
-        .unwrap();
-        commit_append_data_files(&mut kv, catalog, vec![snapshot_payload_data_file(2, table)])
-            .unwrap();
-        commit_append_data_files(&mut kv, catalog, vec![snapshot_payload_data_file(3, table)])
-            .unwrap();
-        let mut with_new_inline_table = table_with_inline(
-            table,
-            "orders",
-            &[
-                InlinedTableRow::new("ducklake_inlined_data_1_1", 1),
-                InlinedTableRow::new("ducklake_inlined_data_1_2", 2),
-            ],
-        );
-        with_new_inline_table.columns.push(TableColumnRow::new(
-            ColumnId(2),
-            "col2",
-            "INTEGER",
-            true,
-            None,
-        ));
-        commit_append_table_columns(
-            &mut kv,
-            catalog,
-            table,
-            vec![TableColumnRow::new(
-                ColumnId(2),
-                "col2",
-                "INTEGER",
-                true,
-                None,
-            )],
-        )
-        .unwrap();
-        register_inline_table_payload_with_table(
-            &mut kv,
-            catalog,
-            with_new_inline_table,
-            SchemaId(2),
-            Vec::new(),
-        )
-        .unwrap();
-        commit_append_data_files(&mut kv, catalog, vec![snapshot_payload_data_file(4, table)])
-            .unwrap();
-
-        let payload = decode_test_text(
-            public_snapshot_payload(&kv, catalog, crate::DuckLakeSnapshotId(6)).unwrap(),
-        )
-        .unwrap();
-
-        assert!(payload.contains("ducklake_snapshot_id=7\n"));
-        assert!(payload.contains("catalog_snapshot_sequence=7\n"));
-
-        let raw_payload = decode_test_text(
-            snapshot_payload(
-                &kv,
-                catalog,
-                snapshot_by_ducklake_sequence(&kv, catalog, crate::DuckLakeSnapshotId(6)).unwrap(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(raw_payload.contains("ducklake_snapshot_id=6\n"));
-        assert!(raw_payload.contains("catalog_snapshot_sequence=6\n"));
     }
 
     #[test]
@@ -1248,41 +1094,6 @@ mod tests {
             .unwrap()
             .as_nanos();
         Some(format!("aux-ducklake/unit/{name}/{nanos}/"))
-    }
-
-    fn table_with_inline(
-        table: TableId,
-        name: &str,
-        inlined_tables: &[InlinedTableRow],
-    ) -> TableRow {
-        let mut row = TableRow::with_catalog_metadata(
-            table,
-            SchemaId(0),
-            format!("{name}-uuid"),
-            name,
-            format!("main/{name}"),
-            vec![TableColumnRow::new(
-                ColumnId(1),
-                "id",
-                "INTEGER",
-                false,
-                None,
-            )],
-            CatalogOrderId::uuid_v7(0),
-        );
-        row.inlined_data_tables = inlined_tables.to_vec();
-        row
-    }
-
-    fn snapshot_payload_data_file(id: u64, table: TableId) -> DataFileRow {
-        DataFileRow::new(
-            DataFileId(id),
-            table,
-            format!("file-{id}.parquet"),
-            1,
-            100,
-            CatalogOrderId::uuid_v7(0),
-        )
     }
 
     fn decode_test_text(payload: impl AsRef<[u8]>) -> Result<String, std::str::Utf8Error> {

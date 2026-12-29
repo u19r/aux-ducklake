@@ -3,7 +3,6 @@ use std::fmt::Write;
 use crate::{
     CatalogId, CatalogResult, FdbOrderedCatalogKv,
     inline_column_types::inline_columns_payload,
-    inline_data::{list_inline_current_rows, load_inline_next_row_id},
     latest_snapshot,
     runtime_inline_rows::*,
     runtime_inline_snapshot::capture::{
@@ -43,8 +42,43 @@ pub(crate) fn read_foundationdb_inline_rows_payload(
     if let Some(output) = read_current_inline_rows_payload(kv, catalog, &payload)? {
         return Ok(output);
     }
-    let read_kv = crate::runtime_file_listing::runtime_read_snapshot_kv(kv)?;
+    let read_kv = read_ahead_of_history(
+        &crate::runtime_file_listing::runtime_read_snapshot_kv(kv)?,
+        catalog,
+        &payload.table_name,
+    )?;
     read_inline_rows_payload(&read_kv, catalog, payload)
+}
+
+/// Reads all that the stored history of an inline table takes in one round
+/// trip.
+fn read_ahead_of_history(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    table_name: &str,
+) -> CatalogResult<FdbOrderedCatalogKv> {
+    let Some((table, schema)) = crate::runtime_inline_ops::generated_inline_table_ids(table_name)?
+    else {
+        return Ok(kv.clone());
+    };
+    let ranges = [
+        crate::keys::table_object_prefix(catalog, table),
+        crate::runtime_inline_snapshot::history::inline_flush_watermark_table_prefix(
+            catalog, table,
+        ),
+        crate::inline_data::inline_table_prefix(catalog, table, schema),
+        crate::keys::inline_row_deletion_prefix(catalog, table, schema),
+    ];
+    kv.with_read_ahead(
+        vec![
+            crate::file_history::reclaimed_history_key(catalog, table),
+            crate::file_history::removed_rows_key(catalog, table),
+        ],
+        ranges
+            .iter()
+            .map(|prefix| crate::kv::CatalogReadRange::of_prefix(prefix))
+            .collect(),
+    )
 }
 
 fn read_current_inline_rows_payload(
@@ -52,16 +86,11 @@ fn read_current_inline_rows_payload(
     catalog: CatalogId,
     payload: &ReadInlineRowsPayload,
 ) -> CatalogResult<Option<Vec<u8>>> {
-    if payload.include_flushed || payload.include_deleted {
+    if payload.include_deleted {
         return Ok(None);
     }
-    let snapshot = inline_read_snapshot(
-        kv,
-        catalog,
-        payload.snapshot,
-        InlineStatsRequest::Conservative,
-    )?
-    .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
+    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot)?
+        .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
     let context = match InlineTableSnapshotContext::load_for_table_name(
         kv,
         catalog,
@@ -83,18 +112,7 @@ fn read_current_inline_rows_payload(
         ))
     })?;
     for (row_id, row) in &current_rows.rows {
-        // Capture preparation already validated the row and accumulated its
-        // statistics.
-        let values = std::str::from_utf8(&row.payload)
-            .map_err(|error| {
-                crate::CatalogError::Decode(format!(
-                    "inline current-row payload is not utf8: {error}"
-                ))
-            })?
-            .trim_end_matches('\n')
-            .splitn(3, '\t')
-            .nth(2)
-            .unwrap_or_default();
+        let values = row.payload.splitn(3, '\t').nth(2).unwrap_or_default();
         writeln!(
             out,
             "row_change\t{}\t\t{}\t{}",
@@ -104,7 +122,6 @@ fn read_current_inline_rows_payload(
             crate::CatalogError::Decode(format!("failed to render current inline row: {error}"))
         })?;
     }
-    out.push_str(&current_rows.global_stats);
     Ok(Some(out.into_bytes()))
 }
 
@@ -151,7 +168,7 @@ fn read_foundationdb_inline_rows_global_stats_payload_with_fallback(
                     "failed to render current inline payload count: {error}"
                 ))
             })?;
-            out.push_str(&current_rows.global_stats);
+            out.push_str(&current_rows.derive_stats(&schema_table)?.global);
             Ok(out.into_bytes())
         }
     }
@@ -167,8 +184,12 @@ pub(crate) fn read_foundationdb_inline_rows_aggregate_stats_payload(
             read_inline_rows_aggregate_stats_payload(kv, catalog, payload)
         }
         CurrentInlineStats::MissingTable => Ok(b"inline_aggregate_stats\t0\n".to_vec()),
-        CurrentInlineStats::Available { current_rows, .. } => {
-            Ok(current_rows.aggregate_stats.as_bytes().to_vec())
+        CurrentInlineStats::Available {
+            current_rows,
+            schema_table,
+        } => {
+            let stats = current_rows.derive_stats(&schema_table)?;
+            Ok(stats.aggregate.as_bytes().to_vec())
         }
     }
 }
@@ -178,10 +199,10 @@ fn load_current_inline_stats(
     catalog: CatalogId,
     payload: &ReadInlineRowsPayload,
 ) -> CatalogResult<CurrentInlineStats> {
-    if payload.include_flushed || payload.include_deleted {
+    if payload.include_deleted {
         return Ok(CurrentInlineStats::Unavailable);
     }
-    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot, InlineStatsRequest::Global)?
+    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot)?
         .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
     let context = match InlineTableSnapshotContext::load_for_table_name(
         kv,
@@ -235,41 +256,53 @@ impl InlineTableSnapshotContext {
                 if self.snapshot.order != latest.order {
                     return Ok(None);
                 }
-                let mut rows = crate::runtime_inline_snapshot::capture::CapturedInlineRows {
-                    rows: list_inline_current_rows(
-                        kv,
-                        catalog,
-                        self.table.table_id,
-                        self.schema_id,
-                    )?,
-                    next_row_id: load_inline_next_row_id(
-                        kv,
-                        catalog,
-                        self.table.table_id,
-                        self.schema_id,
-                    )?,
-                    ..Default::default()
+                let request = crate::runtime_inline_snapshot::live_rows::InlineRowsRequest {
+                    catalog,
+                    table: self.table.table_id,
+                    table_uuid: &self.table.uuid,
+                    schemas: vec![self.schema_id],
+                    snapshot: self.snapshot.order,
                 };
-                rows.prepare_stats(&self.schema_table)?;
-                Ok(Some(std::sync::Arc::new(rows)))
+                Ok(request.fetch(kv, usize::MAX)?.remove(&self.schema_id))
             },
         )
     }
 }
 
+/// The statistics of new inline rows of `table`, by row id.
+pub(crate) fn inline_rows_stats_payload(
+    table: &crate::TableRow,
+    rows: &std::collections::BTreeMap<u64, Vec<u8>>,
+) -> CatalogResult<String> {
+    let mut stats = InlineCatalogStats::for_inline_schema(table);
+    for (row_id, row) in rows {
+        stats.accumulate_current_row_payload(*row_id, row)?;
+    }
+    let mut payload = String::new();
+    stats.append_to(&mut payload)?;
+    Ok(payload)
+}
+
 impl crate::runtime_inline_snapshot::capture::CapturedInlineRows {
-    pub(crate) fn prepare_stats(&mut self, schema: &crate::TableRow) -> CatalogResult<()> {
+    /// The statistics of the rows, whose columns `schema` defines.
+    fn derive_stats(
+        &self,
+        schema: &crate::TableRow,
+    ) -> CatalogResult<&crate::runtime_inline_snapshot::capture::CapturedInlineStats> {
+        if let Some(stats) = self.stats.get() {
+            return Ok(stats);
+        }
         let mut stats = InlineCatalogStats::for_inline_schema(schema);
         stats.observe_next_row_id(self.next_row_id);
         for (row_id, row) in &self.rows {
-            stats.accumulate_current_row_payload(*row_id, &row.payload)?;
+            stats.accumulate_current_row_payload(*row_id, row.payload.as_bytes())?;
         }
         let mut global = String::new();
         stats.append_to(&mut global)?;
         let mut aggregate = "inline_active_delete_count\t0\n".to_owned();
         stats.append_aggregate_to(&mut aggregate)?;
-        self.global_stats = global;
-        self.aggregate_stats = aggregate;
-        Ok(())
+        Ok(self.stats.get_or_init(|| {
+            crate::runtime_inline_snapshot::capture::CapturedInlineStats { global, aggregate }
+        }))
     }
 }

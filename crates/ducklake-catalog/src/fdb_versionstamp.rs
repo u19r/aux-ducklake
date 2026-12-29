@@ -1,18 +1,15 @@
 use crate::{
-    CatalogError, CatalogResult, DataFileChangeKind, DataFileRow, KvBatch, SnapshotRow,
+    CatalogError, CatalogResult, DataFileChangeKind, DataFileRow, KvBatch,
     conflict::{CommitAttemptRow, commit_attempt_key},
     ids::{CatalogOrderId, CommitAttemptId, DataFileId, TableId, incomplete_fdb_order},
     keys::{
-        current_data_file_key, current_table_name_key, current_table_row_key, data_file_begin_key,
-        data_file_begin_prefix, data_file_end_key, data_file_key, delete_file_timeline_prefix,
-        order_delete_file_change_prefix, schema_object_key, schema_object_prefix,
-        snapshot_data_file_change_key, snapshot_data_file_change_prefix, snapshot_key,
-        snapshot_timestamp_key, table_data_file_change_key, table_data_file_change_prefix,
-        table_delete_file_change_prefix, table_object_key, table_object_prefix,
-        table_visibility_key, table_visibility_prefix,
+        current_data_file_key, data_file_begin_key, data_file_begin_prefix, data_file_end_key,
+        data_file_key, delete_file_timeline_prefix, order_delete_file_change_prefix,
+        schema_object_prefix, snapshot_data_file_change_key, snapshot_data_file_change_prefix,
+        snapshot_key, snapshot_timestamp_key, table_data_file_change_key,
+        table_data_file_change_prefix, table_delete_file_change_prefix, table_object_prefix,
+        table_visibility_prefix,
     },
-    schema_rows::SchemaRow,
-    table_rows::TableRow,
 };
 
 pub(crate) fn incomplete_order() -> CatalogOrderId {
@@ -31,7 +28,17 @@ pub(crate) fn committed_order(versionstamp: &[u8]) -> CatalogResult<CatalogOrder
     Ok(CatalogOrderId::fdb_versionstamp(bytes, 0))
 }
 
+/// The most FoundationDB stores under one key.
+const MAX_VALUE_BYTES: usize = 100_000;
+
 pub(crate) fn versionstamped_value(value: &[u8], order_offset: usize) -> CatalogResult<Vec<u8>> {
+    if value.len() > MAX_VALUE_BYTES {
+        return Err(CatalogError::InvalidMutation(format!(
+            "catalog entry takes {} bytes, but FoundationDB stores at most {MAX_VALUE_BYTES}; a \
+             table, view or macro definition may be too large",
+            value.len()
+        )));
+    }
     let mut out = value.to_vec();
     append_versionstamp_offset(&mut out, order_offset)?;
     Ok(out)
@@ -128,53 +135,6 @@ pub(crate) fn schema_object_key_order_offset(
     schema_object_prefix(catalog, schema_id).len()
 }
 
-pub(crate) fn estimate_versionstamped_schema_create_bytes(
-    catalog: crate::CatalogId,
-    snapshot: &SnapshotRow,
-    schemas: &[SchemaRow],
-) -> usize {
-    let snapshot_bytes = snapshot_key(catalog, snapshot.order)
-        .len()
-        .saturating_add(snapshot.encode().len())
-        .saturating_add(
-            snapshot_timestamp_key(catalog, snapshot.created_at_micros, snapshot.order).len(),
-        )
-        .saturating_add(snapshot.encode().len());
-    let schema_bytes = schemas
-        .iter()
-        .map(|schema| {
-            schema_object_key(catalog, schema.schema_id, schema.validity.begin_order)
-                .len()
-                .saturating_add(schema.encode().len())
-        })
-        .sum::<usize>();
-    snapshot_bytes.saturating_add(schema_bytes)
-}
-
-pub(crate) fn estimate_versionstamped_table_create_bytes(
-    catalog: crate::CatalogId,
-    snapshot: &SnapshotRow,
-    table: &TableRow,
-) -> usize {
-    let row_len = table.encode().len();
-    snapshot_key(catalog, snapshot.order)
-        .len()
-        .saturating_add(snapshot.encode().len())
-        .saturating_add(
-            snapshot_timestamp_key(catalog, snapshot.created_at_micros, snapshot.order).len(),
-        )
-        .saturating_add(snapshot.encode().len())
-        .saturating_add(table_object_key(catalog, table.table_id, table.validity.begin_order).len())
-        .saturating_add(row_len)
-        .saturating_add(current_table_name_key(catalog, table.schema_id, &table.name).len())
-        .saturating_add(current_table_row_key(catalog, table.table_id).len())
-        .saturating_add(row_len)
-        .saturating_add(
-            table_visibility_key(catalog, table.validity.begin_order, table.table_id).len(),
-        )
-        .saturating_add(row_len)
-}
-
 pub(crate) fn estimate_versionstamped_append_commit_bytes(
     catalog: crate::CatalogId,
     attempt_id: CommitAttemptId,
@@ -219,64 +179,6 @@ pub(crate) fn estimate_versionstamped_append_commit_bytes(
             )
             .len(),
         )
-}
-
-pub(crate) fn estimate_versionstamped_append_bytes(
-    catalog: crate::CatalogId,
-    snapshot: &SnapshotRow,
-    rows: &[DataFileRow],
-) -> usize {
-    let snapshot_bytes = snapshot_key(catalog, snapshot.order)
-        .len()
-        .saturating_add(snapshot.encode().len())
-        .saturating_add(
-            snapshot_timestamp_key(catalog, snapshot.created_at_micros, snapshot.order).len(),
-        )
-        .saturating_add(snapshot.encode().len());
-    let row_bytes = rows
-        .iter()
-        .map(|row| {
-            let row_len = row.encode().len();
-            data_file_key(catalog, row.data_file_id)
-                .len()
-                .saturating_add(row_len)
-                .saturating_add(
-                    current_data_file_key(catalog, row.table_id, row.data_file_id).len(),
-                )
-                .saturating_add(row_len)
-                .saturating_add(
-                    data_file_begin_key(
-                        catalog,
-                        row.table_id,
-                        row.validity.begin_order,
-                        row.data_file_id,
-                    )
-                    .len(),
-                )
-                .saturating_add(row_len)
-                .saturating_add(
-                    table_data_file_change_key(
-                        catalog,
-                        row.table_id,
-                        row.validity.begin_order,
-                        DataFileChangeKind::Added,
-                        row.data_file_id,
-                    )
-                    .len(),
-                )
-                .saturating_add(
-                    snapshot_data_file_change_key(
-                        catalog,
-                        row.table_id,
-                        row.validity.begin_order,
-                        DataFileChangeKind::Added,
-                        row.data_file_id,
-                    )
-                    .len(),
-                )
-        })
-        .sum::<usize>();
-    snapshot_bytes.saturating_add(row_bytes)
 }
 
 pub(crate) fn estimate_versionstamped_expire_bytes(

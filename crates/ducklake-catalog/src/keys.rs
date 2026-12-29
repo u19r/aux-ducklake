@@ -7,18 +7,16 @@ use crate::{
 };
 pub use crate::{
     change_keys::{
-        decode_order_delete_file_change_table_id, inline_table_change_key,
-        inline_table_change_prefix, order_delete_file_change_key, order_delete_file_change_prefix,
+        decode_order_delete_file_change_table_id, inline_row_deletion_key,
+        inline_row_deletion_prefix, inline_row_deletion_scan_end, inline_row_deletion_scan_start,
+        inline_table_change_key, inline_table_change_order_prefix, inline_table_change_prefix,
+        order_delete_file_change_key, order_delete_file_change_prefix,
         order_delete_file_change_scan_end, order_delete_file_change_scan_start,
         snapshot_data_file_change_key, snapshot_data_file_change_prefix,
         table_data_file_change_key, table_data_file_change_prefix, table_data_file_change_scan_end,
         table_data_file_change_scan_start, table_delete_file_change_key,
         table_delete_file_change_prefix, table_delete_file_change_scan_end,
-        table_delete_file_change_scan_start, table_inline_row_change_key,
-        table_inline_row_change_prefix, table_inline_row_change_scan_end,
-        table_inline_row_change_scan_start, table_schema_kind_inline_row_change_key,
-        table_schema_kind_inline_row_change_prefix, table_schema_kind_inline_row_change_scan_end,
-        table_schema_kind_inline_row_change_scan_start,
+        table_delete_file_change_scan_start,
     },
     key_debug::decode_key,
     object_keys::{
@@ -53,17 +51,13 @@ pub enum KeyFamily {
     DeleteFileChange,
     DeleteFileChangeByOrder,
     FileColumnStats,
-    FileColumnStatsLookup,
     FilePartitionValue,
-    PartitionValueLookup,
     InlineTable,
     InlineDeletion,
     InlineFileDeletion,
-    InlineRowChange,
     InlineTableChange,
-    InlineRowChangeBySchemaKind,
-    InlineLiveRow,
-    InlineCurrentRow,
+    InlineRowDeletion,
+    InlineLiveRows,
     MetadataSetting,
     MetadataVersion,
     ColumnMapping,
@@ -93,17 +87,13 @@ impl KeyFamily {
             Self::DeleteFileChange => b'Y',
             Self::DeleteFileChangeByOrder => b'k',
             Self::FileColumnStats => b'f',
-            Self::FileColumnStatsLookup => b'F',
             Self::FilePartitionValue => b'P',
-            Self::PartitionValueLookup => b'q',
             Self::InlineTable => b'i',
             Self::InlineDeletion => b'I',
             Self::InlineFileDeletion => b'J',
-            Self::InlineRowChange => b'R',
             Self::InlineTableChange => b'H',
-            Self::InlineRowChangeBySchemaKind => b'K',
-            Self::InlineLiveRow => b'L',
-            Self::InlineCurrentRow => b'r',
+            Self::InlineRowDeletion => b'K',
+            Self::InlineLiveRows => b'r',
             Self::MetadataSetting => b'm',
             Self::MetadataVersion => b'v',
             Self::ColumnMapping => b'M',
@@ -132,17 +122,13 @@ impl KeyFamily {
             b'Y' => Ok(Self::DeleteFileChange),
             b'k' => Ok(Self::DeleteFileChangeByOrder),
             b'f' => Ok(Self::FileColumnStats),
-            b'F' => Ok(Self::FileColumnStatsLookup),
             b'P' => Ok(Self::FilePartitionValue),
-            b'q' => Ok(Self::PartitionValueLookup),
             b'i' => Ok(Self::InlineTable),
             b'I' => Ok(Self::InlineDeletion),
             b'J' => Ok(Self::InlineFileDeletion),
-            b'R' => Ok(Self::InlineRowChange),
             b'H' => Ok(Self::InlineTableChange),
-            b'K' => Ok(Self::InlineRowChangeBySchemaKind),
-            b'L' => Ok(Self::InlineLiveRow),
-            b'r' => Ok(Self::InlineCurrentRow),
+            b'K' => Ok(Self::InlineRowDeletion),
+            b'r' => Ok(Self::InlineLiveRows),
             b'm' => Ok(Self::MetadataSetting),
             b'v' => Ok(Self::MetadataVersion),
             b'M' => Ok(Self::ColumnMapping),
@@ -175,17 +161,13 @@ impl KeyFamily {
             Self::DeleteFileChange => "delete-file-change",
             Self::DeleteFileChangeByOrder => "delete-file-change-by-order",
             Self::FileColumnStats => "file-column-stats",
-            Self::FileColumnStatsLookup => "file-column-stats-lookup",
             Self::FilePartitionValue => "file-partition-value",
-            Self::PartitionValueLookup => "partition-value-lookup",
             Self::InlineTable => "inline-table",
             Self::InlineDeletion => "inline-deletion",
             Self::InlineFileDeletion => "inline-file-deletion",
-            Self::InlineRowChange => "inline-row-change",
             Self::InlineTableChange => "inline-table-change",
-            Self::InlineRowChangeBySchemaKind => "inline-row-change-by-schema-kind",
-            Self::InlineLiveRow => "inline-live-row",
-            Self::InlineCurrentRow => "inline-current-row",
+            Self::InlineRowDeletion => "inline-row-deletion",
+            Self::InlineLiveRows => "inline-live-rows",
             Self::MetadataSetting => "metadata-setting",
             Self::MetadataVersion => "metadata-version",
             Self::ColumnMapping => "column-mapping",
@@ -213,41 +195,14 @@ pub fn family_prefix(catalog: CatalogId, family: KeyFamily) -> Vec<u8> {
     key
 }
 
+/// Which rows of an inline table are live, in blocks of row ids.
 #[must_use]
-pub fn inline_live_row_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    schema_id: SchemaId,
-    row_id: u64,
-) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::InlineLiveRow);
-    key.extend_from_slice(&table_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&schema_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&row_id.to_be_bytes());
-    key
-}
-
-#[must_use]
-pub fn inline_current_row_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    schema_id: SchemaId,
-    row_id: u64,
-) -> Vec<u8> {
-    let mut key = inline_current_row_prefix(catalog, table_id, schema_id);
-    key.extend_from_slice(&row_id.to_be_bytes());
-    key
-}
-
-#[must_use]
-pub fn inline_current_row_prefix(
+pub fn inline_live_rows_prefix(
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
 ) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::InlineCurrentRow);
+    let mut key = family_prefix(catalog, KeyFamily::InlineLiveRows);
     key.extend_from_slice(&table_id.0.to_be_bytes());
     key.push(b'/');
     key.extend_from_slice(&schema_id.0.to_be_bytes());
@@ -277,6 +232,32 @@ pub fn table_next_row_id_key(catalog: CatalogId, table_id: TableId) -> Vec<u8> {
     key
 }
 
+/// Changes with every commit that changes a table's definition or rows.
+#[must_use]
+pub fn table_version_key(catalog: CatalogId, table_id: TableId) -> Vec<u8> {
+    let mut key = family_prefix(catalog, KeyFamily::MetadataVersion);
+    key.extend_from_slice(b"table-version/");
+    key.extend_from_slice(&table_id.0.to_be_bytes());
+    key
+}
+
+/// The statistics of a table's rows, which its commits keep up to date.
+#[must_use]
+pub fn table_stats_key(catalog: CatalogId, table_id: TableId) -> Vec<u8> {
+    let mut key = family_prefix(catalog, KeyFamily::MetadataVersion);
+    key.extend_from_slice(b"table-stats/");
+    key.extend_from_slice(&table_id.0.to_be_bytes());
+    key
+}
+
+#[must_use]
+pub fn table_last_column_id_key(catalog: CatalogId, table_id: TableId) -> Vec<u8> {
+    let mut key = family_prefix(catalog, KeyFamily::MetadataVersion);
+    key.extend_from_slice(b"table-last-column-id/");
+    key.extend_from_slice(&table_id.0.to_be_bytes());
+    key
+}
+
 #[must_use]
 pub fn data_file_key(catalog: CatalogId, data_file_id: DataFileId) -> Vec<u8> {
     let mut key = family_prefix(catalog, KeyFamily::DataFile);
@@ -292,10 +273,12 @@ pub fn table_file_stats_version_key(catalog: CatalogId, table_id: TableId) -> Ve
     key
 }
 
+/// Changes with every catalog change that publishes no snapshot. All catalogs
+/// under a prefix share it, because such changes are rare.
 #[must_use]
-pub fn catalog_file_stats_version_key(catalog: CatalogId) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::MetadataVersion);
-    key.extend_from_slice(b"catalog-file-stats");
+pub fn maintenance_version_key() -> Vec<u8> {
+    let mut key = family_prefix(CatalogId(0), KeyFamily::MetadataVersion);
+    key.extend_from_slice(b"maintenance");
     key
 }
 
@@ -472,27 +455,6 @@ pub fn delete_file_end_key(
     key
 }
 
-#[must_use]
-pub fn inline_table_end_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    end_order: CatalogOrderId,
-    schema_id: SchemaId,
-    begin_order: CatalogOrderId,
-) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::EndOrder);
-    key.extend_from_slice(&table_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&end_order.as_bytes());
-    key.push(b'/');
-    key.push(b'i');
-    key.push(b'/');
-    key.extend_from_slice(&schema_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&begin_order.as_bytes());
-    key
-}
-
 /// Persisted visibility boundary for one inline table/schema range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineFlushWatermarkKey {
@@ -646,32 +608,6 @@ pub fn file_column_stats_data_file_prefix(catalog: CatalogId, data_file_id: Data
 }
 
 #[must_use]
-pub fn file_column_stats_lookup_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    column_id: ColumnId,
-    data_file_id: DataFileId,
-) -> Vec<u8> {
-    let mut key = file_column_stats_lookup_prefix(catalog, table_id, column_id);
-    key.extend_from_slice(&data_file_id.0.to_be_bytes());
-    key
-}
-
-#[must_use]
-pub fn file_column_stats_lookup_prefix(
-    catalog: CatalogId,
-    table_id: TableId,
-    column_id: ColumnId,
-) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::FileColumnStatsLookup);
-    key.extend_from_slice(&table_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&column_id.0.to_be_bytes());
-    key.push(b'/');
-    key
-}
-
-#[must_use]
 pub fn file_partition_value_key(
     catalog: CatalogId,
     data_file_id: DataFileId,
@@ -686,39 +622,6 @@ pub fn file_partition_value_key(
 pub fn file_partition_value_prefix(catalog: CatalogId, data_file_id: DataFileId) -> Vec<u8> {
     let mut key = family_prefix(catalog, KeyFamily::FilePartitionValue);
     key.extend_from_slice(&data_file_id.0.to_be_bytes());
-    key.push(b'/');
-    key
-}
-
-#[must_use]
-pub fn partition_value_lookup_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-    partition_value: &str,
-    data_file_id: DataFileId,
-) -> Vec<u8> {
-    let mut key =
-        partition_value_lookup_prefix(catalog, table_id, partition_key_index, partition_value);
-    key.extend_from_slice(&data_file_id.0.to_be_bytes());
-    key
-}
-
-#[must_use]
-pub fn partition_value_lookup_prefix(
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-    partition_value: &str,
-) -> Vec<u8> {
-    let value_bytes = partition_value.as_bytes();
-    let mut key = family_prefix(catalog, KeyFamily::PartitionValueLookup);
-    key.extend_from_slice(&table_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&partition_key_index.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&(value_bytes.len() as u32).to_be_bytes());
-    key.extend_from_slice(value_bytes);
     key.push(b'/');
     key
 }

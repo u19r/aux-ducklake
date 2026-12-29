@@ -6,56 +6,15 @@ use std::{
 
 use super::*;
 use crate::{
-    CatalogError, CatalogId, CatalogOrderId, CatalogResult, ColumnId, CommitAttemptRow,
-    DataMutationCommit, DeleteFileId, FakeOrderedCatalogKv, FileColumnStatsRow,
-    FoundationDbErrorClass, InlineFileDeletionRow, InlineTableFlush, KvBatch, RangeDirection,
+    CatalogError, CatalogId, CatalogOrderId, CatalogResult, CommitAttemptId, DataMutationCommit,
+    DeleteFileId, FakeOrderedCatalogKv, InlineFileDeletionRow, InlineTableFlush, RangeDirection,
     RangeItem, RawSnapshotSequence, SchemaId, SnapshotRow, TableId, TableRow,
     commit_append_data_files, commit_inline_file_deletions,
-    conflict::commit_attempt_key,
-    data_mutation_intents::DeleteFileMaterialization,
-    fdb_versionstamp::incomplete_order,
-    keys::{
-        KeyFamily, data_file_key, family_prefix, inline_file_deletion_file_prefix,
-        inline_file_deletion_table_prefix,
-    },
+    fdb_commit_unit::FdbCommitRequest,
+    keys::{KeyFamily, data_file_key, family_prefix},
     kv::OrderedCatalogKv,
     latest_snapshot, list_current_data_files,
-    store::stage_snapshot,
 };
-
-#[test]
-fn maybe_committed_recovery_with_attempt_row_returns_completed_mutation() {
-    let catalog = CatalogId(88);
-    let attempt = CommitAttemptId(99);
-    let order = CatalogOrderId::fdb_versionstamp([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0);
-    let mut kv = FakeOrderedCatalogKv::new();
-    let mut batch = KvBatch::new();
-    batch.put(
-        commit_attempt_key(catalog, attempt),
-        CommitAttemptRow::new(attempt, order).encode(),
-    );
-    kv.commit(batch).unwrap();
-
-    assert_eq!(
-        recover_committed_mutation(&kv, catalog, Some(attempt)).unwrap(),
-        Some(DataMutationCommit::default())
-    );
-}
-
-#[test]
-fn maybe_committed_recovery_without_attempt_id_or_row_returns_none() {
-    let kv = FakeOrderedCatalogKv::new();
-    let catalog = CatalogId(88);
-
-    assert_eq!(
-        recover_committed_mutation(&kv, catalog, None).unwrap(),
-        None
-    );
-    assert_eq!(
-        recover_committed_mutation(&kv, catalog, Some(CommitAttemptId(99))).unwrap(),
-        None
-    );
-}
 
 #[test]
 fn given_retry_allocates_new_ids_when_recovery_identity_matches_then_first_mutation_is_reused() {
@@ -93,13 +52,11 @@ fn given_retry_allocates_new_ids_when_recovery_identity_matches_then_first_mutat
     .unwrap();
     let table_order = latest_snapshot(&kv, catalog).unwrap().unwrap().order;
     let mutation = |file_id, attempt_id| {
-        kv.commit_data_mutation_versionstamped_with_inline_file_deletions_and_stats(
-            catalog,
-            FdbMutationAttempt {
-                proposed_snapshot: Some(CommitAttemptId(attempt_id)),
-                recovery: Some(recovery_attempt_id),
-            },
-            crate::SnapshotCommitMetadata::default(),
+        let request = FdbCommitRequest {
+            recovery_id: Some(recovery_attempt_id),
+            ..FdbCommitRequest::proposed(catalog, Some(CommitAttemptId(attempt_id))).unwrap()
+        };
+        let plan = FdbMutationPlan::for_mutation(
             FdbDataMutation {
                 data_files: vec![
                     DataFileRow::new(
@@ -114,8 +71,10 @@ fn given_retry_allocates_new_ids_when_recovery_identity_matches_then_first_mutat
                 ],
                 ..FdbDataMutation::default()
             },
+            FdbInlineMutation::default(),
             FdbMutationReadContext::default(),
-        )
+        );
+        kv.commit_data_mutation_plan(&request, |_| Ok(plan.clone()))
     };
 
     let first = mutation(10, 2).unwrap();
@@ -130,71 +89,6 @@ fn given_retry_allocates_new_ids_when_recovery_identity_matches_then_first_mutat
             .map(|file| file.data_file_id)
             .collect::<Vec<_>>(),
         vec![committed_file_id]
-    );
-}
-
-#[test]
-fn mutation_snapshot_sequence_uses_ducklake_commit_snapshot_id_when_present() {
-    let kv = FakeOrderedCatalogKv::new();
-    let catalog = CatalogId(88);
-
-    assert_eq!(
-        mutation_snapshot_sequence(&kv, catalog, Some(CommitAttemptId(42))).unwrap(),
-        crate::RawSnapshotSequence(42)
-    );
-}
-
-#[test]
-fn mutation_snapshot_sequence_with_same_commit_snapshot_id_reuses_ducklake_sequence() {
-    let catalog = CatalogId(88);
-    let mut kv = FakeOrderedCatalogKv::new();
-    let mut batch = KvBatch::new();
-    stage_snapshot(
-        &mut batch,
-        catalog,
-        &SnapshotRow::new(CatalogOrderId::uuid_v7(7), crate::RawSnapshotSequence(11)),
-    );
-    kv.commit(batch).unwrap();
-
-    assert_eq!(
-        mutation_snapshot_sequence(&kv, catalog, Some(CommitAttemptId(11))).unwrap(),
-        crate::RawSnapshotSequence(11)
-    );
-}
-
-#[test]
-fn mutation_snapshot_sequence_with_stale_commit_snapshot_id_uses_next_catalog_sequence() {
-    let catalog = CatalogId(88);
-    let mut kv = FakeOrderedCatalogKv::new();
-    let mut batch = KvBatch::new();
-    stage_snapshot(
-        &mut batch,
-        catalog,
-        &SnapshotRow::new(CatalogOrderId::uuid_v7(7), crate::RawSnapshotSequence(11)),
-    );
-    kv.commit(batch).unwrap();
-
-    assert_eq!(
-        mutation_snapshot_sequence(&kv, catalog, Some(CommitAttemptId(10))).unwrap(),
-        crate::RawSnapshotSequence(12)
-    );
-}
-
-#[test]
-fn mutation_snapshot_sequence_without_commit_snapshot_id_uses_next_catalog_sequence() {
-    let catalog = CatalogId(88);
-    let mut kv = FakeOrderedCatalogKv::new();
-    let mut batch = KvBatch::new();
-    stage_snapshot(
-        &mut batch,
-        catalog,
-        &SnapshotRow::new(CatalogOrderId::uuid_v7(7), crate::RawSnapshotSequence(7)),
-    );
-    kv.commit(batch).unwrap();
-
-    assert_eq!(
-        mutation_snapshot_sequence(&kv, catalog, None).unwrap(),
-        crate::RawSnapshotSequence(8)
     );
 }
 
@@ -236,282 +130,6 @@ fn given_delete_file_without_explicit_begin_when_preparing_versionstamped_commit
 
     assert_eq!(row.validity.begin_order, placeholder);
     assert_eq!(row.validity.end_order, None);
-}
-
-#[test]
-fn given_delete_file_for_proposed_data_file_when_selecting_timeline_order_then_begin_order_is_used()
-{
-    let begin = CatalogOrderId::uuid_v7(3);
-    let placeholder = CatalogOrderId::fdb_versionstamp([9, 8, 7, 6, 5, 4, 3, 2, 1, 0], 0);
-    let proposed = ProposedDataFileTimelineLookup::Set(BTreeSet::from([DataFileId(10)]));
-    let row = DeleteFileRow::new(
-        DeleteFileId(11),
-        DataFileId(10),
-        "main/t/materialized-delete.parquet",
-        20,
-        1423,
-        begin,
-    );
-
-    assert_eq!(
-        delete_file_timeline_order_for_commit(&proposed, &row, placeholder),
-        begin
-    );
-}
-
-#[test]
-fn given_delete_file_for_existing_data_file_when_selecting_timeline_order_then_commit_order_is_used()
- {
-    let begin = CatalogOrderId::uuid_v7(3);
-    let placeholder = CatalogOrderId::fdb_versionstamp([9, 8, 7, 6, 5, 4, 3, 2, 1, 0], 0);
-    let row = DeleteFileRow::new(
-        DeleteFileId(11),
-        DataFileId(10),
-        "main/t/cumulative-delete.parquet",
-        20,
-        1423,
-        begin,
-    );
-    let proposed = ProposedDataFileTimelineLookup::Scan(&[]);
-
-    assert_eq!(
-        delete_file_timeline_order_for_commit(&proposed, &row, placeholder),
-        placeholder
-    );
-}
-
-#[test]
-fn given_no_delete_files_when_building_timeline_lookup_then_no_ids_are_collected() {
-    let proposed = [DataFileRow::new(
-        DataFileId(10),
-        TableId(1),
-        "main/t/materialized.parquet",
-        20,
-        786,
-        CatalogOrderId::uuid_v7(2),
-    )];
-
-    let ids = proposed_data_file_ids_for_delete_timeline(&proposed, &[]);
-
-    assert!(!ids.uses_set());
-}
-
-#[test]
-fn given_many_delete_files_when_building_timeline_lookup_then_ids_are_collected_once() {
-    let proposed = (10..16)
-        .map(|id| {
-            DataFileRow::new(
-                DataFileId(id),
-                TableId(1),
-                format!("main/t/{id}.parquet"),
-                20,
-                786,
-                CatalogOrderId::uuid_v7(2),
-            )
-        })
-        .collect::<Vec<_>>();
-    let delete_files = [
-        DeleteFileMaterialization::historical_delete_file(DeleteFileRow::new(
-            DeleteFileId(20),
-            DataFileId(10),
-            "main/t/delete-20.parquet",
-            20,
-            1423,
-            CatalogOrderId::uuid_v7(3),
-        )),
-        DeleteFileMaterialization::historical_delete_file(DeleteFileRow::new(
-            DeleteFileId(21),
-            DataFileId(11),
-            "main/t/delete-21.parquet",
-            20,
-            1424,
-            CatalogOrderId::uuid_v7(4),
-        )),
-    ];
-
-    let ids = proposed_data_file_ids_for_delete_timeline(&proposed, &delete_files);
-
-    assert!(ids.uses_set());
-    assert!(ids.contains(&DataFileId(10)));
-    assert!(!ids.contains(&DataFileId(99)));
-}
-
-#[test]
-fn mutation_recovery_attempt_id_distinguishes_concurrent_commits_for_same_snapshot() {
-    let snapshot = Some(CommitAttemptId(2));
-    let first = mutation_recovery_attempt_id(
-        snapshot,
-        &crate::SnapshotCommitMetadata::default(),
-        &FdbDataMutation {
-            data_files: vec![DataFileRow::new(
-                DataFileId(10),
-                TableId(1),
-                "main/table-a.parquet",
-                1,
-                128,
-                CatalogOrderId::uuid_v7(0),
-            )],
-            ..FdbDataMutation::default()
-        },
-        &[],
-        &[],
-        &FdbInlineMutation::default(),
-    );
-    let second = mutation_recovery_attempt_id(
-        snapshot,
-        &crate::SnapshotCommitMetadata::default(),
-        &FdbDataMutation {
-            data_files: vec![DataFileRow::new(
-                DataFileId(11),
-                TableId(1),
-                "main/table-b.parquet",
-                1,
-                128,
-                CatalogOrderId::uuid_v7(0),
-            )],
-            ..FdbDataMutation::default()
-        },
-        &[],
-        &[],
-        &FdbInlineMutation::default(),
-    );
-
-    assert_ne!(first, second);
-    assert_ne!(first, snapshot);
-}
-
-#[test]
-fn mutation_recovery_attempt_id_distinguishes_inline_flushes_for_same_snapshot() {
-    let snapshot = Some(CommitAttemptId(6));
-    let first = mutation_recovery_attempt_id(
-        snapshot,
-        &crate::SnapshotCommitMetadata::default(),
-        &FdbDataMutation {
-            inline_flushes: vec![InlineTableFlush::new(
-                TableId(1),
-                crate::SchemaId(1),
-                RawSnapshotSequence(5),
-            )],
-            ..FdbDataMutation::default()
-        },
-        &[],
-        &[],
-        &FdbInlineMutation::default(),
-    );
-    let second = mutation_recovery_attempt_id(
-        snapshot,
-        &crate::SnapshotCommitMetadata::default(),
-        &FdbDataMutation {
-            inline_flushes: vec![InlineTableFlush::new(
-                TableId(1),
-                crate::SchemaId(2),
-                RawSnapshotSequence(5),
-            )],
-            ..FdbDataMutation::default()
-        },
-        &[],
-        &[],
-        &FdbInlineMutation::default(),
-    );
-
-    assert_ne!(first, second);
-}
-
-#[test]
-fn mutation_recovery_attempt_id_distinguishes_inline_rows_for_same_snapshot() {
-    let snapshot = Some(CommitAttemptId(7));
-    let recovery_id = |payload: &[u8]| {
-        mutation_recovery_attempt_id(
-            snapshot,
-            &crate::SnapshotCommitMetadata::default(),
-            &FdbDataMutation::default(),
-            &[],
-            &[],
-            &FdbInlineMutation {
-                payloads: vec![crate::fdb_inline_tables::InlineTablePayload {
-                    table_id: TableId(1),
-                    schema_id: crate::SchemaId(1),
-                    payload: payload.to_vec(),
-                }],
-                ..FdbInlineMutation::default()
-            },
-        )
-    };
-
-    assert_ne!(recovery_id(b"row\t0\ts:61"), recovery_id(b"row\t0\ts:62"));
-}
-
-#[test]
-fn mutation_recovery_attempt_id_distinguishes_stats_and_inline_deletes_for_same_snapshot() {
-    let snapshot = Some(CommitAttemptId(8));
-    let file = DataFileRow::new(
-        DataFileId(7),
-        TableId(1),
-        "main/t/rewrite.parquet",
-        120,
-        2967,
-        CatalogOrderId::uuid_v7(0),
-    )
-    .with_row_id_start(130)
-    .with_footer_size(Some(634));
-    let first = mutation_recovery_attempt_id(
-        snapshot,
-        &crate::SnapshotCommitMetadata::default(),
-        &FdbDataMutation {
-            data_files: vec![file.clone()],
-            inline_file_deletions: vec![InlineFileDeletionRow::new(
-                TableId(1),
-                DataFileId(1),
-                20,
-                CatalogOrderId::uuid_v7(0),
-            )],
-            file_column_stats: vec![
-                FileColumnStatsRow::new(
-                    DataFileId(7),
-                    TableId(1),
-                    ColumnId(1),
-                    0,
-                    Some("0".to_owned()),
-                    Some("229".to_owned()),
-                )
-                .with_value_count(Some(120)),
-            ],
-            ..FdbDataMutation::default()
-        },
-        &[],
-        &[],
-        &FdbInlineMutation::default(),
-    );
-    let second = mutation_recovery_attempt_id(
-        snapshot,
-        &crate::SnapshotCommitMetadata::default(),
-        &FdbDataMutation {
-            data_files: vec![file],
-            inline_file_deletions: vec![InlineFileDeletionRow::new(
-                TableId(1),
-                DataFileId(1),
-                21,
-                CatalogOrderId::uuid_v7(0),
-            )],
-            file_column_stats: vec![
-                FileColumnStatsRow::new(
-                    DataFileId(7),
-                    TableId(1),
-                    ColumnId(1),
-                    0,
-                    Some("0".to_owned()),
-                    Some("230".to_owned()),
-                )
-                .with_value_count(Some(120)),
-            ],
-            ..FdbDataMutation::default()
-        },
-        &[],
-        &[],
-        &FdbInlineMutation::default(),
-    );
-
-    assert_ne!(first, second);
 }
 
 #[test]
@@ -584,205 +202,6 @@ fn given_inline_file_deletions_when_fdb_delete_file_materializes_them_then_repla
 }
 
 #[test]
-fn given_small_materialized_delete_file_set_when_loading_inline_deletions_then_file_prefixes_are_scanned()
- {
-    let catalog = CatalogId(88);
-    let table = TableId(1);
-    let first_data_file = DataFileId(3);
-    let second_data_file = DataFileId(4);
-    let mut kv = FakeOrderedCatalogKv::new();
-    let initial = crate::initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-    commit_append_data_files(
-        &mut kv,
-        catalog,
-        vec![
-            DataFileRow::new(
-                first_data_file,
-                table,
-                "main/t/first.parquet",
-                3,
-                552,
-                initial.order,
-            )
-            .with_row_id_start(0),
-            DataFileRow::new(
-                second_data_file,
-                table,
-                "main/t/second.parquet",
-                3,
-                553,
-                initial.order,
-            )
-            .with_row_id_start(3),
-        ],
-    )
-    .unwrap();
-    commit_inline_file_deletions(
-        &mut kv,
-        catalog,
-        vec![
-            InlineFileDeletionRow::new(table, first_data_file, 0, initial.order),
-            InlineFileDeletionRow::new(table, second_data_file, 3, initial.order),
-        ],
-    )
-    .unwrap();
-    let latest = crate::latest_snapshot(&kv, catalog).unwrap();
-    let kv = InlineDeletionScanCountingKv::new(
-        kv,
-        catalog,
-        table,
-        BTreeSet::from([first_data_file, second_data_file]),
-    );
-    let mut first_delete = DeleteFileMaterialization::historical_delete_file(DeleteFileRow::new(
-        DeleteFileId(6),
-        first_data_file,
-        "main/t/first-delete.parquet",
-        1,
-        1073,
-        CatalogOrderId::uuid_v7(0),
-    ));
-    first_delete.mark_materializes_inline_deletes();
-    let mut second_delete = DeleteFileMaterialization::historical_delete_file(DeleteFileRow::new(
-        DeleteFileId(7),
-        second_data_file,
-        "main/t/second-delete.parquet",
-        1,
-        1074,
-        CatalogOrderId::uuid_v7(0),
-    ));
-    second_delete.mark_materializes_inline_deletes();
-    let data_file_context = MutationDataFileContext::load(
-        &kv,
-        catalog,
-        &[],
-        &[],
-        BTreeSet::from([first_data_file, second_data_file]),
-    )
-    .unwrap();
-
-    let replaced = materialized_inline_file_deletions(
-        &kv,
-        catalog,
-        &data_file_context,
-        &[first_delete, second_delete],
-        latest.as_ref(),
-    )
-    .unwrap();
-
-    assert_eq!(kv.inline_deletion_table_scans(), 0);
-    assert_eq!(kv.inline_deletion_file_scans(), 2);
-    assert_eq!(
-        replaced
-            .iter()
-            .map(|row| (row.table_id, row.data_file_id, row.row_id))
-            .collect::<Vec<_>>(),
-        vec![(table, first_data_file, 0), (table, second_data_file, 3),]
-    );
-}
-
-#[test]
-fn given_materialized_inline_context_when_loaded_then_inline_discovery_reuses_data_files() {
-    let catalog = CatalogId(88);
-    let table = TableId(1);
-    let data_file_id = DataFileId(3);
-    let mut inner = FakeOrderedCatalogKv::new();
-    let initial = crate::initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-    let data_file = commit_append_data_files(
-        &mut inner,
-        catalog,
-        vec![
-            DataFileRow::new(
-                data_file_id,
-                table,
-                "main/t/source.parquet",
-                3,
-                552,
-                initial.order,
-            )
-            .with_row_id_start(0),
-        ],
-    )
-    .unwrap()
-    .pop()
-    .unwrap();
-    commit_inline_file_deletions(
-        &mut inner,
-        catalog,
-        vec![InlineFileDeletionRow::new(
-            table,
-            data_file_id,
-            0,
-            initial.order,
-        )],
-    )
-    .unwrap();
-    let latest = crate::latest_snapshot(&inner, catalog).unwrap();
-    let kv = DataFileReadCountingKv::new(inner, catalog, data_file_id);
-    let data_file_context = MutationDataFileContext::load(
-        &kv,
-        catalog,
-        &[],
-        std::slice::from_ref(&data_file),
-        BTreeSet::from([data_file_id]),
-    )
-    .unwrap();
-    let mut delete_file = DeleteFileMaterialization::historical_delete_file(DeleteFileRow::new(
-        DeleteFileId(6),
-        data_file_id,
-        "main/t/delete.parquet",
-        1,
-        1073,
-        CatalogOrderId::uuid_v7(0),
-    ));
-    delete_file.mark_materializes_inline_deletes();
-
-    let replaced = materialized_inline_file_deletions(
-        &kv,
-        catalog,
-        &data_file_context,
-        &[delete_file],
-        latest.as_ref(),
-    )
-    .unwrap();
-
-    assert_eq!(replaced.len(), 1);
-    assert_eq!(kv.data_file_gets(), 0);
-    assert_eq!(kv.data_file_batch_gets(), 0);
-}
-
-#[test]
-fn given_materialized_delete_file_without_visibility_when_inline_deletions_exist_then_visibility_is_derived()
- {
-    let data_file = DataFileId(3);
-    let delete_file = DeleteFileId(6);
-    let first_delete = CatalogOrderId::uuid_v7(20);
-    let second_delete = CatalogOrderId::uuid_v7(30);
-    let mut materialization =
-        DeleteFileMaterialization::historical_delete_file(DeleteFileRow::new(
-            delete_file,
-            data_file,
-            "main/t/ducklake-delete.parquet",
-            2,
-            1073,
-            incomplete_order(),
-        ));
-    materialization.mark_materializes_inline_deletes();
-    let mut materializations = vec![materialization];
-
-    complete_materialized_delete_file_visibility(
-        &mut materializations,
-        &[
-            InlineFileDeletionRow::new(TableId(1), data_file, 0, first_delete),
-            InlineFileDeletionRow::new(TableId(1), data_file, 1, second_delete),
-        ],
-    );
-
-    let row = materializations[0].row();
-    assert_eq!(row.validity.begin_order, first_delete);
-    assert_eq!(row.max_partial_order, Some(second_delete));
-}
-
-#[test]
 fn given_preloaded_data_file_when_mutation_context_loads_then_data_file_is_not_fetched_again() {
     let catalog = CatalogId(88);
     let table = TableId(7);
@@ -798,14 +217,7 @@ fn given_preloaded_data_file_when_mutation_context_loads_then_data_file_is_not_f
     let kv =
         DataFileReadCountingKv::new(FakeOrderedCatalogKv::new(), catalog, data_file.data_file_id);
 
-    let mut context = MutationDataFileContext::load(
-        &kv,
-        catalog,
-        &[],
-        std::slice::from_ref(&data_file),
-        BTreeSet::from([data_file.data_file_id]),
-    )
-    .unwrap();
+    let mut context = MutationDataFileContext::new(&[], std::slice::from_ref(&data_file));
 
     assert_eq!(context.get(data_file.data_file_id).unwrap(), &data_file);
     assert_eq!(kv.data_file_gets(), 0);
@@ -833,18 +245,14 @@ fn inline_file_deletions_replaced_by_delete_files(
         .iter()
         .map(|row| row.data_file_id)
         .collect::<BTreeSet<_>>();
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(
+    let mut rows = crate::inline_data::scan_inline_file_deletions(
+        kv,
+        catalog,
         &family_prefix(catalog, KeyFamily::InlineFileDeletion),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = InlineFileDeletionRow::decode(&item.value)?;
-        if data_file_ids.contains(&row.data_file_id) && row.validity.is_visible_at(snapshot.order) {
-            rows.push(row);
-        }
-    }
-    rows.sort_by_key(|row| (row.table_id, row.data_file_id, row.row_id));
+    )?;
+    rows.retain(|row| {
+        data_file_ids.contains(&row.data_file_id) && row.validity.is_visible_at(snapshot.order)
+    });
     Ok(rows)
 }
 
@@ -943,97 +351,6 @@ fn given_multiple_file_ids_when_observing_watermark_then_highest_candidate_is_re
     assert_eq!(watermark.candidate, Some(123));
 }
 
-#[test]
-fn retry_decision_retries_retryable_not_committed_before_budget_is_exhausted() {
-    assert_eq!(
-        mutation_failure_action(FoundationDbErrorClass::RetryableNotCommitted, 0),
-        MutationFailureAction::Retry
-    );
-    assert_eq!(
-        mutation_failure_action(FoundationDbErrorClass::RetryableNotCommitted, 2),
-        MutationFailureAction::Retry
-    );
-    assert_eq!(
-        mutation_failure_action(FoundationDbErrorClass::RetryableNotCommitted, 3),
-        MutationFailureAction::ReturnError
-    );
-}
-
-#[test]
-fn retry_decision_recovers_maybe_committed_and_rejects_other_classes() {
-    assert_eq!(
-        mutation_failure_action(FoundationDbErrorClass::MaybeCommitted, 0),
-        MutationFailureAction::RecoverMaybeCommitted
-    );
-    assert_eq!(
-        mutation_failure_action(FoundationDbErrorClass::Retryable, 0),
-        MutationFailureAction::ReturnError
-    );
-    assert_eq!(
-        mutation_failure_action(FoundationDbErrorClass::NonRetryable, 0),
-        MutationFailureAction::ReturnError
-    );
-}
-
-#[test]
-fn exhausted_retryable_not_committed_error_reports_retry_budget() {
-    let error = CatalogError::FoundationDb {
-        code: 1020,
-        message: "not_committed".to_owned(),
-        class: FoundationDbErrorClass::RetryableNotCommitted,
-    };
-
-    assert_eq!(
-        mutation_final_error(error, FoundationDbErrorClass::RetryableNotCommitted, 3),
-        CatalogError::FoundationDbRetryExhausted {
-            operation: "data mutation commit",
-            attempts: 4,
-            code: 1020,
-            message: "not_committed".to_owned(),
-            class: FoundationDbErrorClass::RetryableNotCommitted,
-        }
-    );
-}
-
-#[test]
-fn final_error_keeps_non_exhausted_and_non_retryable_errors_unchanged() {
-    let retryable = CatalogError::FoundationDb {
-        code: 1020,
-        message: "not_committed".to_owned(),
-        class: FoundationDbErrorClass::RetryableNotCommitted,
-    };
-    assert_eq!(
-        mutation_final_error(
-            retryable.clone(),
-            FoundationDbErrorClass::RetryableNotCommitted,
-            2
-        ),
-        retryable
-    );
-
-    let non_retryable = CatalogError::FoundationDb {
-        code: 2004,
-        message: "invalid_option".to_owned(),
-        class: FoundationDbErrorClass::NonRetryable,
-    };
-    assert_eq!(
-        mutation_final_error(
-            non_retryable.clone(),
-            FoundationDbErrorClass::NonRetryable,
-            0
-        ),
-        non_retryable
-    );
-}
-
-struct InlineDeletionScanCountingKv {
-    inner: FakeOrderedCatalogKv,
-    inline_deletion_table_prefix: Vec<u8>,
-    inline_deletion_file_prefixes: BTreeSet<Vec<u8>>,
-    inline_deletion_table_scans: Cell<usize>,
-    inline_deletion_file_scans: Cell<usize>,
-}
-
 struct DataFileReadCountingKv {
     inner: FakeOrderedCatalogKv,
     data_file_key: Vec<u8>,
@@ -1083,75 +400,6 @@ impl OrderedCatalogKv for DataFileReadCountingKv {
         direction: RangeDirection,
         limit: usize,
     ) -> crate::CatalogResult<Vec<RangeItem>> {
-        OrderedCatalogKv::scan_prefix(&self.inner, prefix, direction, limit)
-    }
-
-    fn scan_range(
-        &self,
-        start: &[u8],
-        end: &[u8],
-        direction: RangeDirection,
-        limit: usize,
-    ) -> crate::CatalogResult<Vec<RangeItem>> {
-        OrderedCatalogKv::scan_range(&self.inner, start, end, direction, limit)
-    }
-
-    fn read_conflict_fence(&self, key: &[u8]) -> crate::CatalogResult<Option<Vec<u8>>> {
-        OrderedCatalogKv::read_conflict_fence(&self.inner, key)
-    }
-}
-
-impl InlineDeletionScanCountingKv {
-    fn new(
-        inner: FakeOrderedCatalogKv,
-        catalog: CatalogId,
-        table: TableId,
-        data_file_ids: BTreeSet<DataFileId>,
-    ) -> Self {
-        Self {
-            inner,
-            inline_deletion_table_prefix: inline_file_deletion_table_prefix(catalog, table),
-            inline_deletion_file_prefixes: data_file_ids
-                .into_iter()
-                .map(|data_file_id| inline_file_deletion_file_prefix(catalog, table, data_file_id))
-                .collect(),
-            inline_deletion_table_scans: Cell::new(0),
-            inline_deletion_file_scans: Cell::new(0),
-        }
-    }
-
-    fn inline_deletion_table_scans(&self) -> usize {
-        self.inline_deletion_table_scans.get()
-    }
-
-    fn inline_deletion_file_scans(&self) -> usize {
-        self.inline_deletion_file_scans.get()
-    }
-}
-
-impl OrderedCatalogKv for InlineDeletionScanCountingKv {
-    fn get(&self, key: &[u8]) -> crate::CatalogResult<Option<Vec<u8>>> {
-        OrderedCatalogKv::get(&self.inner, key)
-    }
-
-    fn batch_get(&self, keys: &[Vec<u8>]) -> crate::CatalogResult<Vec<Option<Vec<u8>>>> {
-        OrderedCatalogKv::batch_get(&self.inner, keys)
-    }
-
-    fn scan_prefix(
-        &self,
-        prefix: &[u8],
-        direction: RangeDirection,
-        limit: usize,
-    ) -> crate::CatalogResult<Vec<RangeItem>> {
-        if prefix == self.inline_deletion_table_prefix {
-            self.inline_deletion_table_scans
-                .set(self.inline_deletion_table_scans.get().saturating_add(1));
-        }
-        if self.inline_deletion_file_prefixes.contains(prefix) {
-            self.inline_deletion_file_scans
-                .set(self.inline_deletion_file_scans.get().saturating_add(1));
-        }
         OrderedCatalogKv::scan_prefix(&self.inner, prefix, direction, limit)
     }
 

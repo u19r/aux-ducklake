@@ -44,10 +44,7 @@ fn remove_foundationdb_cleanup_files(
     request: &CleanupRemovalRequest,
 ) -> CatalogResult<(Vec<crate::DataFileRow>, Vec<crate::DeleteFileCleanupRow>)> {
     let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
-    Ok((
-        kv.remove_old_data_files_checked(catalog, &request.data_file_ids)?,
-        kv.remove_old_delete_files_checked(catalog, &request.delete_file_ids)?,
-    ))
+    kv.remove_old_files_checked(catalog, &request.data_file_ids, &request.delete_file_ids)
 }
 
 #[cfg(not(feature = "foundationdb"))]

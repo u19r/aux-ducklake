@@ -1,12 +1,8 @@
 use std::collections::BTreeSet;
-#[cfg(not(test))]
-use std::sync::OnceLock;
 
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
-    AttachedDataFile, CatalogCacheNamespace, CatalogId, CatalogResult, DataFileRow,
-    OrderedCatalogKv, RangeDirection, TableId,
+    AttachedDataFile, CatalogId, CatalogResult, DataFileRow, OrderedCatalogKv, RangeDirection,
+    TableId,
     data_file_store::*,
     ids::CatalogOrderId,
     keys::{
@@ -54,12 +50,26 @@ pub(crate) fn attach_delete_files_at(
     Ok(attached)
 }
 
+/// A flush can publish a file whose deletes are older than their change keys.
+pub(crate) fn materialized_partial_file_requires_delete_lookup(
+    file: &DataFileRow,
+    snapshot_order: CatalogOrderId,
+) -> bool {
+    file.max_partial_order.is_some() && file.validity.begin_order <= snapshot_order
+}
+
 pub(super) fn delete_file_changes_exist_for_files_at(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     data_files: &[DataFileRow],
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<bool> {
+    if data_files
+        .iter()
+        .any(|file| materialized_partial_file_requires_delete_lookup(file, snapshot_order))
+    {
+        return Ok(true);
+    }
     let mut table_ids = data_files
         .iter()
         .map(|row| row.table_id)
@@ -80,50 +90,10 @@ pub(super) fn table_delete_file_changes_exist_at(
     table_id: TableId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<bool> {
-    #[cfg(not(test))]
-    {
-        Ok(delete_file_changed_tables_at(kv, catalog, snapshot_order)?.contains(&table_id))
-    }
-    #[cfg(test)]
-    {
-        Ok(
-            delete_file_changed_tables_at_uncached(kv, catalog, snapshot_order)?
-                .contains(&table_id),
-        )
-    }
+    Ok(delete_file_changed_tables_at(kv, catalog, snapshot_order)?.contains(&table_id))
 }
 
-#[cfg_attr(test, allow(dead_code))]
 pub(super) fn delete_file_changed_tables_at(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
-) -> CatalogResult<BTreeSet<TableId>> {
-    #[cfg(not(test))]
-    {
-        if let Some(tables) = cached_delete_file_changed_tables_at(
-            kv.catalog_cache_namespace(),
-            catalog,
-            snapshot_order,
-        ) {
-            return Ok(tables);
-        }
-        let tables = delete_file_changed_tables_at_uncached(kv, catalog, snapshot_order)?;
-        cache_delete_file_changed_tables_at(
-            kv.catalog_cache_namespace(),
-            catalog,
-            snapshot_order,
-            tables.clone(),
-        );
-        Ok(tables)
-    }
-    #[cfg(test)]
-    {
-        delete_file_changed_tables_at_uncached(kv, catalog, snapshot_order)
-    }
-}
-
-pub(super) fn delete_file_changed_tables_at_uncached(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     snapshot_order: CatalogOrderId,
@@ -141,109 +111,4 @@ pub(super) fn delete_file_changed_tables_at_uncached(
         )?);
     }
     Ok(tables)
-}
-
-#[cfg(not(test))]
-pub(super) static DELETE_FILE_CHANGED_TABLES_CACHE: OnceLock<
-    BoundedCache<(CatalogCacheNamespace, CatalogId, CatalogOrderId), BTreeSet<TableId>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-pub(super) static TABLE_DELETE_FILE_CHANGES_EXIST_CACHE: OnceLock<
-    BoundedCache<(CatalogCacheNamespace, CatalogId, TableId, CatalogOrderId), bool>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-pub(super) fn delete_file_changed_tables_cache()
--> &'static BoundedCache<(CatalogCacheNamespace, CatalogId, CatalogOrderId), BTreeSet<TableId>> {
-    static_bounded_cache(&DELETE_FILE_CHANGED_TABLES_CACHE, 512)
-}
-
-#[cfg(not(test))]
-pub(super) fn table_delete_file_changes_exist_cache()
--> &'static BoundedCache<(CatalogCacheNamespace, CatalogId, TableId, CatalogOrderId), bool> {
-    static_bounded_cache(&TABLE_DELETE_FILE_CHANGES_EXIST_CACHE, 4096)
-}
-
-#[cfg(not(test))]
-pub(crate) fn cached_delete_file_changed_tables_at(
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
-) -> Option<BTreeSet<TableId>> {
-    DELETE_FILE_CHANGED_TABLES_CACHE
-        .get()
-        .and_then(|cache| cache.get((namespace, catalog, snapshot_order)))
-}
-
-#[cfg(test)]
-pub(crate) fn cached_delete_file_changed_tables_at(
-    _namespace: CatalogCacheNamespace,
-    _catalog: CatalogId,
-    _snapshot_order: CatalogOrderId,
-) -> Option<BTreeSet<TableId>> {
-    None
-}
-
-#[cfg(not(test))]
-pub(crate) fn cache_delete_file_changed_tables_at(
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
-    tables: BTreeSet<TableId>,
-) {
-    delete_file_changed_tables_cache().insert((namespace, catalog, snapshot_order), tables);
-}
-
-#[cfg(test)]
-pub(crate) fn cache_delete_file_changed_tables_at(
-    _namespace: CatalogCacheNamespace,
-    _catalog: CatalogId,
-    _snapshot_order: CatalogOrderId,
-    _tables: BTreeSet<TableId>,
-) {
-}
-
-#[cfg(not(test))]
-pub(crate) fn cached_table_delete_file_changes_exist_at(
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-) -> Option<bool> {
-    TABLE_DELETE_FILE_CHANGES_EXIST_CACHE
-        .get()
-        .and_then(|cache| cache.get((namespace, catalog, table_id, snapshot_order)))
-}
-
-#[cfg(test)]
-pub(crate) fn cached_table_delete_file_changes_exist_at(
-    _namespace: CatalogCacheNamespace,
-    _catalog: CatalogId,
-    _table_id: TableId,
-    _snapshot_order: CatalogOrderId,
-) -> Option<bool> {
-    None
-}
-
-#[cfg(not(test))]
-pub(crate) fn cache_table_delete_file_changes_exist_at(
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-    exists: bool,
-) {
-    table_delete_file_changes_exist_cache()
-        .insert((namespace, catalog, table_id, snapshot_order), exists);
-}
-
-#[cfg(test)]
-pub(crate) fn cache_table_delete_file_changes_exist_at(
-    _namespace: CatalogCacheNamespace,
-    _catalog: CatalogId,
-    _table_id: TableId,
-    _snapshot_order: CatalogOrderId,
-    _exists: bool,
-) {
 }

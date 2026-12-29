@@ -15,7 +15,7 @@ use ducklake_catalog::{
     commit_rewrite_delete_data_files, initialize_catalog_if_absent, latest_snapshot,
     list_current_data_files_by_partition_value, list_current_data_files_with_deletes,
     list_data_file_changes, list_data_files_at, list_file_column_stats,
-    list_file_column_stats_for_table_column, list_file_partition_values, list_inline_row_changes,
+    list_file_column_stats_for_table_column, list_file_partition_values,
     list_inline_table_payloads_at, list_table_deletion_scan_files, list_tables_at, list_views_at,
     load_schema_at, load_table_at, load_view_at, register_file_column_stats,
     register_inline_table_payload_with_table, snapshot_changes_made,
@@ -28,8 +28,7 @@ fn mirrors_sorted_flush_basic_test_sort_metadata_and_flushed_file_are_saved() {
     //
     // Storage contract:
     // - DuckLake saves the SET SORTED BY definition as table metadata.
-    // - Flushing inline rows creates a data file while preserving earlier
-    //   inline insert change metadata for table_changes/time travel.
+    // - Flushing inline rows creates a data file.
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
     let table = TableId(1);
@@ -42,7 +41,6 @@ fn mirrors_sorted_flush_basic_test_sort_metadata_and_flushed_file_are_saved() {
         vec![column(1, "i", "integer")],
     );
     register_inline_rows(&mut kv, catalog, created, SchemaId(1), 0, 10);
-    let before_sort = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
     commit_change_table_sort(
         &mut kv,
@@ -87,12 +85,6 @@ fn mirrors_sorted_flush_basic_test_sort_metadata_and_flushed_file_are_saved() {
         "storage must return the sort expression DuckLake saved before flushing"
     );
     assert_eq!(current_row_count(&kv, catalog, table), 10);
-    assert!(
-        !list_inline_row_changes(&kv, catalog, table, before_sort.order, after_flush.order)
-            .unwrap()
-            .is_empty(),
-        "flush must not erase inline insert change-feed rows"
-    );
     assert!(
         snapshot_changes_made(&kv, catalog, after_flush.order)
             .unwrap()

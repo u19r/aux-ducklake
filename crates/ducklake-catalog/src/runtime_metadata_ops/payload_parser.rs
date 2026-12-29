@@ -1,7 +1,6 @@
 use crate::{
     CatalogResult, ColumnId, ColumnMappingRow, MetadataSettingRow, MetadataSettingScope,
-    NameMappingColumnRow, TableId,
-    runtime_payload::{payload_string_value, payload_u64_value},
+    NameMappingColumnRow, TableId, metadata_settings::MetadataSettingChange,
     runtime_protocol::RuntimeCatalogBackend,
 };
 
@@ -22,38 +21,51 @@ pub(super) fn metadata_operation_payload(
     payload.into_bytes()
 }
 
-pub(super) fn config_option_payload(payload: &[u8]) -> CatalogResult<MetadataSettingRow> {
-    let key = payload_string_value(payload, "key", "SetConfigOption missing key")?;
-    let value = payload_string_value(payload, "value", "SetConfigOption missing value")?;
-    let scope = crate::runtime_payload::payload_str_value(
-        payload,
-        "scope",
-        "SetConfigOption missing scope",
-    )?;
-    reject_tabular_field(&key, "config option key")?;
-    reject_tabular_field(&value, "config option value")?;
-    match scope {
-        "global" => Ok(MetadataSettingRow::global(key, value)),
-        "schema" => Ok(MetadataSettingRow::schema(
-            key,
-            value,
-            payload_u64_value(
-                payload,
-                "scope_id",
-                "SetConfigOption missing schema scope_id",
-            )?,
-        )),
-        "table" => Ok(MetadataSettingRow::table(
-            key,
-            value,
-            payload_u64_value(
-                payload,
-                "scope_id",
-                "SetConfigOption missing table scope_id",
-            )?,
-        )),
+/// Reads `config_option` rows (set) and `config_option_reset` rows (remove).
+pub(crate) fn config_option_changes_payload(
+    payload: &[u8],
+) -> CatalogResult<Vec<MetadataSettingChange>> {
+    let payload = std::str::from_utf8(payload).map_err(|error| {
+        crate::CatalogError::Decode(format!("config option payload is not utf-8: {error}"))
+    })?;
+    payload
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            match fields.as_slice() {
+                ["config_option", key, value, scope, scope_id] => {
+                    Ok(MetadataSettingChange::Set(MetadataSettingRow {
+                        key: (*key).to_owned(),
+                        value: (*value).to_owned(),
+                        scope: config_option_scope(scope, scope_id)?,
+                    }))
+                }
+                ["config_option_reset", key, scope, scope_id] => Ok(MetadataSettingChange::Reset {
+                    key: (*key).to_owned(),
+                    scope: config_option_scope(scope, scope_id)?,
+                }),
+                _ => Err(crate::CatalogError::Decode(format!(
+                    "invalid config option payload line: {line}"
+                ))),
+            }
+        })
+        .collect()
+}
+
+fn config_option_scope(scope: &str, scope_id: &str) -> CatalogResult<MetadataSettingScope> {
+    match (scope, scope_id) {
+        ("global", "") => Ok(MetadataSettingScope::Global),
+        ("schema", id) => Ok(MetadataSettingScope::Schema(parse_u64(
+            id,
+            "config option schema id",
+        )?)),
+        ("table", id) => Ok(MetadataSettingScope::Table(parse_u64(
+            id,
+            "config option table id",
+        )?)),
         _ => Err(crate::CatalogError::Decode(format!(
-            "SetConfigOption has unsupported scope {scope}"
+            "unsupported config option scope {scope} {scope_id}"
         ))),
     }
 }
@@ -74,7 +86,7 @@ pub(super) fn config_options_payload(rows: &[MetadataSettingRow]) -> String {
     out
 }
 
-pub(super) fn column_mapping_payload(payload: &[u8]) -> CatalogResult<Vec<ColumnMappingRow>> {
+pub(crate) fn column_mapping_payload(payload: &[u8]) -> CatalogResult<Vec<ColumnMappingRow>> {
     let payload = std::str::from_utf8(payload).map_err(|error| {
         crate::CatalogError::Decode(format!("column mapping payload is not utf-8: {error}"))
     })?;
@@ -177,43 +189,6 @@ pub(super) fn optional_u64(value: &str, field: &str) -> CatalogResult<Option<u64
     Ok(Some(parse_u64(value, field)?))
 }
 
-pub(super) fn optional_u64_sql(value: Option<u64>) -> String {
-    value.map_or_else(|| "NULL".to_owned(), |value| value.to_string())
-}
-
-pub(super) fn optional_sql_string(value: Option<&str>) -> String {
-    value.map_or_else(|| "NULL".to_owned(), sql_string)
-}
-
-pub(super) fn optional_encryption_key_sql(value: &str) -> String {
-    if value.is_empty() {
-        "NULL".to_owned()
-    } else {
-        sql_string(value)
-    }
-}
-
-pub(super) fn null_if_empty(value: &str) -> String {
-    if value.is_empty() {
-        "NULL".to_owned()
-    } else {
-        value.to_owned()
-    }
-}
-
-pub(super) fn sql_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            escaped.push('\'');
-        }
-        escaped.push(ch);
-    }
-    escaped.push('\'');
-    escaped
-}
-
 pub(super) fn parse_bool(value: &str, field: &str) -> CatalogResult<bool> {
     match value {
         "true" => Ok(true),
@@ -230,22 +205,13 @@ pub(super) fn parse_u64(value: &str, field: &str) -> CatalogResult<u64> {
         .map_err(|error| crate::CatalogError::Decode(format!("invalid {field} {value}: {error}")))
 }
 
-pub(super) fn reject_tabular_field(value: &str, name: &str) -> CatalogResult<()> {
-    if value.contains('\t') || value.contains('\n') {
-        return Err(crate::CatalogError::Decode(format!(
-            "{name} cannot contain tabs or newlines"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(feature = "foundationdb")]
-pub(super) fn open_foundationdb_catalog() -> CatalogResult<crate::FdbOrderedCatalogKv> {
+pub(crate) fn open_foundationdb_catalog() -> CatalogResult<crate::FdbOrderedCatalogKv> {
     crate::runtime_foundationdb::open_foundationdb_catalog()
 }
 
 #[cfg(not(feature = "foundationdb"))]
-pub(super) fn open_foundationdb_catalog() -> CatalogResult<crate::FakeOrderedCatalogKv> {
+pub(crate) fn open_foundationdb_catalog() -> CatalogResult<crate::FakeOrderedCatalogKv> {
     Err(crate::CatalogError::Backend(
         "foundationdb feature is not enabled".to_owned(),
     ))

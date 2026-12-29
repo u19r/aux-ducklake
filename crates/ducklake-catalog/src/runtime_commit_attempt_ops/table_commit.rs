@@ -1,17 +1,12 @@
 use std::collections::BTreeMap;
 
-use crate::{
-    CatalogError, CatalogId, CatalogResult, MutableCatalogKv, OrderedCatalogKv,
-    RawSnapshotSequence, SchemaId, SchemaRow, SnapshotCommitMetadata, SnapshotRow, TableId,
-    TableRow, TableVersionReplacement, ViewCommentChange, ViewRename, ViewRow,
-    runtime_commit_attempt_ops::*, runtime_mutable_catalog::RuntimeMutableCatalog,
-    schema_version_state::load_schema_version_at,
-};
 #[cfg(test)]
 use crate::{
-    KvBatch, ValidityWindow,
+    CatalogError, KvBatch, MutableCatalogKv, RawSnapshotSequence, SnapshotCommitMetadata,
+    ValidityWindow,
     keys::{schema_object_key, table_object_key},
     latest_snapshot,
+    runtime_commit_attempt_ops::metadata_conflicts::reject_schema_conflicts,
     schema_version_state::stage_next_schema_version,
     store::stage_snapshot,
     table_store::{
@@ -19,11 +14,16 @@ use crate::{
         stage_table_visibility_row,
     },
 };
+use crate::{
+    CatalogId, CatalogResult, MacroId, MacroRow, OrderedCatalogKv, SchemaId, SchemaRow,
+    SnapshotRow, TableId, TableRow, TableVersionReplacement, ViewCommentChange, ViewRename,
+    ViewRow, schema_version_state::load_schema_version_at,
+};
+
 #[derive(Debug, Default)]
 pub(super) struct CommitMetadataResult {
     pub(super) changed_table_count: usize,
     pub(super) created_tables: Vec<CreatedTable>,
-    pub(super) public_schema_changed: bool,
 }
 
 impl CommitMetadataResult {
@@ -51,50 +51,19 @@ impl CurrentCatalogState {
 pub(super) fn current_catalog_state(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
-    recovery: Option<crate::CommitAttemptId>,
+    latest: SnapshotRow,
 ) -> CatalogResult<CurrentCatalogState> {
-    let stage = RuntimeSpan::enter("method.runtime_commit_attempt.CurrentCatalogState");
-    let latest = crate::store::prepared_latest_snapshot(
-        kv,
-        catalog,
-        crate::catalog_request_read_set::CatalogHeaderProjection::Mutation(recovery),
-    )?
-    .ok_or(CatalogError::NotFound("catalog snapshot"))?;
     let public_schema_version = load_schema_version_at(kv, catalog, latest.order)?;
-    stage.finish(true);
     Ok(CurrentCatalogState {
         latest,
         public_schema_version,
     })
 }
 
-pub(super) fn public_schema_changed_by_metadata(
-    created_schemas: bool,
-    dropped_schemas: bool,
-    table_changes: &TableCommitParts,
-    dropped_tables: bool,
-    replacement_tables: bool,
-    view_comment_changes: bool,
-) -> bool {
-    created_schemas
-        || dropped_schemas
-        || !table_changes.created.is_empty()
-        || table_changes.replacements.iter().any(|replacement| {
-            !replacement
-                .previous
-                .same_user_visible_schema_as(&replacement.next)
-        })
-        || dropped_tables
-        || replacement_tables
-        || view_comment_changes
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct CreatedTable {
     pub(super) requested_table_id: TableId,
     pub(super) table_id: TableId,
-    pub(super) schema_id: crate::SchemaId,
-    pub(super) name: String,
 }
 
 impl CreatedTable {
@@ -102,17 +71,6 @@ impl CreatedTable {
         Self {
             requested_table_id,
             table_id: persisted.table_id,
-            schema_id: persisted.schema_id,
-            name: persisted.name.clone(),
-        }
-    }
-
-    pub(super) fn unremapped(persisted: TableRow) -> Self {
-        Self {
-            requested_table_id: persisted.table_id,
-            table_id: persisted.table_id,
-            schema_id: persisted.schema_id,
-            name: persisted.name,
         }
     }
 }
@@ -123,49 +81,67 @@ pub(super) struct TableCommitParts {
     pub(super) created_tables: Vec<CreatedTable>,
 }
 
+/// The schema, table, view and macro changes that one commit publishes.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MetadataCommitChanges {
-    pub(crate) sequence: RawSnapshotSequence,
-    pub(crate) commit_metadata: Option<SnapshotCommitMetadata>,
     pub(crate) public_schema_changed: bool,
     pub(crate) created_schemas: Vec<SchemaRow>,
     pub(crate) dropped_schema_ids: Vec<SchemaId>,
     pub(crate) created_tables: Vec<TableRow>,
     pub(crate) table_replacements: Vec<TableVersionReplacement>,
     pub(crate) dropped_table_ids: Vec<TableId>,
-    pub(crate) replacement_tables: Vec<TableRow>,
     pub(crate) created_views: Vec<ViewRow>,
     pub(crate) view_renames: Vec<ViewRename>,
     pub(crate) dropped_view_ids: Vec<TableId>,
     pub(crate) view_comment_changes: Vec<ViewCommentChange>,
+    pub(crate) created_macros: Vec<MacroRow>,
+    pub(crate) dropped_macro_ids: Vec<MacroId>,
 }
 
+impl MetadataCommitChanges {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.change_count() == 0
+    }
+
+    pub(crate) fn change_count(&self) -> usize {
+        [
+            self.created_schemas.len(),
+            self.dropped_schema_ids.len(),
+            self.created_tables.len(),
+            self.table_replacements.len(),
+            self.dropped_table_ids.len(),
+            self.created_views.len(),
+            self.view_renames.len(),
+            self.dropped_view_ids.len(),
+            self.view_comment_changes.len(),
+            self.created_macros.len(),
+            self.dropped_macro_ids.len(),
+        ]
+        .iter()
+        .sum()
+    }
+
+    /// Whether a reader of the public schema can see any of these changes.
+    /// Registering inline storage replaces a table row without such a change.
+    pub(super) fn changes_public_schema(&self) -> bool {
+        self.change_count() > self.table_replacements.len()
+            || self.table_replacements.iter().any(|replacement| {
+                !replacement
+                    .previous
+                    .same_user_visible_schema_as(&replacement.next)
+            })
+    }
+}
+
+#[cfg(test)]
 pub(super) trait CommitAttemptTableReplacements: MutableCatalogKv {
     fn commit_metadata_changes(
         &mut self,
         catalog: CatalogId,
+        sequence: RawSnapshotSequence,
+        commit_metadata: &SnapshotCommitMetadata,
         changes: MetadataCommitChanges,
-    ) -> CatalogResult<Vec<TableRow>>;
-}
-
-impl CommitAttemptTableReplacements for RuntimeMutableCatalog {
-    fn commit_metadata_changes(
-        &mut self,
-        catalog: CatalogId,
-        changes: MetadataCommitChanges,
-    ) -> CatalogResult<Vec<TableRow>> {
-        match self {
-            #[cfg(feature = "foundationdb")]
-            Self::FoundationDb(kv) => kv.commit_metadata_changes_versionstamped(catalog, changes),
-            #[cfg(not(feature = "foundationdb"))]
-            Self::Unavailable => {
-                let _ = (catalog, changes);
-                Err(crate::CatalogError::Backend(
-                    "foundationdb runtime requires ducklake-catalog --features foundationdb"
-                        .to_owned(),
-                ))
-            }
-        }
-    }
+    ) -> CatalogResult<()>;
 }
 
 #[cfg(test)]
@@ -173,34 +149,34 @@ impl CommitAttemptTableReplacements for crate::FakeOrderedCatalogKv {
     fn commit_metadata_changes(
         &mut self,
         catalog: CatalogId,
+        sequence: RawSnapshotSequence,
+        commit_metadata: &SnapshotCommitMetadata,
         changes: MetadataCommitChanges,
-    ) -> CatalogResult<Vec<TableRow>> {
+    ) -> CatalogResult<()> {
+        let latest =
+            latest_snapshot(self, catalog)?.ok_or(CatalogError::NotFound("catalog snapshot"))?;
+        reject_schema_conflicts(self, catalog, latest.order, &changes)?;
+        crate::relation_names::reject_relation_conflicts(self, catalog, latest.order, &changes)?;
         commit_schema_changes_at(
             self,
             catalog,
-            changes.sequence,
-            changes.commit_metadata.as_ref(),
+            sequence,
+            Some(commit_metadata),
             changes.created_schemas,
             changes.dropped_schema_ids,
         )?;
-        commit_created_tables_at(
-            self,
-            catalog,
-            changes.sequence,
-            changes.commit_metadata.as_ref(),
-            changes.created_tables,
-        )?;
         self.commit_table_replacements(
             catalog,
-            previous_sequence(changes.sequence)?,
+            previous_sequence(sequence)?,
             changes.table_replacements,
         )?;
-        let created = commit_replaced_tables_at(
+        commit_replaced_tables_at(
             self,
             catalog,
-            changes.sequence,
+            sequence,
+            commit_metadata,
             &changes.dropped_table_ids,
-            changes.replacement_tables,
+            changes.created_tables,
         )?;
         for view in changes.created_views {
             crate::commit_create_view_row(self, catalog, view)?;
@@ -211,10 +187,12 @@ impl CommitAttemptTableReplacements for crate::FakeOrderedCatalogKv {
         for change in changes.view_comment_changes {
             crate::commit_change_view_comment(self, catalog, &change)?;
         }
+        crate::commit_drop_macros(self, catalog, &changes.dropped_macro_ids, Some(sequence))?;
+        crate::commit_create_macro_rows(self, catalog, changes.created_macros, Some(sequence))?;
         for view_id in changes.dropped_view_ids {
             crate::commit_drop_views(self, catalog, &[view_id])?;
         }
-        Ok(created)
+        Ok(())
     }
 }
 
@@ -223,14 +201,16 @@ pub(super) fn commit_replaced_tables_at(
     kv: &mut impl MutableCatalogKv,
     catalog: CatalogId,
     sequence: RawSnapshotSequence,
+    commit_metadata: &SnapshotCommitMetadata,
     dropped_table_ids: &[TableId],
     tables: Vec<TableRow>,
-) -> CatalogResult<Vec<TableRow>> {
+) -> CatalogResult<()> {
     if dropped_table_ids.is_empty() && tables.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let order = kv.generated_order_id()?;
-    let snapshot = SnapshotRow::new(order, sequence);
+    let snapshot =
+        SnapshotRow::new(order, sequence).with_optional_commit_metadata(Some(commit_metadata));
     let mut batch = KvBatch::new();
     stage_snapshot(&mut batch, catalog, &snapshot);
     stage_next_schema_version(kv, &mut batch, catalog, &snapshot)?;
@@ -243,23 +223,19 @@ pub(super) fn commit_replaced_tables_at(
             table.encode(),
         );
         stage_table_visibility_row(&mut batch, catalog, &table);
-        stage_remove_current_table_row(&mut batch, catalog, table.table_id);
+        stage_remove_current_table_row(&mut batch, catalog, &table);
     }
-    let created = tables
-        .into_iter()
-        .map(|mut table| {
-            table.validity = ValidityWindow::new(order, None);
-            batch.put(
-                table_object_key(catalog, table.table_id, order),
-                table.encode(),
-            );
-            stage_table_visibility_row(&mut batch, catalog, &table);
-            stage_current_table_row(&mut batch, catalog, &table);
-            table
-        })
-        .collect::<Vec<_>>();
+    for mut table in tables {
+        table.validity = ValidityWindow::new(order, None);
+        batch.put(
+            table_object_key(catalog, table.table_id, order),
+            table.encode(),
+        );
+        stage_table_visibility_row(&mut batch, catalog, &table);
+        stage_current_table_row(&mut batch, catalog, &table);
+    }
     kv.commit(batch)?;
-    Ok(created)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -296,35 +272,9 @@ pub(super) fn commit_schema_changes_at(
             schema.encode(),
         );
     }
-    kv.commit(batch)
-}
-
-#[cfg(test)]
-pub(super) fn commit_created_tables_at(
-    kv: &mut impl MutableCatalogKv,
-    catalog: CatalogId,
-    sequence: RawSnapshotSequence,
-    commit_metadata: Option<&SnapshotCommitMetadata>,
-    tables: Vec<TableRow>,
-) -> CatalogResult<()> {
-    if tables.is_empty() {
-        return Ok(());
-    }
-    let order = kv.generated_order_id()?;
-    let snapshot = SnapshotRow::new(order, sequence).with_optional_commit_metadata(commit_metadata);
-    let mut batch = KvBatch::new();
-    stage_snapshot(&mut batch, catalog, &snapshot);
-    stage_next_schema_version(kv, &mut batch, catalog, &snapshot)?;
-    for mut table in tables {
-        table.validity = ValidityWindow::new(order, None);
-        batch.put(
-            table_object_key(catalog, table.table_id, order),
-            table.encode(),
-        );
-        stage_table_visibility_row(&mut batch, catalog, &table);
-        stage_current_table_row(&mut batch, catalog, &table);
-    }
-    kv.commit(batch)
+    kv.commit(batch)?;
+    crate::store::invalidate_runtime_read_context(catalog);
+    Ok(())
 }
 
 #[cfg(test)]

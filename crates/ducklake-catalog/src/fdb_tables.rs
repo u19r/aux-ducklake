@@ -1,27 +1,16 @@
-use std::ops::Deref;
-
 use foundationdb::options::MutationType;
 
 use crate::{
-    CatalogError, CatalogId, CatalogResult, CommitAttemptId, CommitAttemptRow, FdbOrderedCatalogKv,
-    RawSnapshotSequence, SnapshotCommitMetadata, SnapshotRow, TableId, TableRow,
-    TableVersionReplacement, ValidityWindow,
-    conflict::{commit_attempt_key, load_commit_attempt},
-    conflict_watermarks::stage_fdb_max_catalog_id_watermark,
-    fdb_runtime::{map_fdb_commit_error, map_fdb_error},
-    fdb_versionstamp::{
-        committed_order, estimate_versionstamped_table_create_bytes, incomplete_order,
-        snapshot_key_order_offset, snapshot_timestamp_key_order_offset,
-        table_object_key_order_offset, table_visibility_key_order_offset, versionstamped_value,
-    },
-    keys::{
-        current_table_name_key, current_table_row_key, snapshot_key, snapshot_timestamp_key,
-        table_object_key, table_visibility_key,
-    },
-    schema_version_state::{
-        stage_fdb_next_catalog_snapshot_version, stage_fdb_next_schema_version,
-    },
-    store::{latest_snapshot, stage_fdb_snapshot_indexes},
+    CatalogError, CatalogId, CatalogResult, CommitAttemptId, FdbOrderedCatalogKv,
+    RawSnapshotSequence, SnapshotCommitMetadata, TableId, TableRow, TableVersionReplacement,
+    ValidityWindow,
+    fdb_commit_unit::{FdbCommitRequest, ProposedSequence},
+    fdb_data_mutation_staging::stage_table_version,
+    fdb_versionstamp::{table_visibility_key_order_offset, versionstamped_value},
+    keys::{current_table_name_key, current_table_row_key, table_visibility_key},
+    relation_names::encode_current_table_name_value,
+    runtime_commit_attempt_ops::table_commit::MetadataCommitChanges,
+    table_store::load_current_table_row,
 };
 
 impl FdbOrderedCatalogKv {
@@ -54,248 +43,62 @@ impl FdbOrderedCatalogKv {
         if tables.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(created) = recover_committed_tables(self, catalog, recovery_id, &tables)? {
-            return Ok(created);
-        }
-
-        let latest = latest_snapshot(self, catalog)?;
-        let next_sequence = commit_raw_snapshot.unwrap_or_else(|| {
-            latest.map_or(RawSnapshotSequence::initial(), |snapshot| {
-                snapshot.sequence.next()
-            })
-        });
-        let placeholder = incomplete_order();
-        let snapshot = SnapshotRow::new(placeholder, next_sequence)
-            .with_optional_commit_metadata(commit_metadata);
-        let created = tables
-            .into_iter()
-            .map(|mut table| {
-                table.validity = ValidityWindow::new(placeholder, None);
-                table
-            })
-            .collect::<Vec<_>>();
-        let estimated_bytes =
-            estimate_tables_create_bytes(catalog, &snapshot, recovery_id, &created);
-        if estimated_bytes > Self::MAX_COMMIT_BYTES {
-            return Err(CatalogError::InvalidMutation(format!(
-                "foundationdb versionstamped table create is {estimated_bytes} bytes, over {} byte limit",
-                Self::MAX_COMMIT_BYTES
-            )));
-        }
-
-        let trx = self.create_transaction()?;
-        if let Some(recovery_id) = recovery_id {
-            let attempt = CommitAttemptRow::new(recovery_id, placeholder);
-            trx.atomic_op(
-                &self.namespaced_key(&commit_attempt_key(catalog, recovery_id)),
-                &versionstamped_value(
-                    &attempt.encode(),
-                    CommitAttemptRow::COMMIT_ORDER_BYTES_OFFSET,
-                )?,
-                MutationType::SetVersionstampedValue,
-            );
-        }
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_key(catalog, placeholder),
-                snapshot_key_order_offset(catalog),
-            )?,
-            &snapshot.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_timestamp_key(catalog, snapshot.created_at_micros, placeholder),
-                snapshot_timestamp_key_order_offset(catalog, snapshot.created_at_micros),
-            )?,
-            &snapshot.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        stage_fdb_snapshot_indexes(self, &trx, catalog, &snapshot)?;
-        stage_fdb_next_schema_version(self, &trx, catalog, &snapshot)?;
-        for table in &created {
-            trx.atomic_op(
-                &self.versionstamped_key(
-                    &table_object_key(catalog, table.table_id, placeholder),
-                    table_object_key_order_offset(catalog, table.table_id),
-                )?,
-                &versionstamped_value(&table.encode(), TableRow::BEGIN_ORDER_BYTES_OFFSET)?,
-                MutationType::SetVersionstampedKey,
-            );
-            stage_current_table_name(self, &trx, catalog, table);
-            stage_current_table_row(self, &trx, catalog, table)?;
-            stage_table_visibility_begin(self, &trx, catalog, table)?;
-        }
-        if let Some(max_table_id) = created.iter().map(|table| table.table_id.0).max() {
-            stage_fdb_max_catalog_id_watermark(self, &trx, catalog, max_table_id);
-        }
-        let versionstamp = trx.get_versionstamp();
-        crate::fdb_runtime::record_transaction_usage(&trx);
-        crate::fdb_runtime::wait_for_fdb("wait.fdb.commit", trx.commit())
-            .map_err(map_fdb_commit_error)?;
-        let order = committed_order(
-            crate::fdb_runtime::wait_for_fdb("wait.fdb.versionstamp", versionstamp)
-                .map_err(map_fdb_error)?
-                .deref(),
-        )?;
-        Ok(created
-            .into_iter()
-            .map(|mut table| {
-                table.validity = ValidityWindow::new(order, None);
-                table
-            })
-            .collect())
+        self.replace_tables_versionstamped_recoverable(
+            catalog,
+            &[],
+            tables,
+            commit_raw_snapshot,
+            commit_metadata,
+            recovery_id,
+        )
     }
 
+    /// Replaces table versions. Each `previous` row must still be current.
     pub(crate) fn commit_table_replacements_versionstamped(
         &self,
         catalog: CatalogId,
         previous_sequence: RawSnapshotSequence,
         replacements: Vec<TableVersionReplacement>,
     ) -> CatalogResult<()> {
-        self.commit_table_replacements_with_sequence_versionstamped(
-            catalog,
-            previous_sequence.next(),
-            None,
-            replacements,
-        )
-    }
-
-    pub(crate) fn commit_table_replacements_with_sequence_versionstamped(
-        &self,
-        catalog: CatalogId,
-        sequence: RawSnapshotSequence,
-        commit_metadata: Option<&SnapshotCommitMetadata>,
-        replacements: Vec<TableVersionReplacement>,
-    ) -> CatalogResult<()> {
-        self.commit_table_changes_with_sequence_versionstamped(
-            catalog,
-            sequence,
-            commit_metadata,
-            Vec::new(),
-            replacements,
-        )
-    }
-
-    pub(crate) fn commit_table_changes_with_sequence_versionstamped(
-        &self,
-        catalog: CatalogId,
-        sequence: RawSnapshotSequence,
-        commit_metadata: Option<&SnapshotCommitMetadata>,
-        created: Vec<TableRow>,
-        replacements: Vec<TableVersionReplacement>,
-    ) -> CatalogResult<()> {
-        if created.is_empty() && replacements.is_empty() {
+        if replacements.is_empty() {
             return Ok(());
         }
-        let placeholder = incomplete_order();
-        let snapshot =
-            SnapshotRow::new(placeholder, sequence).with_optional_commit_metadata(commit_metadata);
-        let prepared = prepare_replacements(placeholder, replacements);
-        let created = prepare_created_tables(placeholder, created);
-        let estimated_bytes = estimate_table_change_bytes(catalog, &snapshot, &created, &prepared);
-        if estimated_bytes > Self::MAX_COMMIT_BYTES {
-            return Err(CatalogError::InvalidMutation(format!(
-                "foundationdb versionstamped table change is {estimated_bytes} bytes, over {} byte limit",
-                Self::MAX_COMMIT_BYTES
-            )));
-        }
-
-        let trx = self.create_transaction()?;
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_key(catalog, placeholder),
-                snapshot_key_order_offset(catalog),
-            )?,
-            &snapshot.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        trx.atomic_op(
-            &self.versionstamped_key(
-                &snapshot_timestamp_key(catalog, snapshot.created_at_micros, placeholder),
-                snapshot_timestamp_key_order_offset(catalog, snapshot.created_at_micros),
-            )?,
-            &snapshot.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        stage_fdb_snapshot_indexes(self, &trx, catalog, &snapshot)?;
-        if !created.is_empty()
-            || prepared.iter().any(|replacement| {
-                !replacement
-                    .previous
-                    .same_user_visible_schema_as(&replacement.next)
+        let request = FdbCommitRequest {
+            sequence: ProposedSequence::Exactly(previous_sequence.next()),
+            ..FdbCommitRequest::standalone(catalog, None)
+        };
+        let public_schema_changed = replacements.iter().any(|replacement| {
+            !replacement
+                .previous
+                .same_user_visible_schema_as(&replacement.next)
+        });
+        self.commit_metadata_plan(&request, |unit| {
+            reject_stale_replacements(&unit.kv, catalog, &replacements)?;
+            Ok(MetadataCommitChanges {
+                public_schema_changed,
+                table_replacements: replacements.clone(),
+                ..MetadataCommitChanges::default()
             })
-        {
-            stage_fdb_next_schema_version(self, &trx, catalog, &snapshot)?;
-        } else {
-            stage_fdb_next_catalog_snapshot_version(self, &trx, catalog)?;
-        }
-        for replacement in &prepared {
-            trx.atomic_op(
-                &self.namespaced_key(&table_object_key(
-                    catalog,
-                    replacement.table_id,
-                    replacement.previous.validity.begin_order,
-                )),
-                &versionstamped_value(
-                    &replacement.previous.encode(),
-                    TableRow::END_ORDER_BYTES_OFFSET,
-                )?,
-                MutationType::SetVersionstampedValue,
-            );
-            trx.atomic_op(
-                &self.versionstamped_key(
-                    &table_object_key(catalog, replacement.table_id, placeholder),
-                    table_object_key_order_offset(catalog, replacement.table_id),
-                )?,
-                &versionstamped_value(
-                    &replacement.next.encode(),
-                    TableRow::BEGIN_ORDER_BYTES_OFFSET,
-                )?,
-                MutationType::SetVersionstampedKey,
-            );
-            stage_current_table_name_replacement(self, &trx, catalog, replacement);
-            stage_current_table_row(self, &trx, catalog, &replacement.next)?;
-            stage_table_visibility_end(self, &trx, catalog, &replacement.previous)?;
-            stage_table_visibility_begin(self, &trx, catalog, &replacement.next)?;
-        }
-        for table in &created {
-            trx.atomic_op(
-                &self.versionstamped_key(
-                    &table_object_key(catalog, table.table_id, placeholder),
-                    table_object_key_order_offset(catalog, table.table_id),
-                )?,
-                &versionstamped_value(&table.encode(), TableRow::BEGIN_ORDER_BYTES_OFFSET)?,
-                MutationType::SetVersionstampedKey,
-            );
-            stage_current_table_name(self, &trx, catalog, table);
-            stage_current_table_row(self, &trx, catalog, table)?;
-            stage_table_visibility_begin(self, &trx, catalog, table)?;
-        }
-        let max_table_id = created
-            .iter()
-            .map(|table| table.table_id.0)
-            .chain(prepared.iter().map(|replacement| replacement.table_id.0))
-            .max();
-        if let Some(max_table_id) = max_table_id {
-            stage_fdb_max_catalog_id_watermark(self, &trx, catalog, max_table_id);
-        }
-        crate::fdb_runtime::record_transaction_usage(&trx);
-        crate::fdb_runtime::wait_for_fdb("wait.fdb.commit", trx.commit())
-            .map_err(map_fdb_commit_error)?;
-        Ok(())
+        })
+        .map(drop)
     }
 }
 
-pub(crate) fn current_table_name_value(table_id: TableId) -> [u8; 8] {
-    table_id.0.to_be_bytes()
-}
-
-pub(crate) fn current_table_name_value_id(value: &[u8]) -> CatalogResult<TableId> {
-    let bytes: [u8; 8] = value
-        .try_into()
-        .map_err(|_| CatalogError::Decode("current table name value is invalid".to_owned()))?;
-    Ok(TableId(u64::from_be_bytes(bytes)))
+fn reject_stale_replacements(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    replacements: &[TableVersionReplacement],
+) -> CatalogResult<()> {
+    for replacement in replacements {
+        let current = load_current_table_row(kv, catalog, replacement.table_id)?;
+        if current.as_ref() != Some(&replacement.previous) {
+            return Err(CatalogError::InvalidMutation(format!(
+                "conflict changing table {}: another transaction already changed it",
+                replacement.table_id.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn stage_current_table_name(
@@ -310,7 +113,7 @@ pub(crate) fn stage_current_table_name(
             table.schema_id,
             &table.name,
         )),
-        &current_table_name_value(table.table_id),
+        &encode_current_table_name_value(table.table_id),
     );
 }
 
@@ -320,10 +123,15 @@ pub(crate) fn stage_current_table_row(
     catalog: CatalogId,
     table: &TableRow,
 ) -> CatalogResult<()> {
+    stage_table_version(kv, trx, catalog, table.table_id)?;
     trx.atomic_op(
         &kv.namespaced_key(&current_table_row_key(catalog, table.table_id)),
         &versionstamped_value(&table.encode(), TableRow::BEGIN_ORDER_BYTES_OFFSET)?,
         MutationType::SetVersionstampedValue,
+    );
+    kv.remember_staged_row(
+        current_table_row_key(catalog, table.table_id),
+        Some(table.encode()),
     );
     Ok(())
 }
@@ -383,28 +191,37 @@ pub(crate) fn stage_remove_current_table_row(
     table_id: TableId,
 ) {
     trx.clear(&kv.namespaced_key(&current_table_row_key(catalog, table_id)));
+    kv.remember_staged_row(current_table_row_key(catalog, table_id), None);
 }
 
-pub(crate) fn stage_current_table_name_replacement(
+/// Tables can pass a name on within one commit, so every old name is removed
+/// before a new one is stored.
+pub(crate) fn stage_table_renames(
     kv: &FdbOrderedCatalogKv,
     trx: &foundationdb::Transaction,
     catalog: CatalogId,
-    replacement: &TableVersionReplacement,
+    replacements: &[TableVersionReplacement],
 ) {
-    let name_changed = replacement.previous.schema_id != replacement.next.schema_id
-        || !replacement
-            .previous
-            .name
-            .eq_ignore_ascii_case(&replacement.next.name);
-    if name_changed {
+    let renamed = replacements
+        .iter()
+        .filter(|replacement| {
+            replacement.previous.schema_id != replacement.next.schema_id
+                || !replacement
+                    .previous
+                    .name
+                    .eq_ignore_ascii_case(&replacement.next.name)
+        })
+        .collect::<Vec<_>>();
+    for replacement in &renamed {
         stage_remove_current_table_name(kv, trx, catalog, &replacement.previous);
+    }
+    for replacement in renamed {
         stage_current_table_name(kv, trx, catalog, &replacement.next);
     }
 }
 
 pub(crate) fn table_metadata_recovery_attempt_id(
     operation_tag: u8,
-    _commit_raw_snapshot: Option<RawSnapshotSequence>,
     dropped_table_ids: &[TableId],
     tables: &[TableRow],
 ) -> Option<CommitAttemptId> {
@@ -458,90 +275,24 @@ pub(crate) fn prepare_created_tables(
         .collect()
 }
 
-pub(crate) fn estimate_table_change_bytes(
-    catalog: CatalogId,
-    snapshot: &SnapshotRow,
-    created: &[TableRow],
-    replacements: &[TableVersionReplacement],
-) -> usize {
-    let snapshot_bytes = snapshot_key(catalog, snapshot.order)
-        .len()
-        .saturating_add(snapshot.encode().len())
-        .saturating_add(
-            snapshot_timestamp_key(catalog, snapshot.created_at_micros, snapshot.order).len(),
-        )
-        .saturating_add(snapshot.encode().len());
-    let replacement_bytes = replacements
-        .iter()
-        .map(|replacement| {
-            let previous_len = replacement.previous.encode().len();
-            let next_len = replacement.next.encode().len();
-            table_object_key(
-                catalog,
-                replacement.table_id,
-                replacement.previous.validity.begin_order,
-            )
-            .len()
-            .saturating_add(previous_len)
-            .saturating_add(table_object_key(catalog, replacement.table_id, snapshot.order).len())
-            .saturating_add(next_len)
-            .saturating_add(current_table_row_key(catalog, replacement.table_id).len())
-            .saturating_add(next_len)
-            .saturating_add(
-                table_visibility_key(
-                    catalog,
-                    replacement.previous.validity.begin_order,
-                    replacement.table_id,
-                )
-                .len(),
-            )
-            .saturating_add(previous_len)
-            .saturating_add(
-                table_visibility_key(catalog, snapshot.order, replacement.table_id).len(),
-            )
-            .saturating_add(next_len)
-        })
-        .sum::<usize>();
-    let created_bytes = created
-        .iter()
-        .map(|table| estimate_versionstamped_table_create_bytes(catalog, snapshot, table))
-        .sum::<usize>();
-    snapshot_bytes
-        .saturating_add(replacement_bytes)
-        .saturating_add(created_bytes)
-}
-
-fn recover_committed_tables(
-    kv: &FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    recovery_id: Option<CommitAttemptId>,
-    tables: &[TableRow],
-) -> CatalogResult<Option<Vec<TableRow>>> {
-    let Some(recovery_id) = recovery_id else {
-        return Ok(None);
-    };
-    let Some(attempt) = load_commit_attempt(kv, catalog, recovery_id)? else {
-        return Ok(None);
-    };
-    tables
-        .iter()
-        .map(|table| {
-            recover_committed_table(kv, catalog, attempt.commit_order, table)?
-                .ok_or(CatalogError::NotFound("committed table"))
-        })
-        .collect::<CatalogResult<Vec<_>>>()
-        .map(Some)
-}
-
-fn recover_committed_table(
+/// Finds the tables that an earlier call of the same request committed.
+pub(crate) fn recover_committed_tables(
     kv: &FdbOrderedCatalogKv,
     catalog: CatalogId,
     commit_order: crate::CatalogOrderId,
-    expected: &TableRow,
-) -> CatalogResult<Option<TableRow>> {
-    Ok(crate::list_tables_at(kv, catalog, commit_order)?
-        .into_iter()
-        .find(|committed| same_logical_table(committed, expected)))
+    tables: &[TableRow],
+) -> CatalogResult<Vec<TableRow>> {
+    let committed = crate::list_tables_at(kv, catalog, commit_order)?;
+    tables
+        .iter()
+        .map(|table| {
+            committed
+                .iter()
+                .find(|committed| same_logical_table(committed, table))
+                .cloned()
+                .ok_or(CatalogError::NotFound("committed table"))
+        })
+        .collect()
 }
 
 fn same_logical_table(committed: &TableRow, expected: &TableRow) -> bool {
@@ -552,47 +303,6 @@ fn same_logical_table(committed: &TableRow, expected: &TableRow) -> bool {
     committed.validity = ValidityWindow::new(crate::CatalogOrderId::uuid_v7(0), None);
     expected.validity = ValidityWindow::new(crate::CatalogOrderId::uuid_v7(0), None);
     committed.encode() == expected.encode()
-}
-
-fn estimate_tables_create_bytes(
-    catalog: CatalogId,
-    snapshot: &SnapshotRow,
-    recovery_id: Option<CommitAttemptId>,
-    tables: &[TableRow],
-) -> usize {
-    let snapshot_bytes = snapshot_key(catalog, snapshot.order)
-        .len()
-        .saturating_add(snapshot.encode().len())
-        .saturating_add(
-            snapshot_timestamp_key(catalog, snapshot.created_at_micros, snapshot.order).len(),
-        )
-        .saturating_add(snapshot.encode().len());
-    let attempt_bytes = recovery_id.map_or(0, |attempt_id| {
-        commit_attempt_key(catalog, attempt_id)
-            .len()
-            .saturating_add(
-                CommitAttemptRow::new(attempt_id, snapshot.order)
-                    .encode()
-                    .len(),
-            )
-    });
-    let table_bytes = tables
-        .iter()
-        .map(|table| {
-            let row_len = table.encode().len();
-            table_object_key(catalog, table.table_id, snapshot.order)
-                .len()
-                .saturating_add(row_len)
-                .saturating_add(current_table_name_key(catalog, table.schema_id, &table.name).len())
-                .saturating_add(current_table_row_key(catalog, table.table_id).len())
-                .saturating_add(row_len)
-                .saturating_add(table_visibility_key(catalog, snapshot.order, table.table_id).len())
-                .saturating_add(row_len)
-        })
-        .sum::<usize>();
-    snapshot_bytes
-        .saturating_add(attempt_bytes)
-        .saturating_add(table_bytes)
 }
 
 struct Fnv1a64(u64);

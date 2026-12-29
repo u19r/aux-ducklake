@@ -88,7 +88,7 @@ pub fn commit_drop_tables_at(
             table.encode(),
         );
         stage_table_visibility_row(&mut batch, catalog, &table);
-        stage_remove_current_table_row(&mut batch, catalog, table.table_id);
+        stage_remove_current_table_row(&mut batch, catalog, &table);
         dropped.push(DroppedTable {
             table,
             expired_data_file_count,

@@ -6,7 +6,7 @@ use std::{
 use super::missing_snapshot_order;
 use crate::{
     CatalogId, CatalogOrderId, CatalogResult, OrderedCatalogKv, SchemaId,
-    inline_change_feed::list_inline_deleted_row_changes_for_schema,
+    inline_change_feed::list_inline_row_deletions,
 };
 
 #[derive(Clone)]
@@ -44,7 +44,7 @@ impl RawInlineDeletionIndex {
         let start_order =
             CatalogOrderId::from_bytes(snapshot_order.kind(), [0; CatalogOrderId::LEN]);
         let mut deleted_at = BTreeMap::<u64, BTreeSet<CatalogOrderId>>::new();
-        for change in list_inline_deleted_row_changes_for_schema(
+        for change in list_inline_row_deletions(
             kv,
             catalog,
             table_id,

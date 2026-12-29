@@ -289,14 +289,17 @@ impl SortedFixture {
         commit_data_mutation_with_file_partitions(
             &mut self.kv,
             self.catalog,
-            vec![DataFileRow::new(
-                data_file_id,
-                self.table,
-                format!("main/table-{}/flush.parquet", self.table.0),
-                10,
-                1024,
-                CatalogOrderId::uuid_v7(0),
-            )],
+            vec![
+                DataFileRow::new(
+                    data_file_id,
+                    self.table,
+                    format!("main/table-{}/flush.parquet", self.table.0),
+                    10,
+                    1024,
+                    before_flush.order,
+                )
+                .with_max_partial_order(Some(before_flush.order)),
+            ],
             Vec::new(),
             &[InlineTableFlush::new(
                 self.table,

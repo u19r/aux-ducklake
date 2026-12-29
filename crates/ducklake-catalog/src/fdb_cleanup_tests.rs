@@ -139,7 +139,8 @@ mod tests {
 
         assert!(matches!(
             error,
-            CatalogError::InvalidMutation(message) if message.contains("sync range scan deadline")
+            CatalogError::FoundationDbRetryExhausted { code: 1031, message, .. }
+                if message.contains("stopped making progress")
         ));
         assert_eq!(attempts.get(), 0);
     }
@@ -160,7 +161,8 @@ mod tests {
 
         assert!(matches!(
             error,
-            CatalogError::InvalidMutation(message) if message.contains("sync range scan deadline")
+            CatalogError::FoundationDbRetryExhausted { code: 1031, message, .. }
+                if message.contains("stopped making progress")
         ));
         assert_eq!(budget.attempts, 1);
     }

@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub(crate) const ADD_COLUMNS: &str = "AddColumns";
+pub(crate) const WRITE_COLUMNS: &str = "WriteColumns";
 pub(crate) const RENAME_COLUMNS: &str = "RenameColumns";
 pub(crate) const CHANGE_COLUMN_TYPES: &str = "ChangeColumnTypes";
 pub(crate) const CHANGE_COLUMN_DEFAULTS: &str = "ChangeColumnDefaults";
@@ -258,6 +259,23 @@ fn push_partition_change(
     };
     changes.push(TablePartitionChange::new(table_id, partition));
     Ok(())
+}
+
+/// Reads the change of each table, which starts with its `sort` row.
+pub(crate) fn parse_sort_changes<'a>(
+    rows: impl Iterator<Item = TabularFields<'a>>,
+) -> CatalogResult<Vec<TableSortChange>> {
+    let mut tables = Vec::<Vec<TabularFields<'a>>>::new();
+    for fields in rows {
+        match tables.last_mut() {
+            Some(table) if fields.as_slice().first() != Some(&"sort") => table.push(fields),
+            _ => tables.push(vec![fields]),
+        }
+    }
+    tables
+        .into_iter()
+        .map(|table| parse_sort_change(table.into_iter()))
+        .collect()
 }
 
 pub(crate) fn parse_sort_change<'a>(

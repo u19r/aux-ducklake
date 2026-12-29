@@ -5,8 +5,8 @@ use crate::{
     FakeOrderedCatalogKv, FileColumnStatsRow, KvBatch, OrderedCatalogKv, RangeDirection, RangeItem,
     SchemaId, TableId, commit_append_data_files, initialize_catalog_if_absent,
     keys::{
-        KeyFamily, catalog_file_stats_version_key, family_prefix,
-        file_column_stats_data_file_prefix, file_column_stats_key, table_file_stats_version_key,
+        KeyFamily, family_prefix, file_column_stats_data_file_prefix, file_column_stats_key,
+        table_file_stats_version_key,
     },
     register_file_column_stats, register_inline_table_payload,
 };
@@ -34,9 +34,7 @@ fn given_file_column_stats_write_when_committed_then_table_file_stats_version_ch
     .unwrap();
 
     let version_key = table_file_stats_version_key(catalog, table);
-    let catalog_version_key = catalog_file_stats_version_key(catalog);
     assert_eq!(kv.get(&version_key), None);
-    assert_eq!(kv.get(&catalog_version_key), None);
 
     register_file_column_stats(
         &mut kv,
@@ -52,7 +50,6 @@ fn given_file_column_stats_write_when_committed_then_table_file_stats_version_ch
     )
     .unwrap();
     let first_version = kv.get(&version_key).unwrap();
-    let first_catalog_version = kv.get(&catalog_version_key).unwrap();
 
     register_file_column_stats(
         &mut kv,
@@ -69,7 +66,6 @@ fn given_file_column_stats_write_when_committed_then_table_file_stats_version_ch
     .unwrap();
 
     assert_ne!(kv.get(&version_key).unwrap(), first_version);
-    assert_ne!(kv.get(&catalog_version_key).unwrap(), first_catalog_version);
 }
 
 #[test]
@@ -108,15 +104,12 @@ fn given_inline_row_write_when_committed_then_table_file_stats_version_does_not_
     )
     .unwrap();
     let version_key = table_file_stats_version_key(catalog, table);
-    let catalog_version_key = catalog_file_stats_version_key(catalog);
     let stats_version = kv.get(&version_key).unwrap();
-    let catalog_stats_version = kv.get(&catalog_version_key).unwrap();
 
     register_inline_table_payload(&mut kv, catalog, table, schema, b"row\t1\ti:1\n".to_vec())
         .unwrap();
 
     assert_eq!(kv.get(&version_key).unwrap(), stats_version);
-    assert_eq!(kv.get(&catalog_version_key).unwrap(), catalog_stats_version);
 }
 
 #[test]

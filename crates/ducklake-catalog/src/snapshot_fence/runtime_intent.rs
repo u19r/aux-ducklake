@@ -10,6 +10,9 @@ impl RuntimeCommitAttemptIntent {
         }
         if !self.metadata_intents.is_empty()
             || !self.compaction_intents.is_empty()
+            || !self.column_mapping_payload.is_empty()
+            || !self.config_option_payload.is_empty()
+            || !self.reserved_id_payload.is_empty()
             || self.inline_payloads.iter().any(|intent| {
                 matches!(
                     intent.operation,

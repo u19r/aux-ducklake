@@ -1,5 +1,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+#[cfg(feature = "foundationdb")]
+use crate::read_result_cache::ResultSlot;
 #[cfg(feature = "runtime-metrics")]
 use crate::runtime_metrics::record_runtime_request_elapsed;
 use crate::{
@@ -8,7 +10,7 @@ use crate::{
     runtime_operations::{payload_for_request, runtime_operation_policy},
     runtime_protocol::{
         RuntimeCatalogBackend, RuntimePayload, RuntimeRequestRef, RuntimeResponse,
-        RuntimeResponseStatus, paged_runtime_response,
+        RuntimeResponseStatus,
     },
     runtime_trace::RuntimeSpan,
 };
@@ -78,6 +80,7 @@ pub unsafe extern "C" fn ducklake_catalog_runtime_probe(
     let is_ok = probe.response.status == RuntimeResponseStatus::Ok;
     let (status, buffer) = encode_probe_response(probe);
     span.finish(is_ok && status == FFI_OK);
+    crate::runtime_trace::flush_runtime_trace();
     // SAFETY: `out` is non-null, writable and exclusively owned by the caller.
     unsafe {
         *out = leak_buffer(buffer);
@@ -246,14 +249,15 @@ fn runtime_response_from_request(
     // read context.
     let context_id = request.read_context_id.filter(|_| !mutates_catalog);
     let mut read_request = crate::store::begin_runtime_read_request(context_id);
-    if mutates_catalog && request.page_offset != 0 {
-        return Err(crate::CatalogError::Decode(
-            "mutating runtime operations cannot be paginated".to_owned(),
-        ));
-    }
     if mutates_catalog {
         crate::store::invalidate_runtime_read_context(request.catalog_id);
         read_request.invalidate_catalog_on_drop(request.catalog_id, request.read_context_id);
+    }
+    #[cfg(feature = "foundationdb")]
+    let slot = ResultSlot::find(&request);
+    #[cfg(feature = "foundationdb")]
+    if let Some(result) = slot.as_ref().and_then(ResultSlot::load) {
+        return RuntimeResponse::ok(request.request_id, result.into());
     }
     #[cfg(feature = "foundationdb")]
     let result = crate::runtime_read_versions::read_with_retry(|| payload_for_request(&request));
@@ -286,7 +290,12 @@ fn runtime_response_from_request(
     if mutates_catalog {
         RuntimeResponse::ok(request_id, payload)
     } else {
-        paged_runtime_response(request_id, payload, request.page_offset, request.page_etag)
+        let payload = payload.into_shared();
+        #[cfg(feature = "foundationdb")]
+        if let Some(slot) = slot {
+            slot.store(&payload);
+        }
+        RuntimeResponse::ok(request_id, payload.into())
     }
 }
 
@@ -295,7 +304,7 @@ fn encode_response(response: RuntimeResponse<RuntimePayload>) -> Result<Vec<u8>,
         RuntimeResponse::error("encode-error", error.to_string().into_bytes())
             .and_then(|response| response.encode())
             .unwrap_or_else(|_| {
-                b"aux-ducklake-runtime/2\nrequest_id=encode-error\nstatus=error\npayload_len=0\n\n"
+                b"aux-ducklake-runtime/3\nrequest_id=encode-error\nstatus=error\npayload_len=0\n\n"
                     .to_vec()
             })
     })
@@ -307,8 +316,6 @@ fn error_response(error: crate::CatalogError) -> RuntimeResponse<RuntimePayload>
             request_id: "runtime-error".to_owned(),
             status: RuntimeResponseStatus::Error,
             payload: Vec::new().into(),
-            next_page_offset: None,
-            page_etag: None,
         },
     )
 }
@@ -322,8 +329,6 @@ fn panic_response(message: String) -> RuntimeResponse<RuntimePayload> {
         request_id: "panic".to_owned(),
         status: RuntimeResponseStatus::Error,
         payload: Vec::new().into(),
-        next_page_offset: None,
-        page_etag: None,
     })
 }
 

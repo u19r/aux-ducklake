@@ -222,18 +222,12 @@ async fn require_cleanup_metadata_count(
         .file_cleanup_metadata_counts_async(
             metadata.catalog,
             metadata.data_file,
-            metadata.table,
             metadata.partition_key,
-            &metadata.partition_value,
             metadata.column,
         )
         .await
         .map_err(|err| format!("count metadata {phase}: {err}"))?;
-    if actual.partition_values == expected
-        && actual.partition_lookups == expected
-        && actual.column_stats == expected
-        && actual.column_stats_lookups == expected
-    {
+    if actual.partition_values == expected && actual.column_stats == expected {
         return Ok(());
     }
     Err(format!("unexpected metadata count {phase}: {actual:?}"))

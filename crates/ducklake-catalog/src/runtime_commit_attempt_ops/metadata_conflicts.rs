@@ -1,42 +1,39 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     CatalogError, CatalogId, CatalogResult, DuckLakeSnapshotId, OrderedCatalogKv, SchemaId,
-    SchemaRow, SnapshotRow, TableId, TableRow, TableVersionReplacement, latest_snapshot,
-    load_table_at, load_view_at,
+    SchemaRow, SnapshotRow, TableId, latest_snapshot, list_macros_at, list_views_at, load_table_at,
+    load_view_at,
     runtime_commit_attempt_ops::*,
-    runtime_object_ops::{create_view_rows, drop_view_ids, view_comment_change, view_renames},
+    runtime_object_ops::{
+        create_macro_rows, create_view_rows, drop_table_ids, drop_view_ids, macro_ids,
+        view_comment_changes, view_renames,
+    },
     runtime_schema_change_payload::{
-        ADD_COLUMNS, CHANGE_COLUMN_DEFAULTS, CHANGE_COLUMN_TYPES, DdlPayload, RENAME_COLUMNS,
-        one_column_table, parse_column_drops, parse_column_rows, parse_comment_changes,
-        parse_partition_changes, parse_sort_change, parse_table_renames,
+        DdlPayload, WRITE_COLUMNS, parse_column_drops, parse_column_rows, parse_comment_changes,
+        parse_partition_changes, parse_sort_changes, parse_table_renames,
     },
     runtime_schema_ops::{create_schemas_payload_values, drop_schemas_payload_values},
-    runtime_table_ops::{create_tables_payload_values, replace_tables_payload_values},
+    runtime_table_ops::create_tables_payload_values,
     schema_store::list_schemas_at,
-    snapshot_by_ducklake_sequence, snapshot_by_public_sequence,
     table_store::{list_tables_at, load_current_table_row},
 };
-pub(super) fn commit_metadata_intents_with_current_kv(
-    kv: &mut impl CommitAttemptTableReplacements,
+/// Turns the metadata intents into the changes to publish and checks them
+/// against the current catalog.
+pub(super) fn plan_metadata_intents(
+    kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     intent: &RuntimeCommitAttemptIntent,
     current: &CurrentCatalogState,
-) -> CatalogResult<CommitMetadataResult> {
+) -> CatalogResult<(MetadataCommitChanges, CommitMetadataResult)> {
     if intent.metadata_intents.is_empty() {
-        return Ok(CommitMetadataResult::default());
+        return Ok(Default::default());
     }
     let stage = RuntimeSpan::enter("method.runtime_commit_attempt.MetadataAssembleFacts");
     let mut tables = TableIntentAssembler::new(kv, catalog, current.latest.order)?;
-    let mut created_schemas = Vec::new();
-    let mut dropped_schema_ids = Vec::new();
-    let mut dropped_table_ids = Vec::new();
-    let mut replacement_tables = Vec::new();
-    let mut created_views = Vec::new();
-    let mut dropped_view_ids = Vec::new();
-    let mut view_rename_rows = Vec::new();
-    let mut view_comment_changes = Vec::new();
+    let mut changes = MetadataCommitChanges::default();
     let mut touched_existing_table_ids = BTreeSet::new();
+    let mut renamed_table_ids = BTreeSet::new();
     for metadata in &intent.metadata_intents {
         let operation = metadata.operation.name();
         let payload =
@@ -44,10 +41,12 @@ pub(super) fn commit_metadata_intents_with_current_kv(
         match metadata.operation {
             RuntimeMetadataOperation::CreateSchemas => {
                 let (_, schemas) = create_schemas_payload_values(&payload)?;
-                created_schemas.extend(schemas);
+                changes.created_schemas.extend(schemas);
             }
             RuntimeMetadataOperation::DropSchemas => {
-                dropped_schema_ids.extend(drop_schemas_payload_values(&payload)?);
+                changes
+                    .dropped_schema_ids
+                    .extend(drop_schemas_payload_values(&payload)?);
             }
             RuntimeMetadataOperation::CreateTables => {
                 let (_, created_tables) = create_tables_payload_values(&payload)?;
@@ -55,65 +54,40 @@ pub(super) fn commit_metadata_intents_with_current_kv(
                     tables.apply_create_table_fact(table)?;
                 }
             }
-            RuntimeMetadataOperation::ReplaceTables => {
-                let (_, table_ids, tables) = replace_tables_payload_values(&payload)?;
-                dropped_table_ids.extend(table_ids);
-                replacement_tables.extend(tables);
+            RuntimeMetadataOperation::DropTables => {
+                changes.dropped_table_ids.extend(drop_table_ids(&payload)?);
+            }
+            RuntimeMetadataOperation::CreateMacros => {
+                changes
+                    .created_macros
+                    .extend(create_macro_rows(&payload)?.1);
+            }
+            RuntimeMetadataOperation::DropMacros => {
+                changes.dropped_macro_ids.extend(macro_ids(&payload)?.1);
             }
             RuntimeMetadataOperation::CreateViews => {
-                created_views.extend(create_view_rows(&payload)?);
+                changes.created_views.extend(create_view_rows(&payload)?);
             }
             RuntimeMetadataOperation::DropViews => {
-                dropped_view_ids.extend(drop_view_ids(&payload)?);
+                changes.dropped_view_ids.extend(drop_view_ids(&payload)?);
             }
             RuntimeMetadataOperation::RenameViews => {
-                view_rename_rows.extend(view_renames(&payload)?);
+                changes.view_renames.extend(view_renames(&payload)?);
             }
-            RuntimeMetadataOperation::AddColumns => {
-                let ddl = DdlPayload::parse(operation, &payload)?;
-                let columns =
-                    parse_column_rows(ADD_COLUMNS, ddl.rows(), |id, column| (id, column))?;
-                if let Some(table_id) = one_column_table(ADD_COLUMNS, &columns)? {
-                    touched_existing_table_ids.insert(table_id);
-                    for (column_table_id, column) in columns {
-                        debug_assert_eq!(column_table_id, table_id);
-                        tables.apply_add_column_fact(table_id, column)?;
-                    }
-                }
-            }
-            RuntimeMetadataOperation::RenameColumns => {
+            RuntimeMetadataOperation::WriteColumns => {
                 let ddl = DdlPayload::parse(operation, &payload)?;
                 for (table_id, column) in
-                    parse_column_rows(RENAME_COLUMNS, ddl.rows(), |id, column| (id, column))?
+                    parse_column_rows(WRITE_COLUMNS, ddl.rows(), |id, column| (id, column))?
                 {
                     touched_existing_table_ids.insert(table_id);
-                    tables.apply_rename_column_fact(table_id, column)?;
-                }
-            }
-            RuntimeMetadataOperation::ChangeColumnDefaults => {
-                let ddl = DdlPayload::parse(operation, &payload)?;
-                for (table_id, column) in
-                    parse_column_rows(CHANGE_COLUMN_DEFAULTS, ddl.rows(), |id, column| {
-                        (id, column)
-                    })?
-                {
-                    touched_existing_table_ids.insert(table_id);
-                    tables.apply_column_default_fact(table_id, column)?;
-                }
-            }
-            RuntimeMetadataOperation::ChangeColumnTypes => {
-                let ddl = DdlPayload::parse(operation, &payload)?;
-                for (table_id, column) in
-                    parse_column_rows(CHANGE_COLUMN_TYPES, ddl.rows(), |id, column| (id, column))?
-                {
-                    touched_existing_table_ids.insert(table_id);
-                    tables.apply_column_type_fact(table_id, column)?;
+                    tables.apply_write_column_fact(table_id, column)?;
                 }
             }
             RuntimeMetadataOperation::RenameTables => {
                 let ddl = DdlPayload::parse(operation, &payload)?;
                 for rename in parse_table_renames(ddl.rows())? {
                     touched_existing_table_ids.insert(rename.table_id);
+                    renamed_table_ids.insert(rename.table_id);
                     tables.apply_rename_table_fact(rename.table_id, rename.new_name)?;
                 }
             }
@@ -135,20 +109,29 @@ pub(super) fn commit_metadata_intents_with_current_kv(
             }
             RuntimeMetadataOperation::DropColumns => {
                 let ddl = DdlPayload::parse(operation, &payload)?;
+                let mut dropped = BTreeMap::<_, BTreeSet<_>>::new();
                 for drop in parse_column_drops(ddl.rows())? {
-                    touched_existing_table_ids.insert(drop.table_id);
-                    tables.apply_drop_column_fact(drop.table_id, drop.column_id)?;
+                    dropped
+                        .entry(drop.table_id)
+                        .or_default()
+                        .insert(drop.column_id);
+                }
+                for (table_id, column_ids) in dropped {
+                    touched_existing_table_ids.insert(table_id);
+                    tables.apply_drop_columns_fact(table_id, column_ids)?;
                 }
             }
             RuntimeMetadataOperation::ChangeSortKeys => {
                 let ddl = DdlPayload::parse(operation, &payload)?;
-                let change = parse_sort_change(ddl.rows())?;
-                touched_existing_table_ids.insert(change.table_id);
-                tables.table_mut(change.table_id)?.sort = change.sort;
+                for change in parse_sort_changes(ddl.rows())? {
+                    touched_existing_table_ids.insert(change.table_id);
+                    tables.table_mut(change.table_id)?.sort = change.sort;
+                }
             }
             RuntimeMetadataOperation::ChangeViewComment => {
-                let (_, change) = view_comment_change(&payload)?;
-                view_comment_changes.push(change);
+                changes
+                    .view_comment_changes
+                    .extend(view_comment_changes(&payload)?.1);
             }
             RuntimeMetadataOperation::ChangePartitionKeys => {
                 let ddl = DdlPayload::parse(operation, &payload)?;
@@ -161,99 +144,58 @@ pub(super) fn commit_metadata_intents_with_current_kv(
     }
     stage.finish(true);
     let stage = RuntimeSpan::enter("method.runtime_commit_attempt.MetadataTableParts");
-    let table_changes = tables.into_commit_parts()?;
+    let TableCommitParts {
+        created,
+        replacements,
+        created_tables,
+    } = tables.into_commit_parts()?;
+    changes.created_tables = created;
+    changes.table_replacements = replacements;
+    changes.public_schema_changed = changes.changes_public_schema();
     stage.finish(true);
-    let public_schema_changed = public_schema_changed_by_metadata(
-        !created_schemas.is_empty(),
-        !dropped_schema_ids.is_empty(),
-        &table_changes,
-        !dropped_table_ids.is_empty(),
-        !replacement_tables.is_empty(),
-        !created_views.is_empty()
-            || !dropped_view_ids.is_empty()
-            || !view_rename_rows.is_empty()
-            || !view_comment_changes.is_empty(),
-    );
-    let result = CommitMetadataResult {
-        changed_table_count: table_changes
-            .created
-            .len()
-            .saturating_add(table_changes.replacements.len())
-            .saturating_add(created_schemas.len())
-            .saturating_add(dropped_schema_ids.len())
-            .saturating_add(dropped_table_ids.len())
-            .saturating_add(replacement_tables.len())
-            .saturating_add(created_views.len())
-            .saturating_add(dropped_view_ids.len())
-            .saturating_add(view_rename_rows.len())
-            .saturating_add(view_comment_changes.len()),
-        created_tables: table_changes.created_tables.clone(),
-        public_schema_changed,
-    };
-    let sequence = commit_attempt_sequence(intent.proposed_commit_snapshot)?;
     let stage = RuntimeSpan::enter("method.runtime_commit_attempt.MetadataConflictChecks");
-    reject_schema_create_conflicts(
-        kv,
-        catalog,
-        current.latest.order,
-        &created_schemas,
-        &dropped_schema_ids,
-    )?;
-    reject_table_target_schema_conflicts(
-        kv,
-        catalog,
-        current.latest.order,
-        &created_schemas,
-        &dropped_schema_ids,
-        &table_changes.created,
-        &replacement_tables,
-    )?;
-    reject_schema_drop_conflicts(
-        kv,
-        catalog,
-        current.latest.order,
-        &dropped_schema_ids,
-        &dropped_table_ids,
-    )?;
     reject_stale_existing_table_changes(
         kv,
         catalog,
         intent.read_snapshot,
-        &table_changes.created_tables,
-        &table_changes.replacements,
+        &created_tables,
         &touched_existing_table_ids,
+        &renamed_table_ids,
     )?;
-    reject_view_comment_conflicts(kv, catalog, intent.read_snapshot, &view_comment_changes)?;
-    stage.finish(true);
-    let stage = RuntimeSpan::enter("method.runtime_commit_attempt.MetadataCommit");
-    let replaced_tables = kv.commit_metadata_changes(
+    reject_view_comment_conflicts(
+        kv,
         catalog,
-        MetadataCommitChanges {
-            sequence,
-            commit_metadata: Some(intent.commit_metadata.clone()),
-            public_schema_changed,
-            created_schemas,
-            dropped_schema_ids,
-            created_tables: table_changes.created,
-            table_replacements: table_changes.replacements,
-            dropped_table_ids,
-            replacement_tables,
-            created_views,
-            view_renames: view_rename_rows,
-            dropped_view_ids,
-            view_comment_changes,
-        },
+        intent.read_snapshot,
+        &changes.view_comment_changes,
     )?;
-    crate::store::invalidate_runtime_read_context(catalog);
     stage.finish(true);
-    let mut result = result;
-    result
-        .created_tables
-        .extend(replaced_tables.into_iter().map(CreatedTable::unremapped));
-    Ok(result)
+    let result = CommitMetadataResult {
+        changed_table_count: changes.change_count(),
+        created_tables,
+    };
+    Ok((changes, result))
 }
 
-pub(super) fn reject_schema_create_conflicts(
+/// Rejects schema changes that no longer fit the current schemas, and new
+/// tables, views and macros in a schema that is gone.
+pub(crate) fn reject_schema_conflicts(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    latest_order: crate::CatalogOrderId,
+    changes: &MetadataCommitChanges,
+) -> CatalogResult<()> {
+    reject_schema_create_conflicts(
+        kv,
+        catalog,
+        latest_order,
+        &changes.created_schemas,
+        &changes.dropped_schema_ids,
+    )?;
+    reject_missing_target_schemas(kv, catalog, latest_order, changes)?;
+    reject_schema_drop_conflicts(kv, catalog, latest_order, changes)
+}
+
+fn reject_schema_create_conflicts(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     latest_order: crate::CatalogOrderId,
@@ -325,48 +267,83 @@ fn reject_invalid_schema_parents(
     Ok(())
 }
 
-pub(super) fn reject_table_target_schema_conflicts(
+fn reject_missing_target_schemas(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     latest_order: crate::CatalogOrderId,
-    created_schemas: &[SchemaRow],
-    dropped_schema_ids: &[SchemaId],
-    created_tables: &[TableRow],
-    replacement_tables: &[TableRow],
+    changes: &MetadataCommitChanges,
 ) -> CatalogResult<()> {
+    let tables = changes
+        .created_tables
+        .iter()
+        .map(|table| ("table", &table.name, table.schema_id));
+    let views = changes
+        .created_views
+        .iter()
+        .map(|view| ("view", &view.name, view.schema_id));
+    let macros = changes
+        .created_macros
+        .iter()
+        .map(|macro_row| ("macro", &macro_row.name, macro_row.schema_id));
+    let targets = tables
+        .chain(views)
+        .chain(macros)
+        .filter(|(_, _, schema_id)| *schema_id != SchemaId(0))
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        return Ok(());
+    }
     let mut visible_schema_ids = list_schemas_at(kv, catalog, latest_order)?
         .into_iter()
         .map(|schema| schema.schema_id)
+        .filter(|schema_id| !changes.dropped_schema_ids.contains(schema_id))
         .collect::<BTreeSet<_>>();
-    for schema_id in dropped_schema_ids {
-        visible_schema_ids.remove(schema_id);
-    }
-    for schema in created_schemas {
-        visible_schema_ids.insert(schema.schema_id);
-    }
-    for table in created_tables.iter().chain(replacement_tables.iter()) {
-        if table.schema_id != SchemaId(0) && !visible_schema_ids.contains(&table.schema_id) {
+    visible_schema_ids.extend(
+        changes
+            .created_schemas
+            .iter()
+            .map(|schema| schema.schema_id),
+    );
+    for (kind, name, schema_id) in targets {
+        if !visible_schema_ids.contains(&schema_id) {
             return Err(CatalogError::InvalidMutation(format!(
-                "conflict creating table {}: schema {} no longer exists",
-                table.name, table.schema_id.0
+                "conflict creating {kind} {name}: schema {} no longer exists",
+                schema_id.0
             )));
         }
     }
     Ok(())
 }
 
-pub(super) fn reject_schema_drop_conflicts(
+fn reject_schema_drop_conflicts(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     latest_order: crate::CatalogOrderId,
-    dropped_schema_ids: &[SchemaId],
-    dropped_table_ids: &[TableId],
+    changes: &MetadataCommitChanges,
 ) -> CatalogResult<()> {
-    if dropped_schema_ids.is_empty() {
+    if changes.dropped_schema_ids.is_empty() {
         return Ok(());
     }
-    let dropped_schema_ids = dropped_schema_ids.iter().copied().collect::<BTreeSet<_>>();
-    let dropped_table_ids = dropped_table_ids.iter().copied().collect::<BTreeSet<_>>();
+    let dropped_schema_ids = changes
+        .dropped_schema_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let dropped_table_ids = changes
+        .dropped_table_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let dropped_view_ids = changes
+        .dropped_view_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let dropped_macro_ids = changes
+        .dropped_macro_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
     for schema in list_schemas_at(kv, catalog, latest_order)? {
         if schema
             .parent_schema_id
@@ -389,6 +366,25 @@ pub(super) fn reject_schema_drop_conflicts(
             )));
         }
     }
+    for view in list_views_at(kv, catalog, latest_order)? {
+        if dropped_schema_ids.contains(&view.schema_id) && !dropped_view_ids.contains(&view.view_id)
+        {
+            return Err(CatalogError::InvalidMutation(format!(
+                "conflict dropping schema {}: view {} exists",
+                view.schema_id.0, view.name
+            )));
+        }
+    }
+    for macro_row in list_macros_at(kv, catalog, latest_order)? {
+        if dropped_schema_ids.contains(&macro_row.schema_id)
+            && !dropped_macro_ids.contains(&macro_row.macro_id)
+        {
+            return Err(CatalogError::InvalidMutation(format!(
+                "conflict dropping schema {}: macro {} exists",
+                macro_row.schema_id.0, macro_row.name
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -397,8 +393,8 @@ pub(super) fn reject_stale_existing_table_changes(
     catalog: CatalogId,
     read_snapshot: Option<DuckLakeSnapshotId>,
     created_tables: &[CreatedTable],
-    replacements: &[TableVersionReplacement],
     touched_existing_table_ids: &BTreeSet<TableId>,
+    renamed_table_ids: &BTreeSet<TableId>,
 ) -> CatalogResult<()> {
     if touched_existing_table_ids.is_empty() {
         return Ok(());
@@ -420,7 +416,7 @@ pub(super) fn reject_stale_existing_table_changes(
     let latest = latest_snapshot(kv, catalog)?.ok_or(CatalogError::NotFound("catalog snapshot"))?;
     let read_snapshot = conflict_read_snapshot(kv, catalog, read_snapshot, &latest)?;
     for table_id in &stale_checked_table_ids {
-        let read_table = load_table_at(kv, catalog, *table_id, read_snapshot.order)?
+        let mut read_table = load_table_at(kv, catalog, *table_id, read_snapshot.order)?
             .ok_or(CatalogError::NotFound("table at read snapshot"))?;
         let Some(current_table) = load_current_table_row(kv, catalog, *table_id)? else {
             return Err(CatalogError::InvalidMutation(format!(
@@ -428,15 +424,13 @@ pub(super) fn reject_stale_existing_table_changes(
                 table_id.0, read_snapshot.sequence.0
             )));
         };
-        if read_table.validity.begin_order != current_table.validity.begin_order {
-            let replacement = replacements
-                .iter()
-                .find(|replacement| replacement.next.table_id == *table_id);
-            if replacement.is_none_or(|replacement| {
-                replacement.next.same_user_visible_schema_as(&current_table)
-            }) {
-                continue;
-            }
+        // The change applies to the current row, which keeps its new name.
+        if !renamed_table_ids.contains(table_id) {
+            read_table.name.clone_from(&current_table.name);
+        }
+        // Registering inline storage also begins a new row, but it does not
+        // change anything that this change was based on.
+        if !read_table.same_user_visible_schema_as(&current_table) {
             return Err(CatalogError::InvalidMutation(format!(
                 "conflict changing table {}: table metadata changed after read snapshot {}",
                 table_id.0, read_snapshot.sequence.0
@@ -464,14 +458,21 @@ pub(super) fn reject_view_comment_conflicts(
     let read_snapshot = conflict_read_snapshot(kv, catalog, read_snapshot, &latest)?;
     for change in changes {
         let read_view = load_view_at(kv, catalog, change.view_id, read_snapshot.order)?;
-        let Some(read_view) = read_view else {
+        let Some(mut read_view) = read_view else {
             continue;
         };
-        let current_view = load_view_at(kv, catalog, change.view_id, latest.order)?
-            .ok_or(CatalogError::NotFound("view"))?;
-        if read_view.validity.begin_order != current_view.validity.begin_order {
+        let Some(current_view) = load_view_at(kv, catalog, change.view_id, latest.order)? else {
             return Err(CatalogError::InvalidMutation(format!(
-                "another transaction has altered it: view {} changed after read snapshot {}",
+                "conflict commenting on view: another transaction has dropped it: view {} was dropped after read snapshot {}",
+                change.view_id.0, read_snapshot.sequence.0
+            )));
+        };
+        // The comment goes to the current row, which keeps its new name.
+        read_view.name.clone_from(&current_view.name);
+        read_view.validity = current_view.validity;
+        if read_view != current_view {
+            return Err(CatalogError::InvalidMutation(format!(
+                "conflict commenting on view: another transaction has altered it: view {} changed after read snapshot {}",
                 change.view_id.0, read_snapshot.sequence.0
             )));
         }
@@ -485,10 +486,9 @@ pub(super) fn conflict_read_snapshot(
     read_snapshot: DuckLakeSnapshotId,
     latest: &SnapshotRow,
 ) -> CatalogResult<SnapshotRow> {
-    if let Some(snapshot) = snapshot_by_public_sequence(kv, catalog, read_snapshot)? {
-        return Ok(snapshot);
-    }
-    if let Some(snapshot) = snapshot_by_ducklake_sequence(kv, catalog, read_snapshot)? {
+    if let Some(snapshot) =
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(read_snapshot.0))?
+    {
         return Ok(snapshot);
     }
     if latest.sequence.0.saturating_add(1) == read_snapshot.0 {

@@ -7,6 +7,9 @@ use foundationdb::Database;
 
 use crate::{CatalogError, CatalogResult, FoundationDbErrorClass};
 
+const TRANSACTION_TOO_OLD: i32 = 1007;
+pub(crate) const TRANSACTION_TIMED_OUT: i32 = 1031;
+
 static FDB_NETWORK: OnceLock<
     Result<Mutex<Option<foundationdb::api::NetworkAutoStop>>, foundationdb::FdbError>,
 > = OnceLock::new();
@@ -44,8 +47,21 @@ pub(crate) fn map_fdb_error(error: foundationdb::FdbError) -> CatalogError {
     }
 }
 
-pub(crate) fn map_fdb_commit_error(error: foundationdb::TransactionCommitError) -> CatalogError {
-    map_fdb_error(*error)
+pub(crate) fn map_fdb_commit_error(error: impl Into<foundationdb::FdbError>) -> CatalogError {
+    let error = error.into();
+    CatalogError::FoundationDb {
+        code: error.code(),
+        message: error.message().to_owned(),
+        class: classify_fdb_commit_error(error),
+    }
+}
+
+/// A commit can time out after the cluster accepted it, unlike a read.
+pub(crate) fn classify_fdb_commit_error(error: foundationdb::FdbError) -> FoundationDbErrorClass {
+    if error.code() == TRANSACTION_TIMED_OUT {
+        return FoundationDbErrorClass::MaybeCommitted;
+    }
+    classify_fdb_error(error)
 }
 
 pub(crate) fn classify_fdb_error(error: foundationdb::FdbError) -> FoundationDbErrorClass {
@@ -65,7 +81,7 @@ pub(crate) fn classify_fdb_error(error: foundationdb::FdbError) -> FoundationDbE
 }
 
 fn is_retryable_not_committed_code(code: i32) -> bool {
-    matches!(code, 1007 | 1031)
+    matches!(code, TRANSACTION_TOO_OLD | TRANSACTION_TIMED_OUT)
 }
 
 fn boot_foundationdb_once() -> CatalogResult<()> {

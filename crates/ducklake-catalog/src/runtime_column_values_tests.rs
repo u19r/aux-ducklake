@@ -50,7 +50,7 @@ fn given_old_inline_layout_when_column_defaults_are_checked_then_nonnull_default
     table.columns[1].created_with_table = false;
     table.columns[2].initial_default = Some("9".to_owned());
     let payload =
-        b"inline_aggregate_stats\t2\ninline_aggregate_column_stats\t1\t0\tfalse\t\tfalse\t\n";
+        b"inline_aggregate_stats\t2\ninline_aggregate_column_stats\t1\t0\tfalse\t\tfalse\t\tfalse\n";
     assert_eq!(
         find_inline_columns_with_possible_values(
             &table,
@@ -128,7 +128,7 @@ fn given_nested_leaf_with_null_counts_when_inline_rows_exist_then_whole_row_rema
         true,
         Some(ColumnId(1)),
     ));
-    let payload = b"inline_active_delete_count\t0\ninline_aggregate_stats\t2\ninline_aggregate_column_stats\t2\t0\tfalse\t\tfalse\t\n";
+    let payload = b"inline_active_delete_count\t0\ninline_aggregate_stats\t2\ninline_aggregate_column_stats\t2\t0\tfalse\t\tfalse\t\tfalse\n";
     assert_eq!(
         find_inline_columns_with_possible_values(&table, payload, &BTreeMap::new()).unwrap(),
         BTreeSet::from([ColumnId(2)])

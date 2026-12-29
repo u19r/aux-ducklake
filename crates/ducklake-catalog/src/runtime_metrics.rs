@@ -21,19 +21,6 @@ impl RuntimeMetricStage {
         }
     }
 
-    #[cfg(not(test))]
-    #[inline]
-    pub(crate) fn zero() -> Self {
-        #[cfg(feature = "runtime-metrics")]
-        {
-            Self(None)
-        }
-        #[cfg(not(feature = "runtime-metrics"))]
-        {
-            Self
-        }
-    }
-
     #[cfg(feature = "runtime-metrics")]
     pub(crate) fn elapsed_micros(self) -> u64 {
         self.0

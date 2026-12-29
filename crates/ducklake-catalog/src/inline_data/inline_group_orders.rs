@@ -1,46 +1,5 @@
-use std::collections::BTreeMap;
-
-use super::{
-    INLINE_PAYLOAD_LIMIT_BYTES, InlineTableChunkRow, decode_inline_table_item,
-    inline_chunk_visible_at, inline_table_prefix, validate_contiguous_chunks,
-};
-use crate::{
-    CatalogError, CatalogId, CatalogOrderId, CatalogResult, OrderedCatalogKv, RangeDirection,
-    SchemaId, TableId,
-};
-
-pub(crate) struct InlineGroupOrderRequest<'a> {
-    pub(crate) catalog: CatalogId,
-    pub(crate) table: TableId,
-    pub(crate) schema: SchemaId,
-    pub(crate) snapshot: CatalogOrderId,
-    pub(crate) end_orders: &'a crate::inline_data::InlineTableEndOrders,
-}
-
-impl InlineGroupOrderRequest<'_> {
-    pub(crate) fn fetch(&self, kv: &impl OrderedCatalogKv) -> CatalogResult<Vec<CatalogOrderId>> {
-        let prefix = inline_table_prefix(self.catalog, self.table, self.schema);
-        let mut visible = BTreeMap::<CatalogOrderId, Vec<InlineTableChunkRow>>::new();
-        for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
-            let row = decode_inline_table_item(self.catalog, &item.key, &item.value)?;
-            if inline_chunk_visible_at(&row, self.end_orders, self.snapshot) {
-                visible
-                    .entry(row.validity.begin_order)
-                    .or_default()
-                    .push(row);
-            }
-        }
-        let mut orders = Vec::new();
-        for (order, mut rows) in visible {
-            rows.sort_by_key(|row| row.chunk_index);
-            validate_payload_chunks(&rows)?;
-            if self.end_orders.end_order_for(order).is_none() {
-                orders.push(order);
-            }
-        }
-        Ok(orders)
-    }
-}
+use super::{INLINE_PAYLOAD_LIMIT_BYTES, InlineTableChunkRow, validate_contiguous_chunks};
+use crate::{CatalogError, CatalogResult};
 
 pub(crate) fn assemble_inline_payload(
     mut rows: Vec<InlineTableChunkRow>,

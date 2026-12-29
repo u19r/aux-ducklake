@@ -9,9 +9,7 @@ use crate::{
     conflict_watermarks::{
         load_table_next_row_id, stage_max_file_id_watermark, stage_table_next_row_id,
     },
-    file_partitions::{
-        delete_partition_lookups_for_data_file, delete_partition_values_for_data_file,
-    },
+    file_partitions::delete_partition_values_for_data_file,
     ids::CatalogOrderId,
     inline_data::stage_flush_inline_table_payloads,
     keys::{
@@ -130,7 +128,7 @@ pub(crate) fn reject_current_data_file_row_id_overlaps_except_with_latest_order(
     catalog: CatalogId,
     rows: &[DataFileRow],
     allowed_current_file_ids: &BTreeSet<DataFileId>,
-    latest_order: Option<CatalogOrderId>,
+    _latest_order: Option<CatalogOrderId>,
 ) -> CatalogResult<()> {
     reject_proposed_data_file_row_id_overlaps(rows)?;
 
@@ -143,15 +141,18 @@ pub(crate) fn reject_current_data_file_row_id_overlaps_except_with_latest_order(
         catalog,
         rows,
         allowed_current_file_ids,
-        latest_order,
     )
 }
 
 pub(crate) fn reject_proposed_data_file_row_id_overlaps(rows: &[DataFileRow]) -> CatalogResult<()> {
-    for (index, row) in rows.iter().enumerate() {
-        for other in rows.iter().skip(index + 1) {
-            reject_row_id_overlap(row, other)?;
-        }
+    let mut candidates = rows
+        .iter()
+        .filter(|row| row_id_overlap_check_needed(row))
+        .collect::<Vec<_>>();
+    // Once sorted by start, any overlap shows up between neighbours.
+    candidates.sort_unstable_by_key(|row| (row.table_id, row.row_id_start));
+    for pair in candidates.windows(2) {
+        reject_row_id_overlap(pair[0], pair[1])?;
     }
     Ok(())
 }
@@ -187,23 +188,28 @@ fn reject_current_data_file_row_id_overlaps_for_replacement(
     catalog: CatalogId,
     rows: &[DataFileRow],
     allowed_current_file_ids: &BTreeSet<DataFileId>,
-    latest_order: Option<CatalogOrderId>,
 ) -> CatalogResult<()> {
     for (table_id, table_rows) in data_files_by_table(rows) {
-        let overlap_candidates = table_rows
+        let mut overlap_candidates = table_rows
             .into_iter()
             .filter(|row| row_id_overlap_check_needed(row))
             .collect::<Vec<_>>();
         if overlap_candidates.is_empty() {
             continue;
         }
-        for existing in
-            list_current_data_files_for_mutation_validation(kv, catalog, table_id, latest_order)?
-        {
-            if allowed_current_file_ids.contains(&existing.data_file_id) {
+        // The proposed files do not overlap each other, so sorting by start
+        // also sorts them by end.
+        overlap_candidates.sort_unstable_by_key(|row| row.row_id_start);
+        for existing in scan_current_data_files(kv, catalog, table_id)? {
+            if allowed_current_file_ids.contains(&existing.data_file_id)
+                || stores_existing_rows(&existing)
+            {
                 continue;
             }
-            for row in &overlap_candidates {
+            let first_after = overlap_candidates.partition_point(|row| {
+                row.row_id_start.saturating_add(row.record_count) <= existing.row_id_start
+            });
+            if let Some(row) = overlap_candidates.get(first_after) {
                 reject_row_id_overlap(row, &existing)?;
             }
         }
@@ -213,6 +219,12 @@ fn reject_current_data_file_row_id_overlaps_for_replacement(
 
 pub(crate) fn data_file_next_row_id(row: &DataFileRow) -> Option<u64> {
     row_id_overlap_check_needed(row).then(|| row.row_id_start.saturating_add(row.record_count))
+}
+
+/// Flushed and merged files name the id of every row. The ids can have gaps and
+/// repeat for other versions of a row, so they are no range.
+fn stores_existing_rows(row: &DataFileRow) -> bool {
+    row.published_order.is_some() || row.max_partial_order.is_some()
 }
 
 fn data_files_by_table(rows: &[DataFileRow]) -> Vec<(TableId, Vec<&DataFileRow>)> {
@@ -305,14 +317,13 @@ pub fn expire_data_file(
     row.validity.end_order = Some(end_order);
 
     let mut batch = KvBatch::new();
-    stage_expire_data_file(kv, &mut batch, catalog, &row, end_order)?;
+    stage_expire_data_file(&mut batch, catalog, &row, end_order)?;
     kv.commit(batch)?;
     invalidate_runtime_read_context(catalog);
     Ok(row)
 }
 
 pub(crate) fn stage_expire_data_file(
-    kv: &impl OrderedCatalogKv,
     batch: &mut KvBatch,
     catalog: CatalogId,
     row: &DataFileRow,
@@ -345,7 +356,6 @@ pub(crate) fn stage_expire_data_file(
         DataFileChangeKind::Removed,
         row.data_file_id,
     );
-    delete_partition_lookups_for_data_file(kv, batch, catalog, row.data_file_id)?;
     Ok(())
 }
 
@@ -428,12 +438,10 @@ pub(crate) fn stage_register_delete_file_for_data_file(
 
 mod current_files;
 mod delete_attachment;
-mod duplicate_suppression;
 mod storage_rows;
 
 pub use current_files::*;
 pub use delete_attachment::*;
-pub(super) use duplicate_suppression::*;
 pub(super) use storage_rows::*;
 #[cfg(test)]
 #[path = "data_file_store_tests.rs"]

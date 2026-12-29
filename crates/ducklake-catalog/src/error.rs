@@ -25,6 +25,12 @@ pub enum CatalogError {
     CommitAttemptOrderChanged {
         attempt_id: CommitAttemptId,
     },
+    /// The commit may or may not have been published. Its files must be kept.
+    CommitOutcomeUnknown {
+        /// Changes without a snapshot leave no receipt to look up.
+        attempt_id: Option<CommitAttemptId>,
+        message: String,
+    },
     ConflictFenceChanged {
         fence: Vec<u8>,
     },
@@ -44,6 +50,8 @@ pub enum CatalogError {
         changed_at: CatalogOrderId,
     },
     NotFound(&'static str),
+    /// A cleanup removed rows that an open transaction still reads.
+    RowsCleanedUp(String),
 }
 
 impl fmt::Display for CatalogError {
@@ -74,6 +82,17 @@ impl fmt::Display for CatalogError {
                     "commit attempt {} already recorded a different order",
                     attempt_id.0
                 )
+            }
+            Self::CommitOutcomeUnknown {
+                attempt_id,
+                message,
+            } => {
+                formatter.write_str("commit_outcome_unknown: ")?;
+                match attempt_id {
+                    Some(attempt_id) => write!(formatter, "attempt {}", attempt_id.0)?,
+                    None => formatter.write_str("the changes")?,
+                }
+                write!(formatter, " may have been published: {message}")
             }
             Self::ConflictFenceChanged { fence } => {
                 write!(formatter, "conflict fence changed: {}", hex(fence))
@@ -117,6 +136,7 @@ impl fmt::Display for CatalogError {
                 table_id.0, changed_at
             ),
             Self::NotFound(name) => write!(formatter, "{name} not found"),
+            Self::RowsCleanedUp(message) => formatter.write_str(message),
         }
     }
 }

@@ -1,39 +1,27 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
-#[cfg(not(test))]
-use crate::runtime_metrics::RuntimeMetricStage;
-#[cfg(not(test))]
-use crate::schema_version_state::load_catalog_snapshot_version;
 use crate::{
     CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, DataFileChangeKind,
     DuckLakeSnapshotId, InlineRowChangeKind, MacroRow, OrderedCatalogKv, RangeDirection,
     RawSnapshotSequence, SchemaRow, SnapshotRow, TableRow, ViewRow,
-    bounded_cache::{BoundedCache, static_bounded_cache},
     inline_data::inline_file_deletion_changed_table_ids_at,
     keys::{
-        inline_table_change_prefix, order_delete_file_change_prefix,
-        order_delete_file_change_scan_end, order_delete_file_change_scan_start,
-        snapshot_data_file_change_prefix,
+        inline_table_change_order_prefix, order_delete_file_change_prefix,
+        order_delete_file_change_scan_end, order_delete_file_change_scan_start, prefix_end,
+        snapshot_data_file_change_prefix, snapshot_key, snapshot_prefix, snapshot_timestamp_key,
     },
     latest_snapshot, list_all_snapshots, list_snapshots, list_snapshots_older_than,
-    macro_store::{list_macro_rows, list_macro_rows_for_snapshot_cache},
+    macro_store::list_macro_rows,
     runtime_catalog_snapshot::snapshot_watermarks,
-    runtime_read_context::CatalogInlineDeletionReadContext,
-    schema_store::{list_schema_rows, list_schema_rows_for_snapshot_cache, load_schema_at},
+    schema_store::{list_schema_rows, load_schema_at},
     schema_version_state::{load_schema_version_at, load_schema_versions_at},
-    snapshot_operations::{
-        SnapshotOperationKind, snapshot_operation_table_ids_at, snapshot_operations_by_order,
-    },
-    table_store::{list_table_rows, list_table_rows_with_snapshot_cache},
-    view_store::{list_view_rows, list_view_rows_for_snapshot_cache},
-};
-#[cfg(all(not(test), feature = "runtime-metrics"))]
-use crate::{
-    runtime_metrics::{RuntimeMetricStatus, record_runtime_request_elapsed},
-    runtime_protocol::RuntimeCatalogBackend,
+    snapshot_changes::load_long_changes,
+    snapshot_operations::{SnapshotOperationKind, snapshot_operation_table_ids_at},
+    table_store::list_table_rows,
+    view_store::list_view_rows,
 };
 
 const EMPTY_SNAPSHOT_STRING_FIELD: &str = "\\0";
@@ -60,25 +48,10 @@ pub(crate) fn snapshot_schema_versions_by_order(
     let Some(latest) = latest_snapshot(kv, catalog)? else {
         return Ok(SharedOrderMap::new(BTreeMap::new()));
     };
-    let key = SnapshotSchemaVersionsCacheKey {
-        catalog_version: CatalogVersionCacheKey {
-            namespace: kv.catalog_cache_namespace(),
-            catalog,
-            latest_order: latest.order,
-        },
-        scope,
-    };
-    let should_cache =
-        scope == SchemaVersionSnapshotScope::All || crate::store::runtime_read_context_enabled();
-    if should_cache && let Some(versions) = snapshot_schema_versions_cache().get(key) {
-        return Ok(versions);
-    }
     let orders = scope.fetch_orders(kv, catalog, latest.order.kind())?;
-    let versions = SharedOrderMap::new(load_schema_versions_at(kv, catalog, &orders)?);
-    if should_cache {
-        snapshot_schema_versions_cache().insert(key, versions.clone());
-    }
-    Ok(versions)
+    Ok(SharedOrderMap::new(load_schema_versions_at(
+        kv, catalog, &orders,
+    )?))
 }
 
 impl SchemaVersionSnapshotScope {
@@ -109,39 +82,6 @@ impl SchemaVersionSnapshotScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SnapshotSchemaVersionsCacheKey {
-    catalog_version: CatalogVersionCacheKey,
-    scope: SchemaVersionSnapshotScope,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CatalogVersionCacheKey {
-    namespace: crate::CatalogCacheNamespace,
-    catalog: CatalogId,
-    latest_order: CatalogOrderId,
-}
-
-static SNAPSHOT_SCHEMA_VERSIONS_CACHE: OnceLock<
-    BoundedCache<SnapshotSchemaVersionsCacheKey, SharedOrderMap>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-static INLINE_ROW_CHANGE_INDEX_CACHE: OnceLock<
-    BoundedCache<CatalogVersionCacheKey, InlineRowChangeIndex>,
-> = OnceLock::new();
-
-fn snapshot_schema_versions_cache()
--> &'static BoundedCache<SnapshotSchemaVersionsCacheKey, SharedOrderMap> {
-    static_bounded_cache(&SNAPSHOT_SCHEMA_VERSIONS_CACHE, 1024)
-}
-
-#[cfg(not(test))]
-fn inline_row_change_index_cache()
--> &'static BoundedCache<CatalogVersionCacheKey, InlineRowChangeIndex> {
-    static_bounded_cache(&INLINE_ROW_CHANGE_INDEX_CACHE, 1024)
-}
-
 #[derive(Clone)]
 pub(crate) struct SharedOrderMap {
     inner: Arc<BTreeMap<CatalogOrderId, u64>>,
@@ -163,76 +103,6 @@ impl SharedOrderMap {
     }
 }
 
-fn catalog_schema_change_orders(
-    schemas: &[SchemaRow],
-    tables: &[TableRow],
-    views: &[ViewRow],
-    macros: &[MacroRow],
-) -> BTreeSet<CatalogOrderId> {
-    let mut change_orders = BTreeSet::new();
-    for schema in schemas {
-        push_all_validity_orders(
-            &mut change_orders,
-            schema.validity.begin_order,
-            schema.validity.end_order,
-        );
-    }
-    for view in views {
-        push_all_validity_orders(
-            &mut change_orders,
-            view.validity.begin_order,
-            view.validity.end_order,
-        );
-    }
-    for macro_row in macros {
-        push_all_validity_orders(
-            &mut change_orders,
-            macro_row.validity.begin_order,
-            macro_row.validity.end_order,
-        );
-    }
-
-    let begun_tables = tables
-        .iter()
-        .map(|table| ((table.validity.begin_order, table.table_id), table))
-        .collect::<BTreeMap<_, _>>();
-    let ended_tables = tables
-        .iter()
-        .filter_map(|table| {
-            table
-                .validity
-                .end_order
-                .map(|order| ((order, table.table_id), table))
-        })
-        .collect::<BTreeMap<_, _>>();
-    for table in tables {
-        let begin_key = (table.validity.begin_order, table.table_id);
-        if ended_tables
-            .get(&begin_key)
-            .is_none_or(|previous| !previous.same_user_visible_schema_as(table))
-        {
-            change_orders.insert(table.validity.begin_order);
-        }
-        if let Some(end_order) = table.validity.end_order
-            && !begun_tables.contains_key(&(end_order, table.table_id))
-        {
-            change_orders.insert(end_order);
-        }
-    }
-    change_orders
-}
-
-fn push_all_validity_orders(
-    orders: &mut BTreeSet<CatalogOrderId>,
-    begin_order: CatalogOrderId,
-    end_order: Option<CatalogOrderId>,
-) {
-    orders.insert(begin_order);
-    if let Some(end_order) = end_order {
-        orders.insert(end_order);
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct ListSnapshotsPayload {
     pub(crate) older_than_micros: Option<i64>,
@@ -245,37 +115,29 @@ pub(crate) fn list_snapshots_payload(
     catalog: CatalogId,
     payload: ListSnapshotsPayload,
 ) -> CatalogResult<Vec<u8>> {
-    let selected = selected_snapshots(kv, catalog, payload)?;
-    let (snapshots, context) =
-        coalesced_public_snapshot_groups_with_context(kv, catalog, selected)?;
-    let public_schema_versions = public_schema_versions_for_groups(&snapshots, &context);
-    let metadata_changes = SnapshotMetadataChangeIndex::new(
-        &context.schemas,
-        &context.tables,
-        &context.views,
-        &context.macros,
-    );
-    let watermarks = snapshots
-        .last()
-        .map(|snapshot| snapshot_watermarks(kv, catalog, snapshot.last_order()))
-        .transpose()?;
-    let renderer = SnapshotListRenderer {
+    let snapshots = selected_snapshots(kv, catalog, payload)?;
+    let schema_versions = load_schema_versions_at(
         kv,
         catalog,
-        metadata_changes,
-        watermarks,
-        context: &context,
-    };
+        &snapshots.iter().map(|snapshot| snapshot.order).collect(),
+    )?;
+    let changes = SnapshotChanges::load(kv, catalog, &snapshots)?;
+    let next_file_id = snapshots
+        .last()
+        .map(|snapshot| snapshot_watermarks(kv, catalog, snapshot.order))
+        .transpose()?
+        .map_or(0, |watermarks| watermarks.next_file_id);
     let mut out = format!("snapshot_count={}\n", snapshots.len());
-    for public_sequence in 0..snapshots.len() {
-        let snapshot_id = snapshots[public_sequence].representative.sequence.0;
+    for snapshot in &snapshots {
+        let schema_version = schema_versions.get(&snapshot.order).copied().unwrap_or(0);
+        let changes_made = changes.text(kv, catalog, snapshot)?;
         push_snapshot(
             &mut out,
-            &renderer,
-            snapshot_id,
-            &snapshots[public_sequence],
-            public_schema_versions[public_sequence],
-        )?;
+            snapshot,
+            schema_version,
+            next_file_id,
+            &changes_made,
+        );
     }
     Ok(out.into_bytes())
 }
@@ -285,12 +147,11 @@ pub(crate) fn snapshot_changes_after_payload(
     catalog: CatalogId,
     base_public_snapshot_id: DuckLakeSnapshotId,
 ) -> CatalogResult<Vec<u8>> {
+    let snapshots = snapshots_after(kv, catalog, base_public_snapshot_id)?;
+    let source = SnapshotChanges::load(kv, catalog, &snapshots)?;
     let mut changes = Vec::new();
-    for snapshot in list_snapshots(kv, catalog)?
-        .into_iter()
-        .filter(|snapshot| snapshot.sequence.0 > base_public_snapshot_id.0)
-    {
-        let changes_made = snapshot_changes_made(kv, catalog, snapshot.order)?;
+    for snapshot in &snapshots {
+        let changes_made = source.text(kv, catalog, snapshot)?;
         if !changes_made.is_empty() {
             changes.push(changes_made);
         }
@@ -298,6 +159,26 @@ pub(crate) fn snapshot_changes_after_payload(
     Ok(format!("changes_made={}\n", changes.join(",")).into_bytes())
 }
 
+/// The commits after a snapshot, also those whose snapshot expired since.
+fn snapshots_after(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    base: DuckLakeSnapshotId,
+) -> CatalogResult<Vec<SnapshotRow>> {
+    let base = crate::snapshot_by_raw_sequence(kv, catalog, RawSnapshotSequence(base.0))?
+        .ok_or(crate::CatalogError::NotFound("base snapshot"))?;
+    kv.scan_range(
+        &prefix_end(&snapshot_key(catalog, base.order)),
+        &prefix_end(&snapshot_prefix(catalog)),
+        RangeDirection::Forward,
+        usize::MAX,
+    )?
+    .iter()
+    .map(|item| crate::store::decode_snapshot_item(catalog, &item.key, &item.value))
+    .collect()
+}
+
+/// The snapshot with this id, unless it has expired.
 pub fn snapshot_by_public_sequence(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -308,350 +189,20 @@ pub fn snapshot_by_public_sequence(
     {
         return Ok(Some(latest));
     }
-    #[cfg(test)]
-    {
-        snapshot_by_public_sequence_uncached(kv, catalog, snapshot_id)
-    }
-    #[cfg(not(test))]
-    {
-        let context = SnapshotReadContext::for_public_snapshot(kv, catalog, snapshot_id)?;
-        Ok(context.public_snapshot(snapshot_id))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct SnapshotReadContext {
-    #[cfg_attr(test, allow(dead_code))]
-    latest: Option<SnapshotRow>,
-    #[cfg_attr(test, allow(dead_code))]
-    by_order: Arc<BTreeMap<CatalogOrderId, SnapshotRow>>,
-    by_public_sequence: Arc<BTreeMap<DuckLakeSnapshotId, SnapshotRow>>,
-    public_span_by_sequence: Arc<BTreeMap<DuckLakeSnapshotId, (CatalogOrderId, CatalogOrderId)>>,
-    by_ducklake_sequence: Arc<BTreeMap<DuckLakeSnapshotId, SnapshotRow>>,
-    ducklake_span_by_sequence: Arc<BTreeMap<DuckLakeSnapshotId, (CatalogOrderId, CatalogOrderId)>>,
-    #[allow(dead_code)]
-    sequences_by_order: SharedOrderMap,
-    schemas: Arc<Vec<SchemaRow>>,
-    tables: Arc<Vec<TableRow>>,
-    views: Arc<Vec<ViewRow>>,
-    macros: Arc<Vec<MacroRow>>,
-}
-
-impl SnapshotReadContext {
-    pub(crate) fn for_current_catalog(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-    ) -> CatalogResult<Self> {
-        #[cfg(test)]
-        {
-            Self::load(kv, catalog)
-        }
-        #[cfg(not(test))]
-        {
-            let latest = latest_snapshot(kv, catalog)?.map(|snapshot| snapshot.order);
-            let key = (kv.catalog_cache_namespace(), catalog);
-            let cache = snapshot_read_context_cache();
-            if let Some(context) = cache.get(key)
-                && context.latest_order_is(latest)
-            {
-                return Ok(context);
-            }
-            let context = Self::load(kv, catalog)?;
-            cache.insert(key, context.clone());
-            Ok(context)
-        }
-    }
-
-    pub(crate) fn for_public_snapshot(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        snapshot_id: DuckLakeSnapshotId,
-    ) -> CatalogResult<Self> {
-        #[cfg(test)]
-        {
-            let _ = snapshot_id;
-            Self::load(kv, catalog)
-        }
-        #[cfg(not(test))]
-        {
-            let key = (kv.catalog_cache_namespace(), catalog);
-            let cache = snapshot_read_context_cache();
-            if let Some(context) = cache.get(key)
-                && context.public_snapshot(snapshot_id).is_some()
-            {
-                return Ok(context);
-            }
-            let context = Self::load(kv, catalog)?;
-            cache.insert(key, context.clone());
-            Ok(context)
-        }
-    }
-
-    pub(crate) fn for_ducklake_snapshot(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        snapshot_id: DuckLakeSnapshotId,
-    ) -> CatalogResult<Self> {
-        #[cfg(test)]
-        {
-            let _ = snapshot_id;
-            Self::load(kv, catalog)
-        }
-        #[cfg(not(test))]
-        {
-            let key = (kv.catalog_cache_namespace(), catalog);
-            let cache = snapshot_read_context_cache();
-            if let Some(context) = cache.get(key)
-                && context.ducklake_snapshot(snapshot_id).is_some()
-            {
-                return Ok(context);
-            }
-            let context = Self::load(kv, catalog)?;
-            cache.insert(key, context.clone());
-            Ok(context)
-        }
-    }
-
-    pub(crate) fn public_snapshot(&self, snapshot_id: DuckLakeSnapshotId) -> Option<SnapshotRow> {
-        self.by_public_sequence.get(&snapshot_id).cloned()
-    }
-
-    pub(crate) fn latest_public_snapshot_id(&self) -> Option<DuckLakeSnapshotId> {
-        self.by_public_sequence.keys().next_back().copied()
-    }
-
-    pub(crate) fn ducklake_snapshot(&self, snapshot_id: DuckLakeSnapshotId) -> Option<SnapshotRow> {
-        self.by_ducklake_sequence.get(&snapshot_id).cloned()
-    }
-
-    pub(crate) fn public_snapshot_order_span(
-        &self,
-        snapshot_id: DuckLakeSnapshotId,
-    ) -> Option<(CatalogOrderId, CatalogOrderId)> {
-        self.public_span_by_sequence.get(&snapshot_id).copied()
-    }
-
-    pub(crate) fn ducklake_snapshot_order_span(
-        &self,
-        snapshot_id: DuckLakeSnapshotId,
-    ) -> Option<(CatalogOrderId, CatalogOrderId)> {
-        self.ducklake_span_by_sequence.get(&snapshot_id).copied()
-    }
-
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn snapshot_at_timestamp(
-        &self,
-        timestamp_micros: i64,
-        bound: crate::SnapshotTimestampBound,
-    ) -> Option<SnapshotRow> {
-        let mut snapshots = self.by_order.values().cloned().collect::<Vec<_>>();
-        snapshots.sort_by_key(|snapshot| (snapshot.created_at_micros, snapshot.order));
-        match bound {
-            crate::SnapshotTimestampBound::Lower => snapshots
-                .into_iter()
-                .find(|snapshot| snapshot.created_at_micros >= timestamp_micros),
-            crate::SnapshotTimestampBound::Upper => snapshots
-                .into_iter()
-                .take_while(|snapshot| snapshot.created_at_micros <= timestamp_micros)
-                .last(),
-        }
-    }
-
-    #[cfg(not(test))]
-    fn latest_order_is(&self, latest: Option<CatalogOrderId>) -> bool {
-        self.latest.as_ref().map(|snapshot| snapshot.order) == latest
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn sequences_by_order(&self) -> SharedOrderMap {
-        self.sequences_by_order.clone()
-    }
-
-    pub(crate) fn schemas(&self) -> &[SchemaRow] {
-        self.schemas.as_slice()
-    }
-
-    pub(crate) fn tables(&self) -> &[TableRow] {
-        self.tables.as_slice()
-    }
-
-    pub(crate) fn views(&self) -> &[ViewRow] {
-        self.views.as_slice()
-    }
-
-    pub(crate) fn macros(&self) -> &[MacroRow] {
-        self.macros.as_slice()
-    }
-
-    fn load(kv: &impl OrderedCatalogKv, catalog: CatalogId) -> CatalogResult<Self> {
-        let snapshots = list_snapshots(kv, catalog)?;
-        let (groups, coalesce_context) =
-            coalesced_public_snapshot_groups_with_context(kv, catalog, snapshots.clone())?;
-        Ok(Self::from_snapshots(snapshots, groups, coalesce_context))
-    }
-
-    fn from_snapshots(
-        snapshots: Vec<SnapshotRow>,
-        groups: Vec<PublicSnapshot>,
-        coalesce_context: PublicSnapshotCoalesceContext,
-    ) -> Self {
-        let latest = snapshots
-            .iter()
-            .max_by_key(|snapshot| snapshot.order)
-            .cloned();
-        let mut by_order = BTreeMap::new();
-        let mut by_ducklake_sequence = BTreeMap::new();
-        let mut ducklake_span_by_sequence = BTreeMap::new();
-        for snapshot in snapshots {
-            by_order.insert(snapshot.order, snapshot.clone());
-            ducklake_span_by_sequence
-                .entry(DuckLakeSnapshotId(snapshot.sequence.0))
-                .and_modify(|span: &mut (CatalogOrderId, CatalogOrderId)| {
-                    span.0 = span.0.min(snapshot.order);
-                    span.1 = span.1.max(snapshot.order);
-                })
-                .or_insert((snapshot.order, snapshot.order));
-            by_ducklake_sequence
-                .entry(DuckLakeSnapshotId(snapshot.sequence.0))
-                .and_modify(|existing: &mut SnapshotRow| {
-                    if snapshot.order > existing.order {
-                        *existing = snapshot.clone();
-                    }
-                })
-                .or_insert(snapshot);
-        }
-        let mut by_public_sequence = BTreeMap::new();
-        let mut public_span_by_sequence = BTreeMap::new();
-        let mut sequences_by_order = BTreeMap::new();
-        for group in groups {
-            let sequence = group.representative.sequence.0;
-            public_span_by_sequence.insert(
-                DuckLakeSnapshotId(sequence),
-                (group.first_order(), group.last_order()),
-            );
-            for order in &group.orders {
-                sequences_by_order.insert(*order, sequence);
-            }
-            if let Some(snapshot) = by_order.get(&group.last_order()) {
-                by_public_sequence.insert(DuckLakeSnapshotId(sequence), snapshot.clone());
-            }
-        }
-        Self {
-            latest,
-            by_order: Arc::new(by_order),
-            by_public_sequence: Arc::new(by_public_sequence),
-            public_span_by_sequence: Arc::new(public_span_by_sequence),
-            by_ducklake_sequence: Arc::new(by_ducklake_sequence),
-            ducklake_span_by_sequence: Arc::new(ducklake_span_by_sequence),
-            sequences_by_order: SharedOrderMap::new(sequences_by_order),
-            schemas: coalesce_context.schemas,
-            tables: coalesce_context.tables,
-            views: coalesce_context.views,
-            macros: coalesce_context.macros,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shares_loaded_facts_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.by_order, &other.by_order)
-            && Arc::ptr_eq(&self.by_public_sequence, &other.by_public_sequence)
-            && Arc::ptr_eq(
-                &self.public_span_by_sequence,
-                &other.public_span_by_sequence,
-            )
-            && Arc::ptr_eq(&self.by_ducklake_sequence, &other.by_ducklake_sequence)
-            && Arc::ptr_eq(
-                &self.ducklake_span_by_sequence,
-                &other.ducklake_span_by_sequence,
-            )
-            && Arc::ptr_eq(&self.schemas, &other.schemas)
-            && Arc::ptr_eq(&self.tables, &other.tables)
-            && Arc::ptr_eq(&self.views, &other.views)
-            && Arc::ptr_eq(&self.macros, &other.macros)
-    }
-}
-
-#[cfg(not(test))]
-static SNAPSHOT_READ_CONTEXT_CACHE: OnceLock<
-    BoundedCache<(crate::CatalogCacheNamespace, CatalogId), SnapshotReadContext>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-fn snapshot_read_context_cache()
--> &'static BoundedCache<(crate::CatalogCacheNamespace, CatalogId), SnapshotReadContext> {
-    static_bounded_cache(&SNAPSHOT_READ_CONTEXT_CACHE, 64)
-}
-
-#[cfg(not(test))]
-pub(crate) fn invalidate_runtime_snapshot_context(catalog: CatalogId) {
-    if let Some(cache) = SNAPSHOT_READ_CONTEXT_CACHE.get() {
-        cache.retain(|(_, cached_catalog), _| *cached_catalog != catalog);
-    }
-    if let Some(cache) = SNAPSHOT_SCHEMA_VERSIONS_CACHE.get() {
-        cache.retain(|key, _| key.catalog_version.catalog != catalog);
-    }
-    if let Some(cache) = INLINE_ROW_CHANGE_INDEX_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog);
-    }
-}
-
-pub(crate) fn end_snapshot_schema_read_context(
-    namespace: crate::CatalogCacheNamespace,
-    catalog: CatalogId,
-    read_context_id: u64,
-) {
-    if let Some(cache) = SNAPSHOT_SCHEMA_VERSIONS_CACHE.get() {
-        let namespace = namespace.with_read_context(Some(read_context_id));
-        cache.retain(|key, _| {
-            key.scope != SchemaVersionSnapshotScope::Active
-                || key.catalog_version.catalog != catalog
-                || key.catalog_version.namespace != namespace
-        });
-    }
-}
-
-#[cfg(test)]
-fn snapshot_by_public_sequence_uncached(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Option<SnapshotRow>> {
-    let snapshots = list_snapshots(kv, catalog)?;
-    let (groups, _) =
-        coalesced_public_snapshot_groups_with_context(kv, catalog, snapshots.clone())?;
-    let Some(group) = groups
-        .into_iter()
-        .rev()
-        .find(|group| group.representative.sequence.0 == snapshot_id.0)
-    else {
+    let sequence = RawSnapshotSequence(snapshot_id.0);
+    let Some(snapshot) = crate::snapshot_by_raw_sequence(kv, catalog, sequence)? else {
         return Ok(None);
     };
-    let order = group.last_order();
-    Ok(snapshots
-        .into_iter()
-        .find(|snapshot| snapshot.order == order))
-}
-
-pub fn snapshot_by_ducklake_sequence(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Option<SnapshotRow>> {
-    if let Some(latest) = latest_snapshot(kv, catalog)?
-        && latest.sequence.0 == snapshot_id.0
-    {
-        return Ok(Some(latest));
-    }
-    if let Some(snapshot) =
-        crate::snapshot_by_raw_sequence(kv, catalog, RawSnapshotSequence(snapshot_id.0))?
-    {
-        return Ok(Some(snapshot));
-    }
-    let context = SnapshotReadContext::for_ducklake_snapshot(kv, catalog, snapshot_id)?;
-    if let Some(snapshot) = context.ducklake_snapshot(snapshot_id) {
-        return Ok(Some(snapshot));
-    }
-    Ok(None)
+    // commits still resolve an expired snapshot, but nothing can read it any
+    // more
+    let is_listed = kv
+        .get(&snapshot_timestamp_key(
+            catalog,
+            snapshot.created_at_micros,
+            snapshot.order,
+        ))?
+        .is_some();
+    Ok(is_listed.then_some(snapshot))
 }
 
 pub fn next_public_snapshot_sequence(
@@ -662,130 +213,6 @@ pub fn next_public_snapshot_sequence(
         latest_snapshot(kv, catalog)?.map_or(DuckLakeSnapshotId(0), |snapshot| {
             DuckLakeSnapshotId(snapshot.sequence.next().0)
         }),
-    )
-}
-
-pub fn public_snapshot_sequence_for_order(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    order: CatalogOrderId,
-) -> CatalogResult<Option<DuckLakeSnapshotId>> {
-    Ok(
-        public_snapshot_sequences_by_order_containing(kv, catalog, order)?
-            .get(&order)
-            .copied()
-            .map(DuckLakeSnapshotId),
-    )
-}
-
-pub(crate) fn public_snapshot_sequences_by_order_shared(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-) -> CatalogResult<SharedOrderMap> {
-    #[cfg(test)]
-    {
-        public_snapshot_sequences_by_order_uncached(kv, catalog).map(SharedOrderMap::new)
-    }
-    #[cfg(not(test))]
-    {
-        let latest = latest_snapshot(kv, catalog)?.map(|snapshot| snapshot.order);
-        let key = (kv.catalog_cache_namespace(), catalog);
-        let cache = snapshot_read_context_cache();
-        if let Some(context) = cache.get(key)
-            && context.latest_order_is(latest)
-        {
-            record_public_snapshot_sequences_cache("Hit", RuntimeMetricStage::zero());
-            return Ok(context.sequences_by_order());
-        }
-        let started = RuntimeMetricStage::start();
-        let context = SnapshotReadContext::load(kv, catalog)?;
-        let sequences = context.sequences_by_order();
-        record_public_snapshot_sequences_cache("Load", started);
-        cache.insert(key, context);
-        Ok(sequences)
-    }
-}
-
-pub(crate) fn public_snapshot_sequences_by_order_containing(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    required_order: CatalogOrderId,
-) -> CatalogResult<SharedOrderMap> {
-    #[cfg(test)]
-    {
-        let _ = required_order;
-        public_snapshot_sequences_by_order_uncached(kv, catalog).map(SharedOrderMap::new)
-    }
-    #[cfg(not(test))]
-    {
-        let key = (kv.catalog_cache_namespace(), catalog);
-        let cache = snapshot_read_context_cache();
-        if let Some(context) = cache.get(key)
-            && context.sequences_by_order().get(&required_order).is_some()
-        {
-            record_public_snapshot_sequences_cache("Hit", RuntimeMetricStage::zero());
-            return Ok(context.sequences_by_order());
-        }
-        let started = RuntimeMetricStage::start();
-        let context = SnapshotReadContext::load(kv, catalog)?;
-        let sequences = context.sequences_by_order();
-        record_public_snapshot_sequences_cache("Load", started);
-        cache.insert(key, context);
-        Ok(sequences)
-    }
-}
-
-#[cfg(all(not(test), feature = "runtime-metrics"))]
-#[allow(dead_code)]
-fn record_public_snapshot_sequences_cache(stage: &str, started: RuntimeMetricStage) {
-    record_runtime_request_elapsed(
-        RuntimeCatalogBackend::FoundationDb,
-        &format!("PublicSnapshotSequencesCache{stage}"),
-        RuntimeMetricStatus::Ok,
-        started.elapsed_micros(),
-    );
-}
-
-#[cfg(all(not(test), not(feature = "runtime-metrics")))]
-#[inline]
-fn record_public_snapshot_sequences_cache(_stage: &str, _started: RuntimeMetricStage) {}
-
-#[cfg(test)]
-fn public_snapshot_sequences_by_order_uncached(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-) -> CatalogResult<std::collections::BTreeMap<CatalogOrderId, u64>> {
-    let (groups, _) =
-        coalesced_public_snapshot_groups_with_context(kv, catalog, list_snapshots(kv, catalog)?)?;
-    let mut sequences = std::collections::BTreeMap::new();
-    for group in groups {
-        let sequence = group.representative.sequence.0;
-        for order in group.orders {
-            sequences.insert(order, sequence);
-        }
-    }
-    Ok(sequences)
-}
-
-pub(crate) fn public_snapshot_order_span(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Option<(CatalogOrderId, CatalogOrderId)>> {
-    Ok(
-        SnapshotReadContext::for_public_snapshot(kv, catalog, snapshot_id)?
-            .public_snapshot_order_span(snapshot_id),
-    )
-}
-
-pub(crate) fn ducklake_snapshot_order_span(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Option<(CatalogOrderId, CatalogOrderId)>> {
-    Ok(
-        SnapshotReadContext::for_ducklake_snapshot(kv, catalog, snapshot_id)?
-            .ducklake_snapshot_order_span(snapshot_id),
     )
 }
 
@@ -814,59 +241,110 @@ fn selected_snapshots(
     Ok(snapshots)
 }
 
-struct SnapshotListRenderer<'a, K> {
-    kv: &'a K,
-    catalog: CatalogId,
-    metadata_changes: SnapshotMetadataChangeIndex<'a>,
-    watermarks: Option<crate::runtime_catalog_snapshot::SnapshotWatermarks>,
-    context: &'a PublicSnapshotCoalesceContext,
+/// Finds the changes of listed snapshots. Only a commit through the Rust API
+/// needs the catalog history, from which its changes are derived.
+struct SnapshotChanges {
+    history: Option<SnapshotHistory>,
 }
 
-fn push_snapshot<K: OrderedCatalogKv>(
+struct SnapshotHistory {
+    schemas: Vec<SchemaRow>,
+    tables: Vec<TableRow>,
+    views: Vec<ViewRow>,
+    macros: Vec<MacroRow>,
+}
+
+impl SnapshotChanges {
+    fn load<'a>(
+        kv: &impl OrderedCatalogKv,
+        catalog: CatalogId,
+        snapshots: impl IntoIterator<Item = &'a SnapshotRow>,
+    ) -> CatalogResult<Self> {
+        let is_derived = snapshots
+            .into_iter()
+            .any(|snapshot| snapshot.changes_made.is_none() && !snapshot.changes_stored_apart);
+        Ok(Self {
+            history: is_derived
+                .then(|| SnapshotHistory::load(kv, catalog))
+                .transpose()?,
+        })
+    }
+
+    fn text(
+        &self,
+        kv: &impl OrderedCatalogKv,
+        catalog: CatalogId,
+        snapshot: &SnapshotRow,
+    ) -> CatalogResult<String> {
+        if let Some(changes_made) = &snapshot.changes_made {
+            return Ok(changes_made.clone());
+        }
+        if snapshot.changes_stored_apart {
+            return load_long_changes(kv, catalog, snapshot.order);
+        }
+        let Some(history) = &self.history else {
+            return Err(crate::CatalogError::Decode(format!(
+                "snapshot {} has no recorded changes",
+                snapshot.sequence
+            )));
+        };
+        let changes_made = history.changes_at(kv, catalog, snapshot.order)?;
+        if changes_made.is_empty() && snapshot.sequence == RawSnapshotSequence::initial() {
+            return Ok("created_schema:\"main\"".to_owned());
+        }
+        Ok(changes_made)
+    }
+}
+
+impl SnapshotHistory {
+    fn load(kv: &impl OrderedCatalogKv, catalog: CatalogId) -> CatalogResult<Self> {
+        Ok(Self {
+            schemas: list_schema_rows(kv, catalog)?,
+            tables: list_table_rows(kv, catalog)?,
+            views: list_view_rows(kv, catalog)?,
+            macros: list_macro_rows(kv, catalog)?,
+        })
+    }
+
+    fn changes_at(
+        &self,
+        kv: &impl OrderedCatalogKv,
+        catalog: CatalogId,
+        order: CatalogOrderId,
+    ) -> CatalogResult<String> {
+        let metadata = SnapshotMetadataChangeIndex::new(
+            &self.schemas,
+            &self.tables,
+            &self.views,
+            &self.macros,
+        );
+        let facts = SnapshotChangeFacts::load(kv, catalog, order)?;
+        snapshot_changes_made_from_facts(kv, catalog, order, &metadata, facts)
+    }
+}
+
+fn push_snapshot(
     out: &mut String,
-    renderer: &SnapshotListRenderer<'_, K>,
-    public_sequence: u64,
-    snapshot: &PublicSnapshot,
+    snapshot: &SnapshotRow,
     schema_version: u64,
-) -> CatalogResult<()> {
-    let watermarks = renderer.watermarks.ok_or_else(|| {
-        crate::CatalogError::Decode(
-            "public snapshot list is missing allocator watermarks".to_owned(),
-        )
-    })?;
-    let changes_made = public_snapshot_changes_made(
-        renderer.kv,
-        renderer.catalog,
-        snapshot,
-        &renderer.metadata_changes,
-        renderer.context,
-    )?;
-    let changes_made = if changes_made.is_empty()
-        && snapshot.representative.sequence == crate::RawSnapshotSequence::initial()
-    {
-        "created_schema:\"main\"".to_owned()
-    } else {
-        changes_made
-    };
+    next_file_id: u64,
+    changes_made: &str,
+) {
     out.push_str(&format!(
-        "snapshot\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-        public_sequence,
-        snapshot.representative.created_at_micros,
-        schema_version,
-        watermarks.next_file_id,
-        changes_made,
-        snapshot_author_field(&snapshot.representative),
-        snapshot_optional_field(snapshot.representative.commit_message.as_deref())
+        "snapshot\t{}\t{}\t{schema_version}\t{next_file_id}\t{changes_made}\t{}\t{}",
+        snapshot.sequence.0,
+        snapshot.created_at_micros,
+        snapshot_author_field(snapshot),
+        snapshot_optional_field(snapshot.commit_message.as_deref())
     ));
-    if let Some(commit_extra_info) = snapshot.representative.commit_extra_info.as_deref() {
+    if let Some(commit_extra_info) = snapshot.commit_extra_info.as_deref() {
         out.push('\t');
         out.push_str(snapshot_string_field(commit_extra_info));
     }
     out.push('\n');
-    Ok(())
 }
 
-fn snapshot_author_field(snapshot: &SnapshotRow) -> &str {
+pub(crate) fn snapshot_author_field(snapshot: &SnapshotRow) -> &str {
     if snapshot.created_by == "aux-ducklake" {
         ""
     } else {
@@ -884,528 +362,6 @@ fn snapshot_string_field(value: &str) -> &str {
     } else {
         value
     }
-}
-
-fn public_schema_versions_for_groups(
-    snapshots: &[PublicSnapshot],
-    context: &PublicSnapshotCoalesceContext,
-) -> Vec<u64> {
-    let change_orders = catalog_schema_change_orders(
-        &context.schemas,
-        &context.tables,
-        &context.views,
-        &context.macros,
-    );
-    let mut schema_version = 0;
-    let mut change_orders = change_orders.into_iter().peekable();
-    snapshots
-        .iter()
-        .map(|snapshot| {
-            let group_orders = group_order_set(snapshot);
-            let mut group_changed_schema = false;
-            while change_orders
-                .peek()
-                .is_some_and(|change_order| *change_order <= snapshot.last_order())
-            {
-                let change_order = change_orders.next().unwrap();
-                if group_orders.contains(&change_order) {
-                    group_changed_schema = true;
-                } else {
-                    schema_version += 1;
-                }
-            }
-            if group_changed_schema {
-                schema_version += 1;
-            }
-            schema_version
-        })
-        .collect()
-}
-
-#[derive(Clone)]
-struct PublicSnapshot {
-    representative: SnapshotRow,
-    orders: Vec<CatalogOrderId>,
-}
-
-impl PublicSnapshot {
-    fn first_order(&self) -> CatalogOrderId {
-        *self.orders.first().unwrap_or(&self.representative.order)
-    }
-
-    fn last_order(&self) -> CatalogOrderId {
-        *self.orders.last().unwrap_or(&self.representative.order)
-    }
-}
-
-fn public_snapshot_groups(snapshots: impl IntoIterator<Item = SnapshotRow>) -> Vec<PublicSnapshot> {
-    snapshots
-        .into_iter()
-        .map(|snapshot| PublicSnapshot {
-            orders: vec![snapshot.order],
-            representative: snapshot,
-        })
-        .collect()
-}
-
-fn coalesced_public_snapshot_groups_with_context(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshots: impl IntoIterator<Item = SnapshotRow>,
-) -> CatalogResult<(Vec<PublicSnapshot>, PublicSnapshotCoalesceContext)> {
-    let groups = public_snapshot_groups(snapshots);
-    let context = PublicSnapshotCoalesceContext::load(kv, catalog, &groups)?;
-    let mut coalesced = Vec::<PublicSnapshot>::with_capacity(groups.len());
-    for current in groups {
-        if let Some(previous) = coalesced.last_mut()
-            && should_merge_public_snapshot_groups(&context, previous, &current)?
-        {
-            previous.orders.extend(current.orders);
-        } else {
-            coalesced.push(current);
-        }
-    }
-    Ok((coalesced, context))
-}
-
-struct PublicSnapshotCoalesceContext {
-    schemas: Arc<Vec<SchemaRow>>,
-    tables: Arc<Vec<TableRow>>,
-    views: Arc<Vec<ViewRow>>,
-    macros: Arc<Vec<MacroRow>>,
-    data_changes: BTreeMap<CatalogOrderId, Vec<SnapshotDataFileChange>>,
-    inline_rows: InlineRowChangeIndex,
-    inline_file_deletions: BTreeMap<CatalogOrderId, BTreeSet<crate::TableId>>,
-    delete_file_changes: BTreeMap<CatalogOrderId, BTreeSet<crate::TableId>>,
-    operations: BTreeMap<(CatalogOrderId, SnapshotOperationKind), BTreeSet<crate::TableId>>,
-}
-
-impl PublicSnapshotCoalesceContext {
-    fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        groups: &[PublicSnapshot],
-    ) -> CatalogResult<Self> {
-        let order_kind = groups
-            .first()
-            .map(|group| group.representative.order.kind())
-            .unwrap_or(CatalogOrderKind::UuidV7);
-        let latest_order = groups
-            .last()
-            .map(PublicSnapshot::last_order)
-            .unwrap_or_else(|| CatalogOrderId::from_bytes(order_kind, [0; CatalogOrderId::LEN]));
-        let facts = PublicSnapshotCoalesceFacts::for_catalog(kv, catalog, latest_order)?;
-        Ok(Self {
-            schemas: facts.schemas,
-            tables: facts.tables,
-            views: facts.views,
-            macros: facts.macros,
-            data_changes: data_file_changes_by_order(kv, catalog, order_kind)?,
-            inline_rows: InlineRowChangeIndex::load(kv, catalog, order_kind)?,
-            inline_file_deletions: inline_file_deletions_by_order(kv, catalog)?,
-            delete_file_changes: delete_file_changes_by_order(kv, catalog, order_kind)?,
-            operations: snapshot_operations_by_order(kv, catalog, order_kind)?,
-        })
-    }
-
-    fn group_has_data_changes(&self, group: &PublicSnapshot) -> bool {
-        group.orders.iter().any(|order| {
-            self.data_changes
-                .get(order)
-                .is_some_and(|changes| !changes.is_empty())
-                || self.inline_rows.has_any(*order)
-                || self
-                    .inline_file_deletions
-                    .get(order)
-                    .is_some_and(|tables| !tables.is_empty())
-                || self
-                    .delete_file_changes
-                    .get(order)
-                    .is_some_and(|tables| !tables.is_empty())
-        })
-    }
-
-    fn group_has_metadata_changes(&self, group: &PublicSnapshot) -> bool {
-        let orders = group_order_set(group);
-        self.schemas.iter().any(|schema| {
-            row_touches_orders(
-                schema.validity.begin_order,
-                schema.validity.end_order,
-                &orders,
-            )
-        }) || self.tables.iter().any(|table| {
-            row_touches_orders(
-                table.validity.begin_order,
-                table.validity.end_order,
-                &orders,
-            )
-        }) || self.views.iter().any(|view| {
-            row_touches_orders(view.validity.begin_order, view.validity.end_order, &orders)
-        }) || self.macros.iter().any(|macro_row| {
-            row_touches_orders(
-                macro_row.validity.begin_order,
-                macro_row.validity.end_order,
-                &orders,
-            )
-        })
-    }
-
-    fn created_table_ids(&self, group: &PublicSnapshot) -> BTreeSet<crate::TableId> {
-        let orders = group_order_set(group);
-        self.tables
-            .iter()
-            .filter(|table| orders.contains(&table.validity.begin_order))
-            .map(|table| table.table_id)
-            .collect()
-    }
-
-    fn inserted_table_ids(&self, group: &PublicSnapshot) -> BTreeSet<crate::TableId> {
-        let mut tables = BTreeSet::new();
-        for order in &group.orders {
-            if let Some(changes) = self.data_changes.get(order) {
-                tables.extend(
-                    changes
-                        .iter()
-                        .filter(|change| change.kind == DataFileChangeKind::Added)
-                        .map(|change| change.table_id),
-                );
-            }
-            tables.extend(
-                self.inline_rows
-                    .tables(*order, InlineRowChangeKind::Inserted),
-            );
-        }
-        tables
-    }
-
-    fn touched_table_ids(&self, group: &PublicSnapshot) -> BTreeSet<crate::TableId> {
-        let orders = group_order_set(group);
-        self.tables
-            .iter()
-            .filter(|table| {
-                row_touches_orders(
-                    table.validity.begin_order,
-                    table.validity.end_order,
-                    &orders,
-                )
-            })
-            .map(|table| table.table_id)
-            .collect()
-    }
-
-    fn only_creates_default_main_schema(&self, group: &PublicSnapshot) -> bool {
-        let orders = group_order_set(group);
-        let created = self
-            .schemas
-            .iter()
-            .filter(|schema| orders.contains(&schema.validity.begin_order))
-            .collect::<Vec<_>>();
-        created.len() == 1 && created[0].schema_id.0 == 0 && created[0].name == "main"
-    }
-
-    fn only_replaces_tables_without_schema_change(&self, group: &PublicSnapshot) -> bool {
-        let orders = group_order_set(group);
-        if self.schemas.iter().any(|schema| {
-            row_touches_orders(
-                schema.validity.begin_order,
-                schema.validity.end_order,
-                &orders,
-            )
-        }) {
-            return false;
-        }
-        if self.views.iter().any(|view| {
-            row_touches_orders(view.validity.begin_order, view.validity.end_order, &orders)
-        }) {
-            return false;
-        }
-
-        let mut replaced = false;
-        for order in orders {
-            for table in self.tables.iter().filter(|table| {
-                table.validity.begin_order == order || table.validity.end_order == Some(order)
-            }) {
-                let paired = if table.validity.begin_order == order {
-                    self.tables.iter().any(|previous| {
-                        previous.table_id == table.table_id
-                            && previous.validity.end_order == Some(order)
-                            && previous.same_user_visible_schema_as(table)
-                    })
-                } else {
-                    self.tables.iter().any(|next| {
-                        next.table_id == table.table_id
-                            && next.validity.begin_order == order
-                            && table.same_user_visible_schema_as(next)
-                    })
-                };
-                if !paired {
-                    return false;
-                }
-                replaced = true;
-            }
-        }
-        replaced
-    }
-}
-
-#[derive(Clone)]
-struct PublicSnapshotCoalesceFacts {
-    schemas: Arc<Vec<SchemaRow>>,
-    tables: Arc<Vec<TableRow>>,
-    views: Arc<Vec<ViewRow>>,
-    macros: Arc<Vec<MacroRow>>,
-}
-
-impl PublicSnapshotCoalesceFacts {
-    fn for_catalog(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        latest_order: CatalogOrderId,
-    ) -> CatalogResult<Self> {
-        #[cfg(not(test))]
-        {
-            let version = load_catalog_snapshot_version(kv, catalog)?.map_or(
-                PublicSnapshotCoalesceFactsVersion::LatestOrder(latest_order),
-                PublicSnapshotCoalesceFactsVersion::Maintained,
-            );
-            let key = PublicSnapshotCoalesceFactsCacheKey {
-                namespace: kv.catalog_cache_namespace().without_read_context(),
-                catalog,
-                version,
-            };
-            let cache = public_snapshot_coalesce_facts_cache();
-            if let Some(facts) = cache.get(key) {
-                return Ok(facts);
-            }
-            let facts = Self::load(kv, catalog, latest_order)?;
-            cache.insert(key, facts.clone());
-            Ok(facts)
-        }
-        #[cfg(test)]
-        {
-            Self::load(kv, catalog, latest_order)
-        }
-    }
-
-    fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        latest_order: CatalogOrderId,
-    ) -> CatalogResult<Self> {
-        Ok(Self {
-            schemas: Arc::new(list_schema_rows_for_snapshot_cache(
-                kv,
-                catalog,
-                latest_order,
-            )?),
-            tables: Arc::new(list_table_rows_with_snapshot_cache(
-                kv,
-                catalog,
-                latest_order,
-            )?),
-            views: Arc::new(list_view_rows_for_snapshot_cache(
-                kv,
-                catalog,
-                latest_order,
-            )?),
-            macros: Arc::new(list_macro_rows_for_snapshot_cache(
-                kv,
-                catalog,
-                latest_order,
-            )?),
-        })
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct PublicSnapshotCoalesceFactsCacheKey {
-    namespace: crate::CatalogCacheNamespace,
-    catalog: CatalogId,
-    version: PublicSnapshotCoalesceFactsVersion,
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PublicSnapshotCoalesceFactsVersion {
-    Maintained(u64),
-    LatestOrder(CatalogOrderId),
-}
-
-#[cfg(not(test))]
-static PUBLIC_SNAPSHOT_COALESCE_FACTS_CACHE: OnceLock<
-    BoundedCache<PublicSnapshotCoalesceFactsCacheKey, PublicSnapshotCoalesceFacts>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-fn public_snapshot_coalesce_facts_cache()
--> &'static BoundedCache<PublicSnapshotCoalesceFactsCacheKey, PublicSnapshotCoalesceFacts> {
-    static_bounded_cache(&PUBLIC_SNAPSHOT_COALESCE_FACTS_CACHE, 64)
-}
-
-fn group_order_set(group: &PublicSnapshot) -> BTreeSet<CatalogOrderId> {
-    group.orders.iter().copied().collect()
-}
-
-fn row_touches_orders(
-    begin_order: CatalogOrderId,
-    end_order: Option<CatalogOrderId>,
-    orders: &BTreeSet<CatalogOrderId>,
-) -> bool {
-    orders.contains(&begin_order) || end_order.is_some_and(|order| orders.contains(&order))
-}
-
-fn data_file_changes_by_order(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    order_kind: CatalogOrderKind,
-) -> CatalogResult<BTreeMap<CatalogOrderId, Vec<SnapshotDataFileChange>>> {
-    let prefix = snapshot_data_file_change_prefix(catalog);
-    let mut by_order = BTreeMap::<CatalogOrderId, Vec<SnapshotDataFileChange>>::new();
-    for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
-        let Some(tail) = item.key.strip_prefix(prefix.as_slice()) else {
-            return Err(crate::CatalogError::InvalidKey(
-                "snapshot data-file change key has wrong prefix".to_owned(),
-            ));
-        };
-        if tail.len() < CatalogOrderId::LEN {
-            return Err(crate::CatalogError::InvalidKey(
-                "snapshot data-file change order is truncated".to_owned(),
-            ));
-        }
-        let order = CatalogOrderId::from_bytes(
-            order_kind,
-            tail[..CatalogOrderId::LEN].try_into().map_err(|_| {
-                crate::CatalogError::InvalidKey(
-                    "snapshot data-file change order is truncated".to_owned(),
-                )
-            })?,
-        );
-        by_order
-            .entry(order)
-            .or_default()
-            .push(decode_snapshot_data_file_change_key(
-                &prefix, &item.key, order_kind,
-            )?);
-    }
-    Ok(by_order)
-}
-
-fn inline_file_deletions_by_order(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-) -> CatalogResult<BTreeMap<CatalogOrderId, BTreeSet<crate::TableId>>> {
-    let mut by_order = BTreeMap::<CatalogOrderId, BTreeSet<crate::TableId>>::new();
-    for row in CatalogInlineDeletionReadContext::for_catalog(kv, catalog)?.rows() {
-        let begin_order = row.validity.begin_order;
-        by_order
-            .entry(begin_order)
-            .or_default()
-            .insert(row.table_id);
-    }
-    Ok(by_order)
-}
-
-fn delete_file_changes_by_order(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    order_kind: CatalogOrderKind,
-) -> CatalogResult<BTreeMap<CatalogOrderId, BTreeSet<crate::TableId>>> {
-    let prefix = order_delete_file_change_prefix(catalog);
-    let mut by_order = BTreeMap::<CatalogOrderId, BTreeSet<crate::TableId>>::new();
-    for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
-        let (order, table_id) =
-            decode_order_delete_file_change_key(&prefix, &item.key, order_kind)?;
-        by_order.entry(order).or_default().insert(table_id);
-    }
-    Ok(by_order)
-}
-
-fn should_merge_public_snapshot_groups(
-    context: &PublicSnapshotCoalesceContext,
-    previous: &PublicSnapshot,
-    current: &PublicSnapshot,
-) -> CatalogResult<bool> {
-    if should_merge_metadata_groups_in_same_ducklake_commit(context, previous, current) {
-        return Ok(true);
-    }
-    if should_merge_metadata_with_created_table_group(context, previous, current) {
-        return Ok(true);
-    }
-    if should_merge_data_with_created_table_group(context, previous, current) {
-        return Ok(true);
-    }
-    Ok(should_merge_schema_helper_table_group(
-        context, previous, current,
-    ))
-}
-
-fn should_merge_metadata_groups_in_same_ducklake_commit(
-    context: &PublicSnapshotCoalesceContext,
-    previous: &PublicSnapshot,
-    current: &PublicSnapshot,
-) -> bool {
-    if previous.representative.sequence != current.representative.sequence {
-        return false;
-    }
-    if context.group_has_data_changes(previous) || context.group_has_data_changes(current) {
-        return false;
-    }
-    context.group_has_metadata_changes(previous) && context.group_has_metadata_changes(current)
-}
-
-fn should_merge_metadata_with_created_table_group(
-    context: &PublicSnapshotCoalesceContext,
-    previous: &PublicSnapshot,
-    current: &PublicSnapshot,
-) -> bool {
-    if previous.representative.sequence != current.representative.sequence {
-        return false;
-    }
-    if context.group_has_data_changes(current) {
-        return false;
-    }
-    !context
-        .created_table_ids(previous)
-        .is_disjoint(&context.touched_table_ids(current))
-}
-
-fn should_merge_data_with_created_table_group(
-    context: &PublicSnapshotCoalesceContext,
-    previous: &PublicSnapshot,
-    current: &PublicSnapshot,
-) -> bool {
-    if previous.representative.sequence != current.representative.sequence {
-        return false;
-    }
-    let current_inserted_tables = context.inserted_table_ids(current);
-    if current_inserted_tables.is_empty() {
-        return false;
-    }
-    !context
-        .created_table_ids(previous)
-        .is_disjoint(&current_inserted_tables)
-}
-
-fn should_merge_schema_helper_table_group(
-    context: &PublicSnapshotCoalesceContext,
-    previous: &PublicSnapshot,
-    current: &PublicSnapshot,
-) -> bool {
-    if context.group_has_data_changes(current) {
-        return false;
-    }
-    if !context.group_has_metadata_changes(current) {
-        return true;
-    }
-    if context.only_replaces_tables_without_schema_change(current) {
-        return true;
-    }
-    if context.group_has_data_changes(previous) {
-        return false;
-    }
-    context.only_creates_default_main_schema(previous)
-        && !context.created_table_ids(current).is_empty()
 }
 
 #[derive(Clone, Copy)]
@@ -1666,50 +622,12 @@ impl<'a> SnapshotMetadataChangeIndex<'a> {
     }
 }
 
-fn public_snapshot_changes_made(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot: &PublicSnapshot,
-    metadata_changes: &SnapshotMetadataChangeIndex<'_>,
-    context: &PublicSnapshotCoalesceContext,
-) -> CatalogResult<String> {
-    let mut changes = Vec::new();
-    for order in &snapshot.orders {
-        let order_changes = snapshot_changes_made_from_facts(
-            kv,
-            catalog,
-            *order,
-            metadata_changes,
-            SnapshotChangeFacts::from_context(context, *order),
-        )?;
-        if !order_changes.is_empty() {
-            changes.push(order_changes);
-        }
-    }
-    Ok(changes.join(","))
-}
-
 pub fn snapshot_changes_made(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     order: CatalogOrderId,
 ) -> CatalogResult<String> {
-    let schemas = list_schema_rows(kv, catalog)?;
-    let tables = list_table_rows(kv, catalog)?;
-    let views = list_view_rows(kv, catalog)?;
-    let macros = list_macro_rows(kv, catalog)?;
-    let metadata = SnapshotMetadataChangeIndex::new(&schemas, &tables, &views, &macros);
-    snapshot_changes_made_with_metadata(kv, catalog, order, &metadata)
-}
-
-fn snapshot_changes_made_with_metadata(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    order: CatalogOrderId,
-    metadata: &SnapshotMetadataChangeIndex<'_>,
-) -> CatalogResult<String> {
-    let facts = SnapshotChangeFacts::load(kv, catalog, order)?;
-    snapshot_changes_made_from_facts(kv, catalog, order, metadata, facts)
+    SnapshotHistory::load(kv, catalog)?.changes_at(kv, catalog, order)
 }
 
 struct SnapshotChangeFacts {
@@ -1720,6 +638,7 @@ struct SnapshotChangeFacts {
     inline_file_deleted: BTreeSet<crate::TableId>,
     flushed_inlined: BTreeSet<crate::TableId>,
     explicit_rewrite_deletes: BTreeSet<crate::TableId>,
+    explicit_merges: BTreeSet<crate::TableId>,
 }
 
 impl SnapshotChangeFacts {
@@ -1751,43 +670,13 @@ impl SnapshotChangeFacts {
                 order,
                 SnapshotOperationKind::RewriteDelete,
             )?,
+            explicit_merges: snapshot_operation_table_ids_at(
+                kv,
+                catalog,
+                order,
+                SnapshotOperationKind::MergeAdjacent,
+            )?,
         })
-    }
-
-    fn from_context(context: &PublicSnapshotCoalesceContext, order: CatalogOrderId) -> Self {
-        Self {
-            data_file_changes: context
-                .data_changes
-                .get(&order)
-                .cloned()
-                .unwrap_or_default(),
-            delete_marked: context
-                .delete_file_changes
-                .get(&order)
-                .cloned()
-                .unwrap_or_default(),
-            inlined_inserted: context
-                .inline_rows
-                .tables(order, InlineRowChangeKind::Inserted),
-            inlined_deleted: context
-                .inline_rows
-                .tables(order, InlineRowChangeKind::Deleted),
-            inline_file_deleted: context
-                .inline_file_deletions
-                .get(&order)
-                .cloned()
-                .unwrap_or_default(),
-            flushed_inlined: context
-                .operations
-                .get(&(order, SnapshotOperationKind::InlineFlush))
-                .cloned()
-                .unwrap_or_default(),
-            explicit_rewrite_deletes: context
-                .operations
-                .get(&(order, SnapshotOperationKind::RewriteDelete))
-                .cloned()
-                .unwrap_or_default(),
-        }
     }
 }
 
@@ -1816,21 +705,10 @@ fn snapshot_changes_made_from_facts(
         .intersection(&added)
         .copied()
         .collect::<BTreeSet<_>>();
-    let rewrites = added
-        .intersection(&removed)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let mut rewrite_delete_candidates = delete_marked
-        .union(&facts.inline_file_deleted)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    rewrite_delete_candidates.extend(facts.explicit_rewrite_deletes);
-    let rewrite_deletes = rewrites
-        .intersection(&rewrite_delete_candidates)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let merge_adjacent = rewrites
-        .difference(&rewrite_deletes)
+    let rewrite_deletes = facts.explicit_rewrite_deletes;
+    let merge_adjacent = facts.explicit_merges;
+    let rewrites = rewrite_deletes
+        .union(&merge_adjacent)
         .copied()
         .collect::<BTreeSet<_>>();
     let inserted = added
@@ -1895,148 +773,20 @@ fn snapshot_inline_row_changed_table_ids_at(
     order: CatalogOrderId,
     kind: InlineRowChangeKind,
 ) -> CatalogResult<BTreeSet<crate::TableId>> {
-    #[cfg(test)]
-    {
-        snapshot_inline_row_changed_table_ids_at_uncached(kv, catalog, order, kind)
-    }
-    #[cfg(not(test))]
-    {
-        Ok(inline_row_change_index(kv, catalog)?.tables(order, kind))
-    }
-}
-
-#[cfg(test)]
-fn snapshot_inline_row_changed_table_ids_at_uncached(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    order: CatalogOrderId,
-    kind: InlineRowChangeKind,
-) -> CatalogResult<BTreeSet<crate::TableId>> {
-    let prefix = crate::keys::family_prefix(catalog, crate::keys::KeyFamily::InlineRowChange);
-    let table_start = prefix.len();
-    let order_start = table_start + 8 + 1;
-    let kind_index = order_start + CatalogOrderId::LEN + 1;
-    let mut tables = BTreeSet::new();
-    for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
-        if item.key.len() <= kind_index || item.key[table_start + 8] != b'/' {
-            continue;
-        }
-        if item.key[order_start..order_start + CatalogOrderId::LEN] != order.as_bytes() {
-            continue;
-        }
-        if InlineRowChangeKind::from_code(item.key[kind_index])? != kind {
-            continue;
-        }
-        let table_id = crate::TableId(u64::from_be_bytes(
-            item.key[table_start..table_start + 8]
+    let prefix = inline_table_change_order_prefix(catalog, order, kind);
+    kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)?
+        .iter()
+        .map(|item| {
+            item.key[prefix.len()..]
                 .try_into()
+                .map(|table_id| crate::TableId(u64::from_be_bytes(table_id)))
                 .map_err(|_| {
                     crate::CatalogError::InvalidKey(
-                        "inline row change table id is truncated".to_owned(),
+                        "inline table change has an invalid table id".to_owned(),
                     )
-                })?,
-        ));
-        tables.insert(table_id);
-    }
-    Ok(tables)
-}
-
-#[derive(Clone)]
-struct InlineRowChangeIndex {
-    inserted: BTreeMap<CatalogOrderId, BTreeSet<crate::TableId>>,
-    deleted: BTreeMap<CatalogOrderId, BTreeSet<crate::TableId>>,
-}
-
-impl InlineRowChangeIndex {
-    fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        order_kind: CatalogOrderKind,
-    ) -> CatalogResult<Self> {
-        let prefix = inline_table_change_prefix(catalog);
-        let order_start = prefix.len();
-        let kind_index = order_start + CatalogOrderId::LEN + 1;
-        let table_start = kind_index + 2;
-        let mut inserted = BTreeMap::<CatalogOrderId, BTreeSet<crate::TableId>>::new();
-        let mut deleted = BTreeMap::<CatalogOrderId, BTreeSet<crate::TableId>>::new();
-        for item in kv.scan_prefix(&prefix, RangeDirection::Forward, usize::MAX)? {
-            if item.key.len() != table_start + 8
-                || item.key[order_start + CatalogOrderId::LEN] != b'/'
-                || item.key[kind_index + 1] != b'/'
-            {
-                continue;
-            }
-            let order = CatalogOrderId::from_bytes(
-                order_kind,
-                item.key[order_start..order_start + CatalogOrderId::LEN]
-                    .try_into()
-                    .map_err(|_| {
-                        crate::CatalogError::InvalidKey(
-                            "inline row change order is truncated".to_owned(),
-                        )
-                    })?,
-            );
-            let table_id = crate::TableId(u64::from_be_bytes(
-                item.key[table_start..table_start + 8]
-                    .try_into()
-                    .map_err(|_| {
-                        crate::CatalogError::InvalidKey(
-                            "inline table change table id is truncated".to_owned(),
-                        )
-                    })?,
-            ));
-            match InlineRowChangeKind::from_code(item.key[kind_index])? {
-                InlineRowChangeKind::Inserted => {
-                    inserted.entry(order).or_default().insert(table_id)
-                }
-                InlineRowChangeKind::Deleted => deleted.entry(order).or_default().insert(table_id),
-            };
-        }
-        Ok(Self { inserted, deleted })
-    }
-
-    fn has_any(&self, order: CatalogOrderId) -> bool {
-        self.inserted
-            .get(&order)
-            .is_some_and(|tables| !tables.is_empty())
-            || self
-                .deleted
-                .get(&order)
-                .is_some_and(|tables| !tables.is_empty())
-    }
-
-    fn tables(&self, order: CatalogOrderId, kind: InlineRowChangeKind) -> BTreeSet<crate::TableId> {
-        let source = match kind {
-            InlineRowChangeKind::Inserted => &self.inserted,
-            InlineRowChangeKind::Deleted => &self.deleted,
-        };
-        source.get(&order).cloned().unwrap_or_default()
-    }
-}
-
-#[cfg(not(test))]
-fn inline_row_change_index(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-) -> CatalogResult<InlineRowChangeIndex> {
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(InlineRowChangeIndex {
-            inserted: BTreeMap::new(),
-            deleted: BTreeMap::new(),
-        });
-    };
-    let key = CatalogVersionCacheKey {
-        namespace: kv.catalog_cache_namespace(),
-        catalog,
-        latest_order: latest.order,
-    };
-    let cache = inline_row_change_index_cache();
-    if let Some(index) = cache.get(key) {
-        return Ok(index);
-    }
-    let index = InlineRowChangeIndex::load(kv, catalog, latest.order.kind())?;
-    cache.insert(key, index.clone());
-    Ok(index)
+                })
+        })
+        .collect()
 }
 
 fn snapshot_flushed_inline_table_ids_at(
@@ -2151,7 +901,7 @@ pub(crate) fn snapshot_data_file_changes_at(
         .collect()
 }
 
-fn decode_snapshot_data_file_change_key(
+pub(crate) fn decode_snapshot_data_file_change_key(
     prefix: &[u8],
     key: &[u8],
     order_kind: CatalogOrderKind,

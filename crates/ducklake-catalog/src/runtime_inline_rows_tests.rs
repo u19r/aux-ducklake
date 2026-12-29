@@ -57,7 +57,6 @@ mod tests {
             &kv,
             catalog,
             Some(ReadSnapshot::new(DuckLakeSnapshotId(latest.sequence.0 + 8))),
-            InlineStatsRequest::Global,
         )
         .unwrap()
         .unwrap();
@@ -69,7 +68,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: "ducklake_inlined_data_10_0".to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(latest.sequence.0 + 8))),
-                include_flushed: true,
                 include_deleted: true,
             },
         )
@@ -115,7 +113,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: "ducklake_inlined_data_2_3".to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(latest_public))),
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -131,7 +128,6 @@ mod tests {
                 ReadInlineRowsPayload {
                     table_name: "ducklake_inlined_data_2_3".to_owned(),
                     snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(latest_public))),
-                    include_flushed: true,
                     include_deleted: false,
                 },
             ),
@@ -221,7 +217,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(4))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -268,7 +263,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -317,7 +311,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -331,7 +324,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: true,
                 include_deleted: true,
             },
         )
@@ -403,7 +395,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(5))),
-                include_flushed: true,
                 include_deleted: true,
             },
         )
@@ -443,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn given_inline_rows_flushed_when_listing_changes_at_flush_snapshot_then_original_insertions_are_returned()
+    fn given_inline_rows_flushed_when_listing_insertions_then_only_the_file_returns_them_at_their_snapshots()
      {
         let catalog = CatalogId(1);
         let table_id = TableId(45);
@@ -462,6 +453,7 @@ mod tests {
         with_inline
             .inlined_data_tables
             .push(InlinedTableRow::new(table_name, schema_id.0));
+        let mut inline_orders = Vec::new();
         for snapshot_id in 2..=11 {
             register_inline_table_payload_with_table_at_snapshot_for_test(
                 &mut kv,
@@ -471,13 +463,25 @@ mod tests {
                 format!("row\t{}\ti:{}\n", snapshot_id - 2, snapshot_id - 2).into_bytes(),
                 DuckLakeSnapshotId(snapshot_id),
             );
+            inline_orders.push(latest_snapshot(&kv, catalog).unwrap().unwrap().order);
         }
         let flush_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
         assert_eq!(flush_snapshot.sequence.0, 11);
         commit_data_mutation(
             &mut kv,
             catalog,
-            Vec::new(),
+            vec![
+                DataFileRow::new(
+                    DataFileId(99),
+                    table_id,
+                    "main/runtime_inline_flush_cdf/flushed.parquet",
+                    10,
+                    100,
+                    inline_orders[0],
+                )
+                .with_row_id_start(0)
+                .with_max_partial_order(Some(flush_snapshot.order)),
+            ],
             Vec::new(),
             &[InlineTableFlush::new(
                 table_id,
@@ -499,19 +503,25 @@ mod tests {
         let insertions = inline_row_changes_payload(
             &kv,
             catalog,
-            inline_row_changes_payload_request(table_name, flush_public, flush_public),
+            inline_row_changes_payload_request(table_name, 1, flush_public),
             crate::InlineRowChangeKind::Inserted,
         )
         .unwrap();
         let insertions = String::from_utf8(insertions).unwrap();
 
         assert!(
-            insertions.contains("inline_row_change_count=1"),
+            insertions.contains("inline_row_change_count=0"),
             "{insertions}"
         );
+        for order in inline_orders {
+            let files = crate::insertion_files(&kv, catalog, table_id, order, order).unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].data_file_id, DataFileId(99));
+        }
         assert!(
-            insertions.contains(&format!("row_change\t{flush_public}\t\t9\ti:9")),
-            "{insertions}"
+            crate::insertion_files(&kv, catalog, table_id, flush.order, flush.order)
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -567,7 +577,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -689,7 +698,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: None,
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -741,7 +749,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: None,
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -792,7 +799,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: None,
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -865,7 +871,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -927,7 +932,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
             InlineStatsRequest::Global,
@@ -994,7 +998,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: None,
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -1052,7 +1055,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: None,
-                include_flushed: true,
                 include_deleted: false,
             },
         )
@@ -1107,7 +1109,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1145,7 +1146,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1166,7 +1166,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1245,7 +1244,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(5))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1312,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn given_inline_rows_are_covered_by_historical_merge_file_when_replacement_is_later_deleted_then_rows_are_suppressed()
+    fn given_flushed_inline_rows_when_file_is_later_deleted_from_then_earlier_snapshots_return_no_inline_rows()
      {
         let catalog = CatalogId(1);
         let table_id = TableId(46);
@@ -1348,19 +1346,27 @@ mod tests {
             DuckLakeSnapshotId(3),
         );
         let second_inline = latest_snapshot(&kv, catalog).unwrap().unwrap();
-        append_data_file(
+        commit_data_mutation(
             &mut kv,
             catalog,
-            DataFileRow::new(
-                DataFileId(99),
+            vec![
+                DataFileRow::new(
+                    DataFileId(99),
+                    table_id,
+                    "main/runtime_inline_merge_file/replacement.parquet",
+                    2,
+                    100,
+                    first_inline.order,
+                )
+                .with_row_id_start(0)
+                .with_max_partial_order(Some(second_inline.order)),
+            ],
+            Vec::new(),
+            &[InlineTableFlush::new(
                 table_id,
-                "main/runtime_inline_merge_file/replacement.parquet",
-                2,
-                100,
-                first_inline.order,
-            )
-            .with_row_id_start(0)
-            .with_max_partial_order(Some(second_inline.order)),
+                schema_id,
+                second_inline.sequence,
+            )],
         )
         .unwrap();
         register_delete_file(
@@ -1377,82 +1383,22 @@ mod tests {
         )
         .unwrap();
 
-        let visible = read_inline_rows_payload(
-            &kv,
-            catalog,
-            ReadInlineRowsPayload {
-                table_name: table_name.to_owned(),
-                snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                include_flushed: true,
-                include_deleted: false,
-            },
-        )
-        .unwrap();
-        let visible = String::from_utf8(visible).unwrap();
-
-        assert!(!visible.contains("row_change\t2\t\t0\ti:10"), "{visible}");
-        assert!(visible.contains("inline_payload_count=1"), "{visible}");
-        assert!(visible.contains("inline_table_stats\t1\t1"), "{visible}");
-    }
-
-    #[test]
-    fn given_inline_rows_are_materialized_when_reading_global_stats_then_next_row_id_still_advances()
-     {
-        let catalog = CatalogId(1);
-        let table_id = TableId(46);
-        let schema_id = SchemaId(0);
-        let table_name = "runtime_inline_materialized_stats_inlined";
-        let mut kv = FakeOrderedCatalogKv::new();
-        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        let created = commit_create_table_row(
-            &mut kv,
-            catalog,
-            table_with_inline_schema(table_id, "runtime_inline_materialized_stats", schema_id),
-        )
-        .unwrap();
-        let mut with_inline = created;
-        with_inline
-            .inlined_data_tables
-            .push(InlinedTableRow::new(table_name, schema_id.0));
-        register_inline_table_payload_with_table_at_snapshot_for_test(
-            &mut kv,
-            catalog,
-            with_inline,
-            schema_id,
-            b"row\t0\ti:10\n".to_vec(),
-            DuckLakeSnapshotId(2),
-        );
-        let inline_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
-        append_data_file(
-            &mut kv,
-            catalog,
-            DataFileRow::new(
-                DataFileId(99),
-                table_id,
-                "main/runtime_inline_materialized_stats/replacement.parquet",
-                1,
-                100,
-                inline_snapshot.order,
+        for snapshot_id in [2, 3] {
+            let visible = read_inline_rows_payload(
+                &kv,
+                catalog,
+                ReadInlineRowsPayload {
+                    table_name: table_name.to_owned(),
+                    snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(snapshot_id))),
+                    include_deleted: false,
+                },
             )
-            .with_row_id_start(0)
-            .with_max_partial_order(Some(inline_snapshot.order)),
-        )
-        .unwrap();
+            .unwrap();
+            let visible = String::from_utf8(visible).unwrap();
 
-        let global = read_inline_rows_global_stats_payload(
-            &kv,
-            catalog,
-            ReadInlineRowsPayload {
-                table_name: table_name.to_owned(),
-                snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                include_flushed: false,
-                include_deleted: false,
-            },
-        )
-        .unwrap();
-        let global = String::from_utf8(global).unwrap();
-
-        assert!(global.contains("inline_table_stats\t0\t1"), "{global}");
+            assert!(!visible.contains("row_change\t"), "{visible}");
+            assert!(visible.contains("inline_payload_count=0"), "{visible}");
+        }
     }
 
     #[test]
@@ -1498,7 +1444,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1544,7 +1489,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(rewrite_public))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1564,7 +1508,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -1601,6 +1544,17 @@ mod tests {
         );
         let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.into_bytes()).unwrap();
         kv.initialize_catalog_if_absent_versionstamped(catalog)
+            .unwrap();
+        let schemas = [1, 2].map(|id| {
+            crate::SchemaRow::new(
+                SchemaId(id),
+                format!("s{id}-uuid"),
+                format!("s{id}"),
+                format!("main/s{id}/"),
+                CatalogOrderId::uuid_v7(0),
+            )
+        });
+        kv.create_schemas_versionstamped(catalog, schemas.to_vec(), None)
             .unwrap();
 
         let main = create_fdb_inline_table(
@@ -1803,7 +1757,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(rewrite_public))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )
@@ -2007,7 +1960,6 @@ mod tests {
             ReadInlineRowsPayload {
                 table_name: table_name.to_owned(),
                 snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(snapshot_id))),
-                include_flushed: false,
                 include_deleted: false,
             },
         )

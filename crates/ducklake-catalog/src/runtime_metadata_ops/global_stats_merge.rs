@@ -1,8 +1,7 @@
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::collections::BTreeSet;
 
 #[cfg(feature = "foundationdb")]
-use crate::runtime_metadata_ops::*;
-use crate::{CatalogResult, DataFileId, TableId, runtime_payload::optional_payload_str_value};
+use crate::{CatalogResult, runtime_metadata_ops::*};
 
 #[cfg(feature = "foundationdb")]
 pub(super) fn can_recompute_exact_inline_stats(
@@ -126,11 +125,9 @@ pub(super) fn parse_json_number_field(value: &str, field: &str) -> Option<f64> {
     let after_colon =
         value[start + field_marker.len()..].find(':')? + start + field_marker.len() + 1;
     let rest = value[after_colon..].trim_start();
-    if rest.starts_with("null") {
-        return None;
-    }
+    // DuckDB writes infinite bounds as `inf`, which `f64` parses as well.
     let end = rest
-        .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E')))
+        .find(|ch: char| ch == ',' || ch == '}' || ch.is_whitespace())
         .unwrap_or(rest.len());
     rest[..end].parse::<f64>().ok()
 }
@@ -173,72 +170,4 @@ pub(super) fn json_number_or_null(value: Option<f64>) -> String {
     value
         .map(|value| format!("{value:?}"))
         .unwrap_or_else(|| "null".to_owned())
-}
-
-pub(super) fn optional_metadata_payload_bool(
-    payload: &[u8],
-    key: &str,
-    default_value: bool,
-) -> CatalogResult<bool> {
-    match optional_payload_str_value(payload, key)? {
-        None => Ok(default_value),
-        Some("true") => Ok(true),
-        Some("false") => Ok(false),
-        Some(value) => Err(crate::CatalogError::Decode(format!(
-            "ListGlobalStatsInputsForSnapshot payload has invalid {key} {value}"
-        ))),
-    }
-}
-
-pub(super) fn collect_data_file_ids_from_payload(
-    payload: &[u8],
-    data_file_ids: &mut BTreeSet<DataFileId>,
-) -> CatalogResult<()> {
-    let payload = std::str::from_utf8(payload).map_err(|error| {
-        crate::CatalogError::Decode(format!("global stats file payload is not utf-8: {error}"))
-    })?;
-    for line in payload.lines() {
-        let fields = crate::runtime_tabular_payload::TabularFields::new(line);
-        if fields.as_slice().first().copied() != Some("file") {
-            continue;
-        }
-        let data_file_id = fields
-            .as_slice()
-            .get(1)
-            .ok_or_else(|| crate::CatalogError::Decode(format!("invalid file row: {line}")))?
-            .parse::<u64>()
-            .map_err(|error| {
-                crate::CatalogError::Decode(format!("invalid file id in {line}: {error}"))
-            })?;
-        data_file_ids.insert(DataFileId(data_file_id));
-    }
-    Ok(())
-}
-
-pub(super) fn append_table_inline_stats(
-    out: &mut String,
-    table_id: TableId,
-    payload: &[u8],
-) -> CatalogResult<()> {
-    let payload = std::str::from_utf8(payload).map_err(|error| {
-        crate::CatalogError::Decode(format!("global inline stats payload is not utf-8: {error}"))
-    })?;
-    for line in payload.lines() {
-        let Some(rest) = line.strip_prefix("inline_table_stats\t") else {
-            if let Some(rest) = line.strip_prefix("inline_column_stats\t") {
-                writeln!(out, "table_inline_column_stats\t{}\t{rest}", table_id.0)
-                    .expect("writing to String cannot fail");
-            } else if let Some(rest) = line.strip_prefix("inline_aggregate_stats\t") {
-                writeln!(out, "table_inline_stats\t{}\t{rest}", table_id.0)
-                    .expect("writing to String cannot fail");
-            } else if let Some(rest) = line.strip_prefix("inline_aggregate_column_stats\t") {
-                writeln!(out, "table_inline_column_stats\t{}\t{rest}", table_id.0)
-                    .expect("writing to String cannot fail");
-            }
-            continue;
-        };
-        writeln!(out, "table_inline_stats\t{}\t{rest}", table_id.0)
-            .expect("writing to String cannot fail");
-    }
-    Ok(())
 }

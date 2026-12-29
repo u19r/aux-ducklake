@@ -7,7 +7,6 @@ use crate::{
     list_data_files_at, load_table_at,
     runtime_inline_rows::{ReadInlineRowsPayload, read_inline_rows_aggregate_stats_payload},
     runtime_snapshot_range::ReadSnapshot,
-    runtime_snapshots::SnapshotReadContext,
 };
 
 pub(super) struct ColumnDefaultHistory {
@@ -28,9 +27,22 @@ pub(crate) fn list_null_only_columns(
     catalog: CatalogId,
     request: ColumnValuesRequest,
 ) -> CatalogResult<BTreeSet<ColumnId>> {
-    let context = SnapshotReadContext::for_ducklake_snapshot(kv, catalog, request.snapshot_id)?;
-    let snapshot = context
-        .ducklake_snapshot(request.snapshot_id)
+    match find_null_only_columns(kv, catalog, request) {
+        // A commit asks for its bounds only, and does not need the rows that a
+        // cleanup removed after it began.
+        Err(crate::CatalogError::RowsCleanedUp(_)) => Ok(BTreeSet::new()),
+        result => result,
+    }
+}
+
+fn find_null_only_columns(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    request: ColumnValuesRequest,
+) -> CatalogResult<BTreeSet<ColumnId>> {
+    // An open transaction still reads its snapshot after it expired.
+    let sequence = crate::RawSnapshotSequence(request.snapshot_id.0);
+    let snapshot = crate::snapshot_by_raw_sequence(kv, catalog, sequence)?
         .ok_or(crate::CatalogError::NotFound("column values snapshot"))?;
     let Some(mut table) = load_table_at(kv, catalog, request.table_id, snapshot.order)? else {
         return Ok(BTreeSet::new());
@@ -79,7 +91,6 @@ fn load_inline_counts(
         ReadInlineRowsPayload {
             table_name: table_name.to_owned(),
             snapshot: Some(ReadSnapshot::new(snapshot_id)),
-            include_flushed: false,
             include_deleted: false,
         },
     )
@@ -103,10 +114,7 @@ pub(super) fn find_file_columns_with_possible_values(
                 if file.record_count == 0 {
                     return false;
                 }
-                let file_end = file
-                    .max_partial_order
-                    .unwrap_or(file.validity.begin_order)
-                    .max(file.validity.begin_order);
+                let file_end = file.newest_rows_order();
                 let default = null_defaults.get(column);
                 if default
                     .is_some_and(|default| default.has_nonnull_initial && file_end < default.birth)
@@ -173,7 +181,16 @@ impl TryFrom<&[u8]> for InlineValueCounts {
                     "inline_aggregate_next_row_id" | "inline_active_delete_count",
                     _,
                 ] => {}
-                ["inline_aggregate_column_stats", column, count, _, _, _, _] => {
+                [
+                    "inline_aggregate_column_stats",
+                    column,
+                    count,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                ] => {
                     counts.insert(ColumnId(parse_count(column)?), parse_count(count)?);
                 }
                 _ => {

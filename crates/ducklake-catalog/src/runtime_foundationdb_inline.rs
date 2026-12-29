@@ -1,24 +1,21 @@
 #[cfg(feature = "foundationdb")]
 use std::collections::BTreeMap;
-#[cfg(feature = "foundationdb")]
-use std::sync::OnceLock;
 
-#[cfg(feature = "foundationdb")]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
-    CatalogCacheNamespace, CatalogId, CatalogResult, InlineRowChangeKind, InlineTableChunkRow,
+    CatalogId, CatalogResult, InlineRowChangeKind,
     runtime_inline_ops::{RuntimeInlineDelete, RuntimeInlineRows},
     runtime_inline_rows::{InlineRowChangesPayload, ReadInlineRowsPayload},
 };
 #[cfg(feature = "foundationdb")]
 use crate::{
+    fdb_commit_unit::{FdbCommitOutcome, FdbCommitRequest, ProposedSequence},
+    fdb_data_mutations::FdbInlineMutation,
+    fdb_inline_tables::{prepare_inline_table_mutation, stage_only_inline_mutation},
     runtime_foundationdb::open_foundationdb_catalog,
     runtime_inline_rows::{
         inline_row_changes_payload, read_foundationdb_inline_rows_aggregate_stats_payload,
-        read_foundationdb_inline_rows_global_stats_payload, read_foundationdb_inline_rows_payload,
-        read_inline_rows_global_stats_batch_payload,
+        read_foundationdb_inline_rows_payload, read_inline_rows_global_stats_batch_payload,
     },
-    snapshot_by_ducklake_sequence,
     table_store::load_current_table_rows,
 };
 
@@ -29,16 +26,6 @@ pub(crate) fn runtime_foundationdb_read_inline_rows(
 ) -> CatalogResult<Vec<u8>> {
     let kv = open_foundationdb_catalog()?;
     read_foundationdb_inline_rows_payload(&kv, catalog, payload)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_foundationdb_read_inline_rows_global_stats(
-    catalog: CatalogId,
-    payload: ReadInlineRowsPayload,
-) -> CatalogResult<Vec<u8>> {
-    let kv = open_foundationdb_catalog()?;
-    let read_kv = crate::runtime_file_listing::runtime_read_snapshot_kv(&kv)?;
-    read_foundationdb_inline_rows_global_stats_payload(&read_kv, catalog, payload)
 }
 
 #[cfg(feature = "foundationdb")]
@@ -57,73 +44,8 @@ pub(crate) fn runtime_foundationdb_read_inline_rows_global_stats_batch(
     payloads: Vec<ReadInlineRowsPayload>,
 ) -> CatalogResult<Vec<u8>> {
     let kv = open_foundationdb_catalog()?;
-    let cache_key =
-        crate::store::runtime_read_context_enabled().then(|| InlineGlobalStatsBatchCacheKey {
-            namespace: kv.catalog_cache_namespace(),
-            catalog,
-            requests: payloads
-                .iter()
-                .map(|payload| {
-                    (
-                        payload.table_name.clone(),
-                        payload.snapshot.map(|snapshot| snapshot.public_id()),
-                    )
-                })
-                .collect(),
-        });
-    if let Some(payload) = cache_key
-        .as_ref()
-        .and_then(|key| inline_global_stats_batch_cache().get_ref(key))
-    {
-        return Ok(payload);
-    }
     let read_kv = crate::runtime_file_listing::runtime_read_snapshot_kv(&kv)?;
-    let result = read_inline_rows_global_stats_batch_payload(read_kv, catalog, payloads)?;
-    if let Some(key) = cache_key {
-        inline_global_stats_batch_cache().insert(key, result.clone());
-    }
-    Ok(result)
-}
-
-#[cfg(feature = "foundationdb")]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct InlineGlobalStatsBatchCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    requests: Vec<(String, Option<crate::DuckLakeSnapshotId>)>,
-}
-
-#[cfg(feature = "foundationdb")]
-static INLINE_GLOBAL_STATS_BATCH_CACHE: OnceLock<
-    BoundedCache<InlineGlobalStatsBatchCacheKey, Vec<u8>>,
-> = OnceLock::new();
-
-#[cfg(feature = "foundationdb")]
-fn inline_global_stats_batch_cache()
--> &'static BoundedCache<InlineGlobalStatsBatchCacheKey, Vec<u8>> {
-    static_bounded_cache(&INLINE_GLOBAL_STATS_BATCH_CACHE, 256)
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn end_inline_global_stats_batch_read_context(
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    read_context_id: u64,
-) {
-    let namespace = namespace
-        .without_read_context()
-        .with_read_context(Some(read_context_id));
-    if let Some(cache) = INLINE_GLOBAL_STATS_BATCH_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog || key.namespace != namespace);
-    }
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn end_inline_global_stats_batch_read_context(
-    _namespace: CatalogCacheNamespace,
-    _catalog: CatalogId,
-    _read_context_id: u64,
-) {
+    read_inline_rows_global_stats_batch_payload(read_kv, catalog, payloads)
 }
 
 #[cfg(feature = "foundationdb")]
@@ -145,43 +67,32 @@ pub(crate) fn runtime_foundationdb_register_inline_rows(
     let Some(first) = requests.first() else {
         return Ok(Vec::new());
     };
-    let read_snapshot = first.read_snapshot;
-    let commit_snapshot = first.commit_snapshot;
-    let commit_metadata = first.commit_metadata.clone();
-    runtime_foundationdb_commit_inline_mutations(
-        catalog,
-        requests,
-        Vec::new(),
-        read_snapshot,
-        commit_snapshot,
-        commit_metadata,
-    )
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn runtime_foundationdb_commit_inline_mutations(
-    catalog: CatalogId,
-    requests: Vec<RuntimeInlineRows>,
-    deletes: Vec<RuntimeInlineDelete>,
-    read_snapshot: Option<crate::DuckLakeSnapshotId>,
-    commit_snapshot: Option<crate::DuckLakeSnapshotId>,
-    commit_metadata: crate::SnapshotCommitMetadata,
-) -> CatalogResult<Vec<InlineTableChunkRow>> {
+    let request = FdbCommitRequest {
+        sequence: ProposedSequence::exactly(
+            first
+                .commit_snapshot
+                .map(|snapshot| crate::RawSnapshotSequence(snapshot.0)),
+        ),
+        commit_metadata: first.commit_metadata.clone(),
+        ..FdbCommitRequest::standalone(catalog, None)
+    };
     let kv = open_foundationdb_catalog()?;
-    let (tables, payloads, delete_payloads) =
-        prepare_foundationdb_inline_mutations(&kv, catalog, requests, deletes, commit_snapshot)?;
-    let committed = kv.commit_inline_table_mutations_at_snapshot_versionstamped(
-        catalog,
-        tables,
-        payloads,
-        delete_payloads,
-        crate::InlineTableCommitContext {
-            commit_snapshot,
-            read_snapshot,
-            commit_metadata: Some(&commit_metadata),
-        },
-    )?;
-    Ok(committed.rows)
+    let outcome = kv.commit_unit(&request, |unit| {
+        let mutation =
+            prepare_foundationdb_inline_mutations(&unit.kv, catalog, requests.clone(), Vec::new())?;
+        let prepared = prepare_inline_table_mutation(unit, mutation, &[])?;
+        stage_only_inline_mutation(unit, &prepared)?;
+        Ok(prepared.into_payload_rows())
+    })?;
+    match outcome {
+        FdbCommitOutcome::Committed { mut staged, order } => {
+            for row in &mut staged {
+                row.validity = crate::ValidityWindow::new(order, None);
+            }
+            Ok(staged)
+        }
+        FdbCommitOutcome::Unchanged(_) | FdbCommitOutcome::AlreadyCommitted(_) => Ok(Vec::new()),
+    }
 }
 
 #[cfg(feature = "foundationdb")]
@@ -190,12 +101,7 @@ pub(crate) fn prepare_foundationdb_inline_mutations(
     catalog: CatalogId,
     requests: Vec<RuntimeInlineRows>,
     deletes: Vec<RuntimeInlineDelete>,
-    commit_snapshot: Option<crate::DuckLakeSnapshotId>,
-) -> CatalogResult<(
-    Vec<crate::TableRow>,
-    Vec<crate::fdb_inline_tables::InlineTablePayload>,
-    Vec<crate::fdb_inline_tables::InlineTableDeletePayload>,
-)> {
+) -> CatalogResult<FdbInlineMutation> {
     let table_ids = requests.iter().map(|request| request.table_id).collect();
     let mut tables = load_current_table_rows(kv, catalog, &table_ids)?
         .into_iter()
@@ -228,13 +134,13 @@ pub(crate) fn prepare_foundationdb_inline_mutations(
             .or_default()
             .extend_from_slice(request.payload.as_bytes());
     }
-    let delete_payloads = prepare_inline_delete_payloads(kv, catalog, deletes, commit_snapshot)?;
-    Ok((
-        tables
+    let delete_payloads = prepare_inline_delete_payloads(kv, catalog, deletes)?;
+    Ok(FdbInlineMutation {
+        tables: tables
             .into_iter()
             .filter_map(|(table_id, table)| changed_tables.contains(&table_id).then_some(table))
             .collect(),
-        payloads
+        payloads: payloads
             .into_iter()
             .map(
                 |((table_id, schema_id), payload)| crate::fdb_inline_tables::InlineTablePayload {
@@ -244,7 +150,7 @@ pub(crate) fn prepare_foundationdb_inline_mutations(
                 },
             )
             .collect(),
-        delete_payloads
+        deletes: delete_payloads
             .into_iter()
             .map(|((table_id, schema_id), row_ids)| {
                 crate::fdb_inline_tables::InlineTableDeletePayload {
@@ -254,7 +160,7 @@ pub(crate) fn prepare_foundationdb_inline_mutations(
                 }
             })
             .collect(),
-    ))
+    })
 }
 
 #[cfg(feature = "foundationdb")]
@@ -262,16 +168,10 @@ fn prepare_inline_delete_payloads(
     kv: &impl crate::OrderedCatalogKv,
     catalog: CatalogId,
     deletes: Vec<RuntimeInlineDelete>,
-    commit_snapshot: Option<crate::DuckLakeSnapshotId>,
 ) -> CatalogResult<BTreeMap<(crate::TableId, crate::SchemaId), std::collections::BTreeSet<u64>>> {
     let mut delete_payloads =
         BTreeMap::<(crate::TableId, crate::SchemaId), std::collections::BTreeSet<u64>>::new();
     for delete in deletes {
-        if delete.commit_snapshot != commit_snapshot {
-            return Err(crate::CatalogError::InvalidMutation(
-                "inline delete commit snapshot differs from CommitAttempt".to_owned(),
-            ));
-        }
         for target in delete.targets {
             let schema_id =
                 crate::runtime_inline_ops::inline_delete_schema_id(kv, catalog, &target)?;
@@ -294,7 +194,9 @@ fn reject_stale_inline_table_metadata(
     let Some(read_snapshot) = request.read_snapshot else {
         return Ok(());
     };
-    let Some(read_snapshot) = snapshot_by_ducklake_sequence(kv, catalog, read_snapshot)? else {
+    let Some(read_snapshot) =
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(read_snapshot.0))?
+    else {
         return Ok(());
     };
     let Some(current_table) = current_table else {
@@ -336,6 +238,8 @@ fn same_user_visible_table_for_inline_insert(
     let mut current_table = current_table.clone();
     read_table.inlined_data_tables.clear();
     current_table.inlined_data_tables.clear();
+    // Rows belong to the table's id, so they also fit a renamed table.
+    read_table.name.clone_from(&current_table.name);
     read_table.validity = current_table.validity;
     read_table == current_table
 }
@@ -345,24 +249,32 @@ pub(crate) fn runtime_foundationdb_delete_inline_rows(
     catalog: CatalogId,
     request: RuntimeInlineDelete,
 ) -> CatalogResult<crate::InlineTableDeleteCommit> {
-    let kv = open_foundationdb_catalog()?;
-    let mut commit = crate::InlineTableDeleteCommit {
-        deleted_row_count: 0,
-        rewritten_payload_count: 0,
+    let commit_request = FdbCommitRequest {
+        sequence: ProposedSequence::exactly(
+            request
+                .commit_snapshot
+                .map(|snapshot| crate::RawSnapshotSequence(snapshot.0)),
+        ),
+        ..FdbCommitRequest::standalone(catalog, None)
     };
-    for target in &request.targets {
-        let schema_id = crate::runtime_inline_ops::inline_delete_schema_id(&kv, catalog, target)?;
-        let next = kv.commit_delete_inline_table_rows_versionstamped(
+    let deleted_row_count = request
+        .targets
+        .iter()
+        .map(|target| target.row_ids.len())
+        .sum();
+    open_foundationdb_catalog()?.commit_unit(&commit_request, |unit| {
+        let mutation = prepare_foundationdb_inline_mutations(
+            &unit.kv,
             catalog,
-            target.table_id,
-            schema_id,
-            &target.row_ids,
-            request.commit_snapshot,
+            Vec::new(),
+            vec![request.clone()],
         )?;
-        commit.deleted_row_count += next.deleted_row_count;
-        commit.rewritten_payload_count += next.rewritten_payload_count;
-    }
-    Ok(commit)
+        stage_only_inline_mutation(unit, &prepare_inline_table_mutation(unit, mutation, &[])?)
+    })?;
+    Ok(crate::InlineTableDeleteCommit {
+        deleted_row_count,
+        rewritten_payload_count: 0,
+    })
 }
 
 #[cfg(not(feature = "foundationdb"))]
@@ -412,20 +324,6 @@ pub(crate) fn runtime_foundationdb_register_inline_rows(
     _requests: Vec<RuntimeInlineRows>,
 ) -> CatalogResult<Vec<crate::InlineTableChunkRow>> {
     foundationdb_runtime_inline_chunks_error()
-}
-
-#[cfg(not(feature = "foundationdb"))]
-pub(crate) fn runtime_foundationdb_commit_inline_mutations(
-    _catalog: CatalogId,
-    _requests: Vec<RuntimeInlineRows>,
-    _deletes: Vec<RuntimeInlineDelete>,
-    _read_snapshot: Option<crate::DuckLakeSnapshotId>,
-    _commit_snapshot: Option<crate::DuckLakeSnapshotId>,
-    _commit_metadata: crate::SnapshotCommitMetadata,
-) -> CatalogResult<Vec<InlineTableChunkRow>> {
-    Err(crate::CatalogError::Backend(
-        "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
-    ))
 }
 
 #[cfg(not(feature = "foundationdb"))]

@@ -4,19 +4,14 @@ use std::{
 };
 
 use super::{
-    accumulator::reconstruct_inline_current_rows_streaming,
+    accumulator::InlineCurrentRow,
     capture_cache::{ByteBoundedCache, CaptureFlightRegistry},
-    history::InlineHistoryRequest,
+    live_rows::InlineRowsRequest,
 };
 use crate::{
     CatalogCacheNamespace, CatalogError, CatalogId, CatalogOrderId, CatalogResult,
     FdbOrderedCatalogKv, SchemaId, TableId, TableRow,
-    inline_data::{
-        InlineCurrentRow, decode_inline_next_row_id, list_inline_current_row_metadata_bounded,
-        list_inline_current_rows_bounded,
-    },
-    runtime_snapshots::public_snapshot_sequences_by_order_containing,
-    store::{active_runtime_read_context_id, latest_snapshot, latest_snapshot_uncached},
+    store::{active_runtime_read_context_id, latest_snapshot},
 };
 
 // Captures stay pinned until EndRuntimeReadContext. The byte limit bounds total
@@ -47,9 +42,14 @@ pub(super) struct CapturedInlineRowsBySchema {
 pub(crate) struct CapturedInlineRows {
     pub(crate) rows: Vec<(u64, InlineCurrentRow)>,
     pub(crate) next_row_id: u64,
-    // Derived payloads are prepared and charged before cache publication.
-    pub(crate) global_stats: String,
-    pub(crate) aggregate_stats: String,
+    /// Derived from the rows when a read first asks for them.
+    pub(crate) stats: OnceLock<CapturedInlineStats>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CapturedInlineStats {
+    pub(crate) global: String,
+    pub(crate) aggregate: String,
 }
 
 pub(crate) type CapturedInlineRowsPayload = Arc<CapturedInlineRows>;
@@ -153,62 +153,27 @@ impl InlineCaptureRequest<'_> {
     }
 
     fn build_capture(&self) -> CatalogResult<CapturedInlineRowsBySchema> {
-        // Pin only while building the capture. Check uncached state because the
-        // logical read context can still name a snapshot from before a writer
-        // advanced.
+        // Pin only while building the capture.
         let read_kv = self.kv.with_read_version()?;
-        let request = InlineCaptureRequest {
-            kv: &read_kv,
-            ..*self
-        };
-        if latest_snapshot_uncached(&read_kv, self.catalog)
-            .row?
-            .is_some_and(|latest| latest.order == self.snapshot_order)
-        {
-            let next_row_ids = request.fetch_watermarks()?;
-            return request.capture_schemas(|schema, remaining| {
-                request.capture_current_schema(schema, remaining, next_row_ids[&schema])
-            });
-        }
-        let sequences = public_snapshot_sequences_by_order_containing(
-            request.kv,
-            request.catalog,
-            request.snapshot_order,
-        )?;
         #[cfg(test)]
         super::runtime_inline_snapshot_tests::pause_history_capture(
-            request.kv.catalog_cache_namespace(),
+            read_kv.catalog_cache_namespace(),
         );
-        request.capture_schemas(|schema, remaining| {
-            request.capture_schema(schema, sequences.as_ref(), remaining)
-        })
-    }
-
-    fn capture_schemas(
-        &self,
-        capture_schema: impl Fn(SchemaId, usize) -> CatalogResult<CapturedInlineRows>,
-    ) -> CatalogResult<CapturedInlineRowsBySchema> {
-        let mut rows = BTreeMap::new();
-        for table in &self.table.inlined_data_tables {
-            let remaining = MAX_CAPTURE_CACHE_BYTES
-                .checked_sub(capture_weight_for_rows(&rows)?)
-                .ok_or_else(|| {
-                    CatalogError::Backend(
-                        "inline read snapshot capture exceeded its byte budget".to_owned(),
-                    )
-                })?;
-            let schema = SchemaId(table.schema_version);
-            let mut capture = capture_schema(schema, remaining)?;
-            let schema_table = crate::inline_read_schema::table_row_for_inline_schema(
-                self.kv,
-                self.catalog,
-                self.table.table_id,
-                schema.0,
-            )?;
-            capture.prepare_stats(&schema_table)?;
-            rows.insert(schema, Arc::new(capture));
-        }
-        let capture = CapturedInlineRowsBySchema { rows };
+        let request = InlineRowsRequest {
+            catalog: self.catalog,
+            table: self.table.table_id,
+            table_uuid: &self.table.uuid,
+            schemas: self
+                .table
+                .inlined_data_tables
+                .iter()
+                .map(|table| SchemaId(table.schema_version))
+                .collect(),
+            snapshot: self.snapshot_order,
+        };
+        let capture = CapturedInlineRowsBySchema {
+            rows: request.fetch(&read_kv, MAX_CAPTURE_CACHE_BYTES)?,
+        };
         let weight = capture_weight(&capture)?;
         if weight > MAX_CAPTURE_CACHE_BYTES {
             return Err(CatalogError::Backend(format!(
@@ -216,91 +181,6 @@ impl InlineCaptureRequest<'_> {
             )));
         }
         Ok(capture)
-    }
-
-    fn fetch_watermarks(&self) -> CatalogResult<BTreeMap<SchemaId, u64>> {
-        use crate::OrderedCatalogKv;
-        let schemas = self
-            .table
-            .inlined_data_tables
-            .iter()
-            .map(|table| SchemaId(table.schema_version))
-            .collect::<Vec<_>>();
-        let keys = schemas
-            .iter()
-            .map(|schema| {
-                crate::keys::inline_next_row_id_key(self.catalog, self.table.table_id, *schema)
-            })
-            .collect::<Vec<_>>();
-        schemas
-            .into_iter()
-            .zip(self.kv.batch_get(&keys)?)
-            .map(|(schema, value)| {
-                decode_inline_next_row_id(value.as_deref()).map(|next| (schema, next))
-            })
-            .collect()
-    }
-
-    fn capture_current_schema(
-        &self,
-        schema: SchemaId,
-        remaining: usize,
-        next_row_id: u64,
-    ) -> CatalogResult<CapturedInlineRows> {
-        let (max_rows, max_payload_bytes) = capture_bounds_for_bytes(remaining);
-        let rows = list_inline_current_rows_bounded(
-            self.kv,
-            self.catalog,
-            self.table.table_id,
-            schema,
-            max_rows,
-            max_payload_bytes,
-        )?;
-        Ok(CapturedInlineRows {
-            rows,
-            next_row_id,
-            ..CapturedInlineRows::default()
-        })
-    }
-
-    fn capture_schema(
-        &self,
-        schema: SchemaId,
-        sequences: &BTreeMap<CatalogOrderId, u64>,
-        remaining: usize,
-    ) -> CatalogResult<CapturedInlineRows> {
-        let (max_rows, max_payload_bytes) = capture_bounds_for_bytes(remaining);
-        if max_rows == 0 {
-            return Err(CatalogError::Backend(
-                "inline read snapshot capture has no remaining row budget".to_owned(),
-            ));
-        }
-        // Current-row metadata supplies canonical sequences absent from the
-        // history index.
-        let current = list_inline_current_row_metadata_bounded(
-            self.kv,
-            self.catalog,
-            self.table.table_id,
-            schema,
-            max_rows,
-        )?;
-        reconstruct_inline_current_rows_streaming(
-            |accumulator| {
-                InlineHistoryRequest {
-                    catalog: self.catalog,
-                    table: self.table.table_id,
-                    schema,
-                    snapshot: self.snapshot_order,
-                }
-                .stream(self.kv, accumulator)
-            },
-            self.snapshot_order,
-            sequences,
-            &current,
-            max_rows,
-            max_payload_bytes,
-            remaining,
-        )
     }
 }
 
@@ -370,14 +250,7 @@ pub(crate) fn end_runtime_read_context(
     read_context_id: u64,
 ) {
     let namespace = kv.catalog_cache_namespace();
-    crate::runtime_file_listing::end_file_listing_read_context(namespace, catalog, read_context_id);
-    crate::runtime_foundationdb_inline::end_inline_global_stats_batch_read_context(
-        namespace,
-        catalog,
-        read_context_id,
-    );
     crate::store::end_runtime_read_context(namespace, catalog, read_context_id);
-    crate::runtime_snapshots::end_snapshot_schema_read_context(namespace, catalog, read_context_id);
     if let Some(cache) = INLINE_CURRENT_ROWS_CAPTURE_CACHE.get() {
         cache.retain(|key| !key.belongs_to(namespace, catalog, read_context_id));
     }
@@ -394,48 +267,26 @@ fn inline_current_rows_capture_flights()
 }
 
 pub(super) fn capture_weight(capture: &CapturedInlineRowsBySchema) -> CatalogResult<usize> {
-    capture_weight_for_rows(&capture.rows)
-}
-
-fn capture_weight_for_rows(
-    rows_by_schema: &BTreeMap<SchemaId, Arc<CapturedInlineRows>>,
-) -> CatalogResult<usize> {
-    let mut weight = CAPTURE_ALLOCATION_OVERHEAD_BYTES
-        .checked_add(std::mem::size_of::<CapturedInlineRowsBySchema>())
+    capture
+        .rows
+        .values()
+        .try_fold(CAPTURE_ALLOCATION_OVERHEAD_BYTES, |weight, rows| {
+            weight.checked_add(rows_weight(rows))
+        })
         .ok_or_else(|| {
             CatalogError::Backend("inline read snapshot capture weight overflowed".to_owned())
-        })?;
-    for rows in rows_by_schema.values() {
-        let rows_storage = rows
-            .rows
-            .capacity()
-            .checked_mul(std::mem::size_of::<(u64, InlineCurrentRow)>())
-            .ok_or_else(|| {
-                CatalogError::Backend("inline read snapshot capture weight overflowed".to_owned())
-            })?;
-        weight = weight
-            .checked_add(CAPTURE_ALLOCATION_OVERHEAD_BYTES)
-            .and_then(|weight| weight.checked_add(std::mem::size_of::<CapturedInlineRows>()))
-            .and_then(|weight| weight.checked_add(rows_storage))
-            .ok_or_else(|| {
-                CatalogError::Backend("inline read snapshot capture weight overflowed".to_owned())
-            })?;
-        weight = weight
-            .checked_add(rows.global_stats.capacity())
-            .and_then(|weight| weight.checked_add(rows.aggregate_stats.capacity()))
-            .ok_or_else(|| {
-                CatalogError::Backend("inline read snapshot capture weight overflowed".to_owned())
-            })?;
-        for (_, row) in &rows.rows {
-            weight = weight
-                .checked_add(CAPTURE_ALLOCATION_OVERHEAD_BYTES)
-                .and_then(|weight| weight.checked_add(row.payload.capacity()))
-                .ok_or_else(|| {
-                    CatalogError::Backend(
-                        "inline read snapshot capture weight overflowed".to_owned(),
-                    )
-                })?;
-        }
-    }
-    Ok(weight)
+        })
+}
+
+pub(super) fn rows_weight(rows: &CapturedInlineRows) -> usize {
+    let payload_bytes = rows
+        .rows
+        .iter()
+        .map(|(_, row)| row.payload.len())
+        .sum::<usize>();
+    rows.rows
+        .len()
+        .saturating_mul(CAPTURE_ROW_FIXED_BYTES)
+        .saturating_add(payload_bytes)
+        .saturating_add(CAPTURE_ALLOCATION_OVERHEAD_BYTES)
 }

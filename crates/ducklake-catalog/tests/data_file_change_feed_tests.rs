@@ -4,10 +4,7 @@ use ducklake_catalog::{
     MergeAdjacentCompaction, RangeDirection, RewriteDeleteCompaction, TableId, append_data_file,
     commit_append_data_files, commit_merge_adjacent_data_files, commit_register_delete_files,
     commit_rewrite_delete_data_files, expire_data_file, initialize_catalog_if_absent,
-    keys::{
-        data_file_begin_prefix, data_file_end_key, decode_key, delete_file_timeline_key,
-        file_column_stats_lookup_key,
-    },
+    keys::{data_file_begin_prefix, data_file_end_key, decode_key, delete_file_timeline_key},
     latest_snapshot, list_current_data_files, list_current_data_files_with_deletes,
     list_data_file_changes, list_data_files_at, list_data_files_with_deletes_at,
     list_file_column_stats_for_table_column, register_delete_file, register_file_column_stats,
@@ -198,13 +195,13 @@ fn given_file_appended_and_removed_when_reading_changes_then_table_feed_is_order
 }
 
 #[test]
-fn given_merge_adjacent_compaction_when_committed_then_current_and_historical_visibility_are_preserved()
- {
+fn given_merge_adjacent_compaction_when_committed_then_the_merged_file_answers_for_every_snapshot()
+{
     let catalog = CatalogId(7);
     let table = TableId(42);
     let mut kv = FakeOrderedCatalogKv::new();
     initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-    let appended = commit_append_data_files(
+    commit_append_data_files(
         &mut kv,
         catalog,
         vec![
@@ -257,16 +254,18 @@ fn given_merge_adjacent_compaction_when_committed_then_current_and_historical_vi
         compacted.new_files
     );
     let historical = list_data_files_at(&kv, catalog, table, before_compaction.order).unwrap();
-    assert_eq!(historical.len(), 2);
-    assert_eq!(historical[0].data_file_id, appended[0].data_file_id);
-    assert_eq!(historical[1].data_file_id, appended[1].data_file_id);
+    assert_eq!(historical, compacted.new_files);
+    assert_eq!(historical[0].validity.begin_order, before_compaction.order);
+    let replaced = ducklake_catalog::list_old_data_files_for_cleanup(&kv, catalog).unwrap();
     assert_eq!(
-        historical[0].validity.end_order,
-        Some(after_compaction.order)
-    );
-    assert_eq!(
-        historical[1].validity.end_order,
-        Some(after_compaction.order)
+        replaced
+            .iter()
+            .map(|file| (file.data_file_id, file.validity.end_order))
+            .collect::<Vec<_>>(),
+        vec![
+            (DataFileId(1), Some(after_compaction.order)),
+            (DataFileId(2), Some(after_compaction.order)),
+        ]
     );
     assert_eq!(
         list_data_file_changes(
@@ -672,7 +671,7 @@ fn given_file_column_stats_row_when_round_tripped_then_stats_are_preserved() {
 }
 
 #[test]
-fn given_file_column_stats_when_listed_by_table_column_then_lookup_index_bounds_scan() {
+fn given_file_column_stats_when_listed_by_table_column_then_its_rows_are_returned() {
     let catalog = CatalogId(7);
     let table = TableId(42);
     let column = ColumnId(3);
@@ -700,15 +699,4 @@ fn given_file_column_stats_when_listed_by_table_column_then_lookup_index_bounds_
     let rows = list_file_column_stats_for_table_column(&kv, catalog, table, column).unwrap();
 
     assert_eq!(rows, vec![stats]);
-}
-
-#[test]
-fn given_file_column_stats_when_lookup_key_is_decoded_then_key_is_readable() {
-    let key = file_column_stats_lookup_key(CatalogId(7), TableId(42), ColumnId(3), DataFileId(2));
-
-    let decoded = decode_key(&key).unwrap();
-
-    assert!(decoded.contains("catalog=7"));
-    assert!(decoded.contains("family=file-column-stats-lookup"));
-    assert!(decoded.contains("000000000000002a"));
 }

@@ -8,8 +8,6 @@ mod tests {
     #[cfg(feature = "foundationdb")]
     use crate::runtime_inline_rows::{ReadInlineRowsPayload, read_inline_rows_payload};
     #[cfg(feature = "foundationdb")]
-    use crate::runtime_mutable_catalog::RuntimeMutableCatalog;
-    #[cfg(feature = "foundationdb")]
     use crate::runtime_protocol::RuntimeCatalogBackend;
     #[cfg(feature = "foundationdb")]
     use crate::runtime_snapshot_range::ReadSnapshot;
@@ -25,37 +23,12 @@ mod tests {
         runtime_snapshot_range::ProposedCommitSnapshot,
     };
 
-    #[cfg(feature = "foundationdb")]
-    #[test]
-    fn given_prepared_recovery_when_commit_is_attempted_then_later_recovery_reads_fresh_state() {
-        let catalog = CatalogId(7_044);
-        let attempt = CommitAttemptId(99);
-        let mut kv = FakeOrderedCatalogKv::default();
-        let before = initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-        let _request = crate::store::begin_runtime_read_request(None);
-        current_catalog_state(&kv, catalog, Some(attempt)).unwrap();
-        assert_eq!(
-            crate::fdb_data_mutations::recover_committed_mutation(&kv, catalog, Some(attempt))
-                .unwrap(),
-            None
-        );
-        let mut batch = crate::KvBatch::new();
-        batch.put(
-            crate::conflict::commit_attempt_key(catalog, attempt),
-            crate::CommitAttemptRow::new(attempt, before.order).encode(),
-        );
-        kv.commit(batch).unwrap();
-        assert_eq!(
-            crate::fdb_data_mutations::recover_committed_mutation(&kv, catalog, Some(attempt))
-                .unwrap(),
-            None
-        );
-        crate::catalog_request_read_set::invalidate_after_mutation(catalog);
-        assert_eq!(
-            crate::fdb_data_mutations::recover_committed_mutation(&kv, catalog, Some(attempt))
-                .unwrap(),
-            Some(crate::DataMutationCommit::default())
-        );
+    fn loaded_catalog_state(
+        kv: &FakeOrderedCatalogKv,
+        catalog: CatalogId,
+    ) -> CatalogResult<CurrentCatalogState> {
+        let latest = latest_snapshot(kv, catalog)?.unwrap();
+        current_catalog_state(kv, catalog, latest)
     }
 
     #[test]
@@ -66,7 +39,7 @@ mod tests {
         let _request = crate::store::begin_runtime_read_request(None);
         let before = latest_snapshot(&kv, catalog).unwrap().unwrap();
         assert_eq!(
-            current_catalog_state(&kv, catalog, None)
+            loaded_catalog_state(&kv, catalog)
                 .unwrap()
                 .final_schema_version(false),
             0
@@ -80,7 +53,7 @@ mod tests {
         let after = latest_snapshot(&kv, catalog).unwrap().unwrap();
         assert_ne!(after.order, before.order);
         assert_eq!(
-            current_catalog_state(&kv, catalog, None)
+            loaded_catalog_state(&kv, catalog)
                 .unwrap()
                 .final_schema_version(false),
             1
@@ -150,7 +123,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = current_catalog_state(&kv, catalog, None).unwrap();
+        let state = loaded_catalog_state(&kv, catalog).unwrap();
 
         assert_eq!(state.final_schema_version(false), 1);
     }
@@ -158,7 +131,7 @@ mod tests {
     #[test]
     fn given_commit_attempt_payload_when_parsed_then_snapshots_and_intents_are_typed() {
         let intent = commit_attempt_intent(
-            b"read_snapshot\t7\ncommit_snapshot\t8\nrecovery_attempt\t00112233-4455-6677-8899-aabbccddeeff\nmetadata\tAddColumns\ncolumn\t1\t2\tb\tINTEGER\ttrue\t\t\t\tliteral\nmetadata\tChangeSortKeys\nsort\t1\t4\nsort_field\t1\t4\t0\tb\tduckdb\tASC\tNULLS_LAST\ninline\tRegisterInlineRows\ntable\t1\t0\tducklake_inlined_data_1_0\nrow\t0\ncompaction\tRewriteDeleteFiles\nrewrite\t1\t2\ti:1\ndata_mutation\nfile\t9\t1\tmain/t/file.parquet\t1\t128\t0\n",
+            b"read_snapshot\t7\ncommit_snapshot\t8\nrecovery_attempt\t00112233-4455-6677-8899-aabbccddeeff\nmetadata\tWriteColumns\ncolumn\t1\t2\tb\tINTEGER\ttrue\t\t\t\tliteral\nmetadata\tChangeSortKeys\nsort\t1\t4\nsort_field\t1\t4\t0\tb\tduckdb\tASC\tNULLS_LAST\ninline\tRegisterInlineRows\ntable\t1\t0\tducklake_inlined_data_1_0\nrow\t0\ncompaction\tRewriteDeleteFiles\nrewrite\t1\t2\ti:1\ndata_mutation\nfile\t9\t1\tmain/t/file.parquet\t1\t128\t0\n",
         )
         .unwrap();
 
@@ -171,7 +144,7 @@ mod tests {
         assert_eq!(intent.metadata_intents.len(), 2);
         assert_eq!(
             intent.metadata_intents[0].operation,
-            RuntimeMetadataOperation::AddColumns
+            RuntimeMetadataOperation::WriteColumns
         );
         assert_eq!(intent.inline_payloads.len(), 1);
         assert_eq!(
@@ -266,10 +239,15 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(99)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: Vec::new(),
             compaction_intents: Vec::new(),
             data_mutation_payload: payload.clone(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
         let guard = AllocationGuard::start(
             module_path!(),
@@ -299,10 +277,15 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(99)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: Vec::new(),
             compaction_intents: Vec::new(),
             data_mutation_payload: payload.clone(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
         let started = Instant::now();
         let output =
@@ -335,7 +318,8 @@ mod tests {
     }
 
     #[test]
-    fn given_replace_table_and_schema_intents_when_committed_then_recreated_table_is_visible() {
+    fn given_table_and_schema_recreated_in_one_commit_when_committed_then_recreated_table_is_visible()
+     {
         let catalog = CatalogId(1);
         let old_schema_id = SchemaId(2);
         let new_schema_id = SchemaId(5);
@@ -371,7 +355,7 @@ mod tests {
         .unwrap();
 
         let intent = commit_attempt_intent(
-            b"commit_snapshot\t11\nread_snapshot\t10\nmetadata\tCreateSchemas\nschema\t5\tnew-schema-uuid\ts1\tmain/s1/\t\nmetadata\tDropSchemas\nschema\t2\nmetadata\tReplaceTables\ndrop_table\t4\ntable\t6\t5\tnew-table-uuid\ttbl\tmain/s1/tbl/\t\ncolumn\t6\t1\ta\tdate\ttrue\t\t\t\tNULL\tliteral\n",
+            b"commit_snapshot\t11\nread_snapshot\t10\nmetadata\tCreateSchemas\nschema\t5\tnew-schema-uuid\ts1\tmain/s1/\t\nmetadata\tDropSchemas\nschema\t2\nmetadata\tDropTables\ntable\t4\nmetadata\tCreateTables\ntable\t6\t5\tnew-table-uuid\ttbl\tmain/s1/tbl/\t\ncolumn\t6\t1\ta\tdate\ttrue\t\t\t\tNULL\tliteral\n",
         )
         .unwrap();
 
@@ -665,7 +649,7 @@ mod tests {
         )
         .unwrap();
         let intent = commit_attempt_intent(
-            b"commit_snapshot\t2\nread_snapshot\t1\nmetadata\tAddColumns\ncolumn\t1\t4\tc1\tint32\tfalse\t3\t\tNULL\tliteral\ncolumn\t1\t8\tx\tstruct\ttrue\t3\t\tNULL\tliteral\ncolumn\t1\t9\ta\tint32\ttrue\t8\t\tNULL\tliteral\ncolumn\t1\t10\tb\tint32\ttrue\t8\t\tNULL\tliteral\ncolumn\t1\t11\tc\tint32\ttrue\t8\t\tNULL\tliteral\ncolumn\t1\t12\tk\tint32\ttrue\t8\t\tNULL\tliteral\n",
+            b"commit_snapshot\t2\nread_snapshot\t1\nmetadata\tWriteColumns\ncolumn\t1\t4\tc1\tint32\tfalse\t3\t\tNULL\tliteral\ncolumn\t1\t8\tx\tstruct\ttrue\t3\t\tNULL\tliteral\ncolumn\t1\t9\ta\tint32\ttrue\t8\t\tNULL\tliteral\ncolumn\t1\t10\tb\tint32\ttrue\t8\t\tNULL\tliteral\ncolumn\t1\t11\tc\tint32\ttrue\t8\t\tNULL\tliteral\ncolumn\t1\t12\tk\tint32\ttrue\t8\t\tNULL\tliteral\n",
         )
         .unwrap();
 
@@ -741,7 +725,7 @@ mod tests {
         )
         .unwrap();
         let intent = commit_attempt_intent(
-            b"commit_snapshot\t2\nread_snapshot\t1\nmetadata\tRenameColumns\ncolumn\t1\t2\tcol1_final\tint32\ttrue\t\t\t42\tliteral\n",
+            b"commit_snapshot\t2\nread_snapshot\t1\nmetadata\tWriteColumns\ncolumn\t1\t2\tcol1_final\tint32\ttrue\t\t\t42\tliteral\n",
         )
         .unwrap();
 
@@ -762,6 +746,58 @@ mod tests {
     }
 
     #[test]
+    fn given_one_attempt_that_drops_renames_and_nests_columns_when_committed_then_every_change_is_kept()
+     {
+        let catalog = CatalogId(1);
+        let table_id = TableId(1);
+        let mut kv = FakeOrderedCatalogKv::new();
+        initialize_catalog_if_absent(&mut kv, catalog).unwrap();
+        commit_create_table_row(
+            &mut kv,
+            catalog,
+            TableRow::with_catalog_metadata(
+                table_id,
+                SchemaId(0),
+                "table-uuid",
+                "t",
+                "main/t/",
+                vec![
+                    TableColumnRow::new(ColumnId(1), "a", "struct", true, None),
+                    TableColumnRow::new(ColumnId(2), "x", "int32", true, Some(ColumnId(1))),
+                    TableColumnRow::new(ColumnId(3), "b", "int32", true, None),
+                    TableColumnRow::new(ColumnId(4), "c", "int32", true, None),
+                ],
+                crate::CatalogOrderId::uuid_v7(0),
+            ),
+        )
+        .unwrap();
+        let intent = commit_attempt_intent(
+            b"commit_snapshot\t2\nread_snapshot\t1\nmetadata\tDropColumns\ncolumn\t1\t1\nmetadata\tWriteColumns\ncolumn\t1\t3\tc\tint32\tfalse\t\t\tNULL\tliteral\ncolumn\t1\t4\tb\tint64\ttrue\t\t\tNULL\tliteral\n",
+        )
+        .unwrap();
+
+        commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
+
+        let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
+        let table = load_table_at(&kv, catalog, table_id, latest.order)
+            .unwrap()
+            .unwrap();
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| {
+                (
+                    column.column_id.0,
+                    column.name.as_str(),
+                    column.column_type.as_str(),
+                    column.nulls_allowed,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(columns, [(3, "c", "int32", false), (4, "b", "int64", true)]);
+    }
+
+    #[test]
     fn given_commit_attempt_payload_with_two_data_mutations_when_parsed_then_rejects_it() {
         let error = commit_attempt_intent(
             b"commit_snapshot\t8\ndata_mutation\nfile\t9\t1\tmain/t/file-a.parquet\t1\t128\t0\ndata_mutation\nfile\t10\t1\tmain/t/file-b.parquet\t1\t128\t1\n",
@@ -779,17 +815,22 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(8)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: Vec::new(),
             compaction_intents: Vec::new(),
             data_mutation_payload: b"file\t9\t1\tmain/t/file.parquet\t1\t128\t0".to_vec(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let payload = payload_with_commit_header(
             &intent,
             "CommitDataMutation",
             &intent.data_mutation_payload,
-            include_read_snapshot_for_storage_intents(&intent),
+            true,
             true,
         )
         .unwrap();
@@ -810,18 +851,24 @@ mod tests {
                 author: Some("ducklake-user".to_owned()),
                 commit_message: Some(String::new()),
                 commit_extra_info: Some("{\"query_id\":\"audit-1\"}".to_owned()),
+                changes_made: Some("created_table:\"main\".\"created\"".to_owned()),
             },
+            schema_changed: false,
             metadata_intents: Vec::new(),
             compaction_intents: Vec::new(),
             data_mutation_payload: b"file\t9\t1\tmain/t/file.parquet\t1\t128\t0".to_vec(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let payload = payload_with_commit_header(
             &intent,
             "CommitDataMutation",
             &intent.data_mutation_payload,
-            include_read_snapshot_for_storage_intents(&intent),
+            true,
             true,
         )
         .unwrap();
@@ -833,13 +880,15 @@ mod tests {
     }
 
     #[test]
-    fn given_metadata_and_data_mutation_when_header_is_added_then_read_snapshot_stays_on_attempt() {
+    fn given_metadata_and_data_mutation_when_header_is_added_then_the_mutation_keeps_its_read_snapshot()
+     {
         let intent = RuntimeCommitAttemptIntent {
             snapshot_fence: None,
             read_snapshot: Some(DuckLakeSnapshotId(7)),
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(8)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::RenameTables,
                 payload: b"table\t1\trenamed".to_vec(),
@@ -847,20 +896,23 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: b"file\t9\t1\tmain/t/file.parquet\t1\t128\t0".to_vec(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let payload = payload_with_commit_header(
             &intent,
             "CommitDataMutation",
             &intent.data_mutation_payload,
-            include_read_snapshot_for_storage_intents(&intent),
+            true,
             true,
         )
         .unwrap();
         let text = std::str::from_utf8(&payload).unwrap();
 
-        assert!(text.starts_with("commit_snapshot\t8\n"));
-        assert!(!text.contains("read_snapshot\t7\n"));
+        assert!(text.starts_with("commit_snapshot\t8\nread_snapshot\t7\n"));
     }
 
     #[test]
@@ -912,7 +964,9 @@ mod tests {
                 author: Some("ducklake-user".to_owned()),
                 commit_message: Some(String::new()),
                 commit_extra_info: Some("{\"query_id\":\"audit-1\"}".to_owned()),
+                changes_made: Some("created_table:\"main\".\"created\"".to_owned()),
             },
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::CreateTables,
                 payload: b"table\t7\t0\ttable-uuid\tcreated\tmain/created/\t\ncolumn\t7\t0\ta\tINTEGER\ttrue\t\t\t\tNULL\tliteral"
@@ -921,6 +975,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -954,6 +1012,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(1)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::CreateSchemas,
@@ -968,6 +1027,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1000,13 +1063,14 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
-                    operation: RuntimeMetadataOperation::AddColumns,
+                    operation: RuntimeMetadataOperation::WriteColumns,
                     payload: b"column\t1\t1\tj\tINTEGER\ttrue\t\t\t42\tliteral".to_vec(),
                 },
                 RuntimeMetadataIntent {
-                    operation: RuntimeMetadataOperation::RenameColumns,
+                    operation: RuntimeMetadataOperation::WriteColumns,
                     payload: b"column\t1\t0\trenamed_i\tINTEGER\ttrue\t\t\tNULL\tliteral".to_vec(),
                 },
                 RuntimeMetadataIntent {
@@ -1018,6 +1082,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1047,9 +1115,10 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
-                    operation: RuntimeMetadataOperation::AddColumns,
+                    operation: RuntimeMetadataOperation::WriteColumns,
                     payload: b"column\t1\t2\tk\tINTEGER\ttrue\t\t\tNULL\tliteral".to_vec(),
                 },
                 RuntimeMetadataIntent {
@@ -1061,6 +1130,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1088,9 +1161,10 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
-                    operation: RuntimeMetadataOperation::ChangeColumnTypes,
+                    operation: RuntimeMetadataOperation::WriteColumns,
                     payload: b"column\t1\t0\ti\tBIGINT\ttrue\t\t\tNULL\tliteral".to_vec(),
                 },
                 RuntimeMetadataIntent {
@@ -1102,6 +1176,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1130,6 +1208,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::RenameTables,
@@ -1150,6 +1229,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1184,6 +1267,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(3)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::RenameTables,
                 payload: b"table\t1\texisting".to_vec(),
@@ -1191,6 +1275,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let error = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap_err();
@@ -1212,6 +1300,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(1)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::CreateTables,
@@ -1219,7 +1308,7 @@ mod tests {
                         .to_vec(),
                 },
                 RuntimeMetadataIntent {
-                    operation: RuntimeMetadataOperation::AddColumns,
+                    operation: RuntimeMetadataOperation::WriteColumns,
                     payload: b"column\t7\t1\tb\tINTEGER\ttrue\t\t\tNULL\tliteral".to_vec(),
                 },
                 RuntimeMetadataIntent {
@@ -1232,6 +1321,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1239,12 +1332,12 @@ mod tests {
         assert_eq!(changed.changed_table_count, 1);
         assert_eq!(changed.created_tables.len(), 1);
         assert_eq!(changed.created_tables[0].table_id, table_id);
-        assert_eq!(changed.created_tables[0].name, "created");
         let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
         assert_eq!(latest.sequence, RawSnapshotSequence(1));
         let table = load_table_at(&kv, catalog, table_id, latest.order)
             .unwrap()
             .unwrap();
+        assert_eq!(table.name, "created");
         assert_eq!(table.columns.len(), 2);
         assert_eq!(table.columns[1].name, "b");
         assert_eq!(table.sort.unwrap().fields[0].expression, "b");
@@ -1270,6 +1363,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::CreateTables,
@@ -1284,6 +1378,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1321,6 +1419,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(1)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::CreateTables,
                 payload: b"table\t1\t0\tsecond-table-uuid\ttest2\tmain/test2/\t\ncolumn\t1\t1\ts\tVARCHAR\ttrue\t\t\t\tNULL\tliteral"
@@ -1329,6 +1428,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1371,12 +1474,12 @@ mod tests {
         .unwrap();
         let compaction = remap_compaction_payload(
             RuntimeCompactionOperation::RewriteDeleteFiles,
-            b"source_file\t1\t10\nfile\t0\t1\tmain/test2/rewrite.parquet\t1\t128\t0\nfile_partition\t0\t1\t0\tus\nfile_column_stats\t0\t1\t1\t1\t0\ta\tz\t\n",
+            b"source_file\t1\t10\nfile\t0\t1\tmain/test2/rewrite.parquet\t1\t128\t0\t\t\t\t\t\nfile_partition\t0\t1\t0\tus\nfile_column_stats\t0\t1\t1\t1\t0\ta\tz\t\t\t\t\n",
             &remaps,
         )
         .unwrap();
         let data = remap_data_mutation_payload(
-            b"file\t0\t1\tmain/test2/file.parquet\t1\t128\t0\nfile_partition_set\t0\t1\t3\nfile_partition\t0\t1\t0\tus\nfile_column_stats\t0\t1\t1\t1\t0\ta\tz\t\ninline_table\tducklake_inlined_data_1_1\t1\n",
+            b"file\t0\t1\tmain/test2/file.parquet\t1\t128\t0\nfile_partition_set\t0\t1\t3\nfile_partition\t0\t1\t0\tus\nfile_column_stats\t0\t1\t1\t1\t0\ta\tz\t\t\t\t\ninline_table\tducklake_inlined_data_1_1\t1\n",
             &remaps,
         )
         .unwrap();
@@ -1388,11 +1491,11 @@ mod tests {
         assert!(compaction.contains("source_file\t2\t10"));
         assert!(compaction.contains("file\t0\t2\tmain/test2/rewrite.parquet"));
         assert!(compaction.contains("file_partition\t0\t2\t0\tus"));
-        assert!(compaction.contains("file_column_stats\t0\t2\t1\t1\t0\ta\tz\t"));
+        assert!(compaction.contains("file_column_stats\t0\t2\t1\t1\t0\ta\tz\t\t\t\t"));
         assert!(data.contains("file\t0\t2\tmain/test2/file.parquet"));
         assert!(data.contains("file_partition_set\t0\t2\t3"));
         assert!(data.contains("file_partition\t0\t2\t0\tus"));
-        assert!(data.contains("file_column_stats\t0\t2\t1\t1\t0\ta\tz\t"));
+        assert!(data.contains("file_column_stats\t0\t2\t1\t1\t0\ta\tz\t\t\t\t"));
         assert!(data.contains("inline_table\tducklake_inlined_data_2_1\t1"));
     }
 
@@ -1439,7 +1542,6 @@ mod tests {
                     ReadInlineRowsPayload {
                         table_name: table_name.to_owned(),
                         snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                        include_flushed: false,
                         include_deleted: false,
                     },
                 )?;
@@ -1527,16 +1629,24 @@ mod tests {
             commit_attempt(
                 RuntimeCatalogBackend::FoundationDb,
                 catalog,
-                b"commit_snapshot\t3\nread_snapshot\t2\ncompaction\tMergeAdjacentFiles\nsource_file\t1\t0\nsource_file\t2\t1\nfile\t11\t1\tmain/users/merged.parquet\t1\t128\t0\nfile\t21\t2\tmain/groups/merged.parquet\t1\t128\t0\n", None,)?;
+                b"commit_snapshot\t3\nread_snapshot\t2\ncompaction\tMergeAdjacentFiles\nsource_file\t1\t10\nsource_file\t2\t20\nfile\t11\t1\tmain/users/merged.parquet\t1\t128\t0\t\t\t\t\t\nfile\t21\t2\tmain/groups/merged.parquet\t1\t128\t0\t\t\t\t\t\n", None,)?;
 
-            let latest =
-                latest_snapshot(&kv, catalog)?.ok_or(CatalogError::NotFound("snapshot"))?;
+            let snapshots = crate::list_all_snapshots(&kv, catalog)?;
+            let [_, _, appended, latest] = snapshots.as_slice() else {
+                panic!("expected four snapshots, got {snapshots:?}");
+            };
             assert_eq!(latest.sequence, RawSnapshotSequence(3));
-            for (table_id, expected_file_id) in [(TableId(1), 2), (TableId(2), 3)] {
+            for (table_id, expected_file_id) in [(TableId(1), 22), (TableId(2), 21)] {
                 let files = crate::list_data_files_at(&kv, catalog, table_id, latest.order)?;
                 assert_eq!(files.len(), 1);
                 assert_eq!(files[0].data_file_id.0, expected_file_id);
-                assert_eq!(files[0].validity.begin_order, latest.order);
+                // The merged file stores the source rows for every snapshot.
+                assert_eq!(files[0].validity.begin_order, appended.order);
+                assert_eq!(files[0].published_order, Some(latest.order));
+                assert_eq!(
+                    crate::list_data_files_at(&kv, catalog, table_id, appended.order)?,
+                    files
+                );
             }
             Ok(())
         })();
@@ -1663,7 +1773,6 @@ mod tests {
                 ReadInlineRowsPayload {
                     table_name: "ducklake_inlined_data_2_0".to_owned(),
                     snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                    include_flushed: false,
                     include_deleted: false,
                 },
             )?;
@@ -1711,7 +1820,6 @@ mod tests {
                 ReadInlineRowsPayload {
                     table_name: "ducklake_inlined_data_1_0".to_owned(),
                     snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(3))),
-                    include_flushed: false,
                     include_deleted: false,
                 },
             )?;
@@ -1728,7 +1836,6 @@ mod tests {
                 ReadInlineRowsPayload {
                     table_name: "ducklake_inlined_data_1_0".to_owned(),
                     snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
-                    include_flushed: false,
                     include_deleted: false,
                 },
             )?;
@@ -1773,7 +1880,7 @@ mod tests {
         let prefix = unique_prefix("commit-attempt-inline-remap");
         set_env("AUX_DUCKLAKE_FDB_PREFIX", &prefix);
         let first_commit = b"commit_snapshot\t1\nread_snapshot\t0\nmetadata\tCreateTables\ntable\t1\t0\tfirst-table-uuid\ttest\tmain/test/\t\ncolumn\t1\t1\ti\tINTEGER\ttrue\t\t\t\tNULL\tliteral\ninline\tRegisterInlineTables\ntable\t1\t1\tducklake_inlined_data_1_1\ninline\tRegisterInlineRows\ntable\t1\t1\tducklake_inlined_data_1_1\nrow\t0\ti:42\n";
-        let second_commit = b"commit_snapshot\t1\nread_snapshot\t0\nmetadata\tCreateTables\ntable\t1\t0\tsecond-table-uuid\ttest2\tmain/test2/\t\ncolumn\t1\t1\ts\tVARCHAR\ttrue\t\t\t\tNULL\tliteral\ninline\tRegisterInlineTables\ntable\t1\t1\tducklake_inlined_data_1_1\ninline\tRegisterInlineRows\ntable\t1\t1\tducklake_inlined_data_1_1\nrow\t0\ts:68656c6c6f\n";
+        let second_commit = b"commit_snapshot\t2\nread_snapshot\t0\nmetadata\tCreateTables\ntable\t1\t0\tsecond-table-uuid\ttest2\tmain/test2/\t\ncolumn\t1\t1\ts\tVARCHAR\ttrue\t\t\t\tNULL\tliteral\ninline\tRegisterInlineTables\ntable\t1\t1\tducklake_inlined_data_1_1\ninline\tRegisterInlineRows\ntable\t1\t1\tducklake_inlined_data_1_1\nrow\t0\ts:68656c6c6f\n";
 
         let result = (|| -> CatalogResult<()> {
             let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes())?;
@@ -1792,7 +1899,7 @@ mod tests {
             )?;
             let output = decode_test_text(output)
                 .map_err(|error| CatalogError::Decode(error.to_string()))?;
-            assert!(output.contains("created_table\t1\t2\t0\ttest2"));
+            assert!(output.contains("created_table\t1\t2\n"));
 
             let latest =
                 latest_snapshot(&kv, catalog)?.ok_or(CatalogError::NotFound("snapshot"))?;
@@ -1813,15 +1920,14 @@ mod tests {
                 catalog,
                 ReadInlineRowsPayload {
                     table_name: "ducklake_inlined_data_2_1".to_owned(),
-                    snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(1))),
-                    include_flushed: false,
+                    snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(2))),
                     include_deleted: false,
                 },
             )?;
             let inline_rows = decode_test_text(inline_rows)
                 .map_err(|error| CatalogError::Decode(error.to_string()))?;
             assert!(
-                inline_rows.contains("row_change\t1\t\t0\ts:68656c6c6f"),
+                inline_rows.contains("row_change\t2\t\t0\ts:68656c6c6f"),
                 "{inline_rows}"
             );
             Ok(())
@@ -1850,6 +1956,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(3)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::ChangePartitionKeys,
                 payload: b"partition\t1\t11\npartition_field\t1\t11\t0\t0\tidentity\npartition\t2\t22\npartition_field\t2\t22\t0\t0\tidentity"
@@ -1858,6 +1965,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1905,6 +2016,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::ChangePartitionKeys,
                 payload: b"partition\t1\t11".to_vec(),
@@ -1912,6 +2024,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -1937,6 +2053,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::ChangePartitionKeys,
                 payload: b"partition\t1\t11\npartition_field\t1\t11\t0\t0\tidentity".to_vec(),
@@ -1944,6 +2061,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
         commit_metadata_intents_with_kv(&mut kv, catalog, &first).unwrap();
         let second = RuntimeCommitAttemptIntent {
@@ -1952,6 +2073,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(3)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::ChangePartitionKeys,
                 payload: b"partition\t1\t12\npartition_field\t1\t12\t0\t1\tidentity".to_vec(),
@@ -1959,6 +2081,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let error = commit_metadata_intents_with_kv(&mut kv, catalog, &second).unwrap_err();
@@ -1971,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn given_metadata_commit_is_retried_when_change_already_matches_then_storage_accepts_it() {
+    fn given_partition_changed_after_read_when_same_change_is_committed_then_storage_rejects_it() {
         let catalog = CatalogId(1);
         let table_id = TableId(1);
         let mut kv = FakeOrderedCatalogKv::new();
@@ -1983,6 +2109,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::ChangePartitionKeys,
                 payload: b"partition\t1\t11\npartition_field\t1\t11\t0\t0\tidentity".to_vec(),
@@ -1990,10 +2117,21 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
         commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
 
-        commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
+        let error = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("table metadata changed after read snapshot"),
+            "{error}"
+        );
 
         let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
         let table = load_table_at(&kv, catalog, table_id, latest.order)
@@ -2026,6 +2164,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::CreateTables,
@@ -2041,6 +2180,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let result = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -2104,6 +2247,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::CreateTables,
@@ -2118,12 +2262,21 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
-        let mut runtime_kv = RuntimeMutableCatalog::FoundationDb(kv.clone());
+        let request = crate::fdb_commit_unit::FdbCommitRequest::standalone(catalog, None);
 
-        let changed = commit_metadata_intents_with_kv(&mut runtime_kv, catalog, &intent).unwrap();
+        kv.commit_unit(&request, |unit| {
+            let current = current_catalog_state(&unit.kv, catalog, unit.require_latest()?.clone())?;
+            let (changes, result) = plan_metadata_intents(&unit.kv, catalog, &intent, &current)?;
+            assert_eq!(result.changed_table_count, 2);
+            crate::fdb_metadata_commit::stage_metadata_changes(unit, changes)
+        })
+        .unwrap();
 
-        assert_eq!(changed.changed_table_count, 2);
         let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
         assert_eq!(latest.sequence, RawSnapshotSequence(2));
         let current_tables = list_tables_at(&kv, catalog, latest.order).unwrap();
@@ -2154,13 +2307,14 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(2)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![
                 RuntimeMetadataIntent {
                     operation: RuntimeMetadataOperation::DropColumns,
                     payload: b"column\t1\t1".to_vec(),
                 },
                 RuntimeMetadataIntent {
-                    operation: RuntimeMetadataOperation::AddColumns,
+                    operation: RuntimeMetadataOperation::WriteColumns,
                     payload: b"column\t1\t2\tb\tINTEGER\ttrue\t\t\tNULL\tliteral".to_vec(),
                 },
                 RuntimeMetadataIntent {
@@ -2172,6 +2326,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();
@@ -2204,6 +2362,7 @@ mod tests {
             proposed_commit_snapshot: ProposedCommitSnapshot::new(CommitAttemptId(1)),
             recovery_attempt_id: None,
             commit_metadata: SnapshotCommitMetadata::default(),
+            schema_changed: false,
             metadata_intents: vec![RuntimeMetadataIntent {
                 operation: RuntimeMetadataOperation::CreateTables,
                 payload: b"table\t9\t0\tnested-types\tdata_types\tmain/data_types/\t\ncolumn\t9\t1\tdate_ar\tDATE[]\ttrue\t\t\t\tNULL\tliteral\ncolumn\t9\t2\telement\tDATE\ttrue\t1\t\t\tNULL\tliteral\ncolumn\t9\t3\tdou_ar\tDOUBLE[]\ttrue\t\t\t\tNULL\tliteral\ncolumn\t9\t4\telement\tDOUBLE\ttrue\t3\t\t\tNULL\tliteral"
@@ -2212,6 +2371,10 @@ mod tests {
             compaction_intents: Vec::new(),
             data_mutation_payload: Vec::new(),
             inline_payloads: Vec::new(),
+            column_mapping_payload: Vec::new(),
+            config_option_payload: Vec::new(),
+            reserved_id_payload: Vec::new(),
+            expired_snapshots: Vec::new(),
         };
 
         let changed = commit_metadata_intents_with_kv(&mut kv, catalog, &intent).unwrap();

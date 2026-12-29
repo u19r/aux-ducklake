@@ -4,9 +4,9 @@ use crate::{
     CatalogCacheNamespace, CatalogError, CatalogId, CatalogOrderId, CatalogResult,
     OrderedCatalogKv, RangeDirection, SnapshotRow,
     keys::{
-        catalog_file_stats_version_key, catalog_snapshot_version_key, conflict_max_catalog_id_key,
-        conflict_max_file_id_key, conflict_watermarks_initialized_key, current_schema_version_key,
-        latest_snapshot_row_key, snapshot_prefix,
+        catalog_snapshot_version_key, conflict_max_catalog_id_key, conflict_max_file_id_key,
+        conflict_watermarks_initialized_key, current_schema_version_key, latest_snapshot_row_key,
+        maintenance_version_key, snapshot_prefix,
     },
 };
 
@@ -27,28 +27,34 @@ struct CatalogPreparation {
 
 #[derive(Clone, Copy)]
 pub(crate) enum CatalogHeaderProjection {
-    Mutation(Option<crate::CommitAttemptId>),
     Conflict,
     Catalog,
-    FileStatistics,
 }
 
 impl CatalogHeaderProjection {
-    fn build_keys(self, catalog: CatalogId) -> Vec<Vec<u8>> {
+    fn build_keys(self, kv: &impl OrderedCatalogKv, catalog: CatalogId) -> Vec<Vec<u8>> {
         let mut keys = vec![latest_snapshot_row_key(catalog)];
         keys.extend(match self {
-            Self::Mutation(recovery) => std::iter::once(current_schema_version_key(catalog))
-                .chain(recovery.map(|id| crate::conflict::commit_attempt_key(catalog, id)))
-                .collect(),
             Self::Conflict => vec![
                 conflict_watermarks_initialized_key(catalog),
                 conflict_max_catalog_id_key(catalog),
                 conflict_max_file_id_key(catalog),
                 current_schema_version_key(catalog),
+                maintenance_version_key(),
+                catalog_snapshot_version_key(catalog),
             ],
             Self::Catalog => vec![catalog_snapshot_version_key(catalog)],
-            Self::FileStatistics => vec![catalog_file_stats_version_key(catalog)],
         });
+        #[cfg(feature = "foundationdb")]
+        if matches!(self, Self::Conflict) {
+            keys.extend(
+                crate::read_result_cache::watched_tables(kv, catalog)
+                    .into_iter()
+                    .map(|table| crate::keys::table_version_key(catalog, table)),
+            );
+        }
+        #[cfg(not(feature = "foundationdb"))]
+        let _ = kv;
         keys
     }
 }
@@ -106,6 +112,26 @@ pub(crate) fn remember_snapshot(
     });
 }
 
+/// Keeps what a commit unit read first, for the steps of that unit.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn remember_unit_header(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    snapshot: Option<SnapshotRow>,
+    schema_version: Option<Vec<u8>>,
+) {
+    REQUEST_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            let read = reads.entry(build_read_key(kv, catalog)).or_default();
+            read.snapshot = Some(snapshot.clone());
+            read.preparation = Some(CatalogPreparation {
+                snapshot,
+                values: BTreeMap::from([(current_schema_version_key(catalog), schema_version)]),
+            });
+        }
+    });
+}
+
 pub(crate) fn fetch_latest_snapshot(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -118,7 +144,7 @@ pub(crate) fn fetch_preparation_snapshot(
     catalog: CatalogId,
     projection: CatalogHeaderProjection,
 ) -> CatalogResult<Option<SnapshotRow>> {
-    let keys = projection.build_keys(catalog);
+    let keys = projection.build_keys(kv, catalog);
     if let Some(snapshot) = find_prepared_snapshot(kv, catalog, &keys) {
         crate::runtime_metrics::record_runtime_measurement("read_set.header_reuse", 1, 0);
         return Ok(snapshot);

@@ -6,18 +6,18 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
     CatalogError, CatalogId, CatalogResult, KvBatch, MutableCatalogKv, OrderedCatalogKv,
     RangeDirection, RawSnapshotSequence, SnapshotRow,
     conflict_watermarks::stage_conflict_watermarks_initialized,
     ids::{CatalogOrderId, CatalogOrderKind},
     keys::{
-        decode_snapshot_timestamp_key, latest_snapshot_row_key, raw_snapshot_row_key, snapshot_key,
-        snapshot_prefix, snapshot_timestamp_key, snapshot_timestamp_prefix,
+        decode_snapshot_timestamp_key, latest_snapshot_row_key, prefix_end, raw_snapshot_row_key,
+        snapshot_key, snapshot_prefix, snapshot_timestamp_key, snapshot_timestamp_prefix,
     },
     runtime_metrics::RuntimeMetricStage,
+    snapshot_expiry::SnapshotExpiry,
+    snapshot_keys::snapshot_timestamp_scan_start,
 };
 #[cfg(feature = "runtime-metrics")]
 use crate::{
@@ -55,38 +55,12 @@ macro_rules! record_snapshot_list_callsite {
     }};
 }
 
-#[cfg(not(test))]
-static LATEST_SNAPSHOT_CACHE: OnceLock<
-    BoundedCache<(crate::CatalogCacheNamespace, CatalogId), Option<SnapshotRow>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-static SNAPSHOT_LIST_CACHE: OnceLock<
-    BoundedCache<(crate::CatalogCacheNamespace, CatalogId), Vec<SnapshotRow>>,
-> = OnceLock::new();
-
 pub(crate) fn invalidate_runtime_read_context(catalog: CatalogId) {
     crate::catalog_request_read_set::invalidate_after_mutation(catalog);
     #[cfg(not(test))]
     {
-        if let Some(cache) = LATEST_SNAPSHOT_CACHE.get() {
-            cache.retain(|(namespace, cached_catalog), _| {
-                *cached_catalog != catalog || namespace.has_read_context()
-            });
-        }
-        if let Some(cache) = SNAPSHOT_LIST_CACHE.get() {
-            cache.retain(|(namespace, cached_catalog), _| {
-                *cached_catalog != catalog || namespace.has_read_context()
-            });
-        }
-        crate::runtime_read_context::invalidate_catalog_read_context(catalog);
-        crate::runtime_read_context::invalidate_inline_deletion_read_context(catalog);
-        crate::runtime_file_listing::invalidate_file_listing_read_context(catalog);
         crate::table_store::invalidate_runtime_table_read_context(catalog);
-        crate::inline_data::invalidate_inline_table_payload_read_context(catalog);
         crate::runtime_inline_rows::invalidate_inline_read_context(catalog);
-        crate::delete_change_feed::invalidate_delete_change_feed_context(catalog);
-        crate::runtime_snapshots::invalidate_runtime_snapshot_context(catalog);
     }
 }
 
@@ -101,7 +75,10 @@ pub(crate) fn invalidate_runtime_read_context(catalog: CatalogId) {
 /// the file/inline payload captured before a concurrent mutation.
 pub(crate) fn invalidate_runtime_read_context_snapshot(catalog: CatalogId, read_context_id: u64) {
     #[cfg(feature = "foundationdb")]
-    crate::runtime_read_versions::invalidate_context(read_context_id);
+    {
+        crate::runtime_read_versions::invalidate_context(read_context_id);
+        crate::read_result_cache::unpin_state(catalog, read_context_id);
+    }
     if let Ok(mut caches) = runtime_read_context_snapshot_caches().lock() {
         caches.retain(|key, _| key.catalog != catalog || key.read_context_id != read_context_id);
     }
@@ -115,12 +92,19 @@ struct RuntimeReadContextKey {
     read_context_id: u64,
 }
 
+#[derive(Clone)]
+struct PinnedSnapshot {
+    row: Option<SnapshotRow>,
+    /// The FoundationDB version that `row` was read at.
+    read_version: Option<i64>,
+}
+
 static RUNTIME_READ_CONTEXT_SNAPSHOT_CACHES: OnceLock<
-    Mutex<BTreeMap<RuntimeReadContextKey, Option<SnapshotRow>>>,
+    Mutex<BTreeMap<RuntimeReadContextKey, PinnedSnapshot>>,
 > = OnceLock::new();
 
 fn runtime_read_context_snapshot_caches()
--> &'static Mutex<BTreeMap<RuntimeReadContextKey, Option<SnapshotRow>>> {
+-> &'static Mutex<BTreeMap<RuntimeReadContextKey, PinnedSnapshot>> {
     RUNTIME_READ_CONTEXT_SNAPSHOT_CACHES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -147,6 +131,8 @@ pub(crate) fn end_runtime_read_context(
     if let Ok(mut caches) = runtime_read_context_snapshot_caches().lock() {
         caches.remove(&key);
     }
+    #[cfg(feature = "foundationdb")]
+    crate::read_result_cache::unpin_state(catalog, read_context_id);
     crate::catalog_request_read_set::end_context(namespace, catalog, read_context_id);
 }
 
@@ -292,18 +278,30 @@ fn find_cached_snapshot(
                 catalog,
                 read_context_id,
             ))
+            .map(|pinned| pinned.row.clone())
     {
         crate::catalog_request_read_set::remember_snapshot(kv, catalog, snapshot.clone());
-        return Ok(Some(snapshot.clone()));
-    }
-    #[cfg(not(test))]
-    if active_runtime_read_context_id().is_none()
-        && runtime_read_context_enabled()
-        && let Some(snapshot) = latest_snapshot_cache().get(cache_key)
-    {
         return Ok(Some(snapshot));
     }
     Ok(None)
+}
+
+/// The version that the active read context read its latest snapshot at. It is
+/// 0 when that is not known, so that anything counts as newer.
+pub(crate) fn pinned_read_version(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+) -> CatalogResult<Option<i64>> {
+    let Some(read_context_id) = active_runtime_read_context_id() else {
+        return Ok(None);
+    };
+    latest_snapshot(kv, catalog)?;
+    let key = runtime_read_context_key(kv.catalog_cache_namespace(), catalog, read_context_id);
+    let caches = runtime_read_context_snapshot_caches().lock().map_err(|_| {
+        CatalogError::Backend("runtime read-context snapshot registry is unavailable".to_owned())
+    })?;
+    let version = caches.get(&key).and_then(|pinned| pinned.read_version);
+    Ok(Some(version.unwrap_or(0)))
 }
 
 fn pin_latest_snapshot(
@@ -321,19 +319,22 @@ fn pin_latest_snapshot(
         })?;
         match caches.entry(key) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(snapshot.clone());
+                #[cfg(feature = "foundationdb")]
+                let read_version = crate::runtime_read_versions::request_version(cache_key.0);
+                #[cfg(not(feature = "foundationdb"))]
+                let read_version = None;
+                entry.insert(PinnedSnapshot {
+                    row: snapshot.clone(),
+                    read_version,
+                });
                 snapshot
             }
-            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::btree_map::Entry::Occupied(entry) => entry.get().row.clone(),
         }
     } else {
         snapshot
     };
     crate::catalog_request_read_set::remember_snapshot(kv, catalog, result.clone());
-    #[cfg(not(test))]
-    if active_runtime_read_context_id().is_none() && runtime_read_context_enabled() {
-        latest_snapshot_cache().insert(cache_key, result.clone());
-    }
     Ok(result)
 }
 
@@ -380,14 +381,16 @@ pub fn list_snapshots(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<SnapshotRow>> {
-    #[cfg(not(test))]
-    let cache_key = (kv.catalog_cache_namespace(), catalog);
-    #[cfg(not(test))]
-    if runtime_read_context_enabled()
-        && let Some(snapshots) = snapshot_list_cache().get(cache_key)
-    {
-        return Ok(snapshots);
-    }
+    load_snapshots(kv, catalog)
+}
+
+/// The retained snapshots, read again. A decision to remove something reads
+/// them after what it removes: a cached list can lack a snapshot that uses it.
+#[track_caller]
+pub(crate) fn load_snapshots(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+) -> CatalogResult<Vec<SnapshotRow>> {
     let started = RuntimeMetricStage::start();
     let mut rows = kv
         .scan_prefix(
@@ -400,10 +403,6 @@ pub fn list_snapshots(
         .collect::<CatalogResult<Vec<_>>>()?;
     rows.sort_by_key(|snapshot| snapshot.order);
     record_snapshot_list_callsite!("list_snapshots", started);
-    #[cfg(not(test))]
-    if runtime_read_context_enabled() {
-        snapshot_list_cache().insert(cache_key, rows.clone());
-    }
     Ok(rows)
 }
 
@@ -426,21 +425,8 @@ pub fn list_all_snapshots(
     rows
 }
 
-#[cfg(not(test))]
-fn latest_snapshot_cache()
--> &'static BoundedCache<(crate::CatalogCacheNamespace, CatalogId), Option<SnapshotRow>> {
-    static_bounded_cache(&LATEST_SNAPSHOT_CACHE, 16)
-}
-
-#[cfg(not(test))]
-fn snapshot_list_cache()
--> &'static BoundedCache<(crate::CatalogCacheNamespace, CatalogId), Vec<SnapshotRow>> {
-    static_bounded_cache(&SNAPSHOT_LIST_CACHE, 16)
-}
-
 pub(crate) fn runtime_read_context_enabled() -> bool {
     active_runtime_read_context_id().is_some()
-        || std::env::var_os("AUX_DUCKLAKE_BENCHMARK_RUNTIME_READ_CONTEXT").is_some()
 }
 
 #[cfg(feature = "runtime-metrics")]
@@ -467,19 +453,15 @@ pub fn list_snapshots_older_than(
     catalog: CatalogId,
     older_than_micros: i64,
 ) -> CatalogResult<Vec<SnapshotRow>> {
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(
+    kv.scan_range(
         &snapshot_timestamp_prefix(catalog),
+        &snapshot_timestamp_scan_start(catalog, older_than_micros),
         RangeDirection::Forward,
         usize::MAX,
-    )? {
-        let (created_at_micros, _) = decode_snapshot_timestamp_key(catalog, &item.key)?;
-        if created_at_micros >= older_than_micros {
-            break;
-        }
-        rows.push(decode_timestamp_snapshot(catalog, &item)?);
-    }
-    Ok(rows)
+    )?
+    .iter()
+    .map(|item| decode_timestamp_snapshot(catalog, item))
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,43 +476,40 @@ pub fn snapshot_by_timestamp(
     timestamp_micros: i64,
     bound: SnapshotTimestampBound,
 ) -> CatalogResult<Option<SnapshotRow>> {
-    #[cfg(not(test))]
-    if runtime_read_context_enabled() {
-        return Ok(
-            crate::runtime_snapshots::SnapshotReadContext::for_current_catalog(kv, catalog)?
-                .snapshot_at_timestamp(timestamp_micros, bound),
-        );
-    }
-    let mut selected = None;
-    for item in kv.scan_prefix(
-        &snapshot_timestamp_prefix(catalog),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let (created_at_micros, _) = decode_snapshot_timestamp_key(catalog, &item.key)?;
-        match bound {
-            SnapshotTimestampBound::Lower => {
-                if created_at_micros < timestamp_micros {
-                    continue;
-                }
-                return decode_timestamp_snapshot(catalog, &item).map(Some);
-            }
-            SnapshotTimestampBound::Upper => {
-                if created_at_micros > timestamp_micros {
-                    break;
-                }
-                selected = Some(decode_timestamp_snapshot(catalog, &item)?);
-            }
-        }
-    }
-    Ok(selected)
+    let prefix = snapshot_timestamp_prefix(catalog);
+    let (start, end, direction) = match bound {
+        SnapshotTimestampBound::Lower => (
+            snapshot_timestamp_scan_start(catalog, timestamp_micros),
+            prefix_end(&prefix),
+            RangeDirection::Forward,
+        ),
+        SnapshotTimestampBound::Upper => (
+            prefix.clone(),
+            timestamp_micros.checked_add(1).map_or_else(
+                || prefix_end(&prefix),
+                |next| snapshot_timestamp_scan_start(catalog, next),
+            ),
+            RangeDirection::Reverse,
+        ),
+    };
+    kv.scan_range(&start, &end, direction, 1)?
+        .first()
+        .map(|item| decode_timestamp_snapshot(catalog, item))
+        .transpose()
 }
 
+/// The commit with this snapshot id, also after the snapshot expired.
 pub fn snapshot_by_raw_sequence(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     raw_sequence: RawSnapshotSequence,
 ) -> CatalogResult<Option<SnapshotRow>> {
+    // Most reads name the snapshot that their transaction already pinned.
+    if let Some(Some(latest)) = find_cached_snapshot(kv, catalog)?
+        && latest.sequence == raw_sequence
+    {
+        return Ok(Some(latest));
+    }
     kv.get(&raw_snapshot_row_key(catalog, raw_sequence))?
         .map(|value| decode_latest_snapshot_value(&value))
         .transpose()
@@ -544,34 +523,16 @@ pub fn expire_snapshots(
     if raw_sequences.is_empty() {
         return Ok(Vec::new());
     }
-    let latest = latest_snapshot(kv, catalog)?.ok_or(crate::CatalogError::NotFound("snapshot"))?;
-    let snapshots = list_snapshots(kv, catalog)?;
-    let mut snapshots_by_sequence = BTreeMap::<RawSnapshotSequence, Vec<SnapshotRow>>::new();
-    for snapshot in snapshots {
-        snapshots_by_sequence
-            .entry(snapshot.sequence)
-            .or_default()
-            .push(snapshot);
+    let ranges = raw_sequences
+        .iter()
+        .map(|sequence| *sequence..=*sequence)
+        .collect::<Vec<_>>();
+    let expiry = SnapshotExpiry::plan(kv, catalog, &ranges)?;
+    let expired = expiry.snapshots.clone();
+    if !expired.is_empty() {
+        kv.commit(expiry.into_batch(catalog))?;
+        invalidate_runtime_read_context(catalog);
     }
-    let mut expired = Vec::new();
-    let mut batch = KvBatch::new();
-    for raw_sequence in raw_sequences {
-        if *raw_sequence == latest.sequence {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "cannot expire latest snapshot {}",
-                latest.sequence
-            )));
-        }
-        let Some(sequence_snapshots) = snapshots_by_sequence.get(raw_sequence) else {
-            continue;
-        };
-        for snapshot in sequence_snapshots {
-            stage_delete_snapshot(&mut batch, catalog, snapshot);
-            expired.push(snapshot.clone());
-        }
-    }
-    kv.commit(batch)?;
-    invalidate_runtime_read_context(catalog);
     Ok(expired)
 }
 
@@ -663,15 +624,7 @@ pub(crate) fn decode_latest_snapshot_value(value: &[u8]) -> CatalogResult<Snapsh
     Ok(row)
 }
 
-fn stage_delete_snapshot(batch: &mut KvBatch, catalog: CatalogId, snapshot: &SnapshotRow) {
-    batch.delete(snapshot_timestamp_key(
-        catalog,
-        snapshot.created_at_micros,
-        snapshot.order,
-    ));
-}
-
-fn decode_timestamp_snapshot(
+pub(crate) fn decode_timestamp_snapshot(
     catalog: CatalogId,
     item: &crate::RangeItem,
 ) -> CatalogResult<SnapshotRow> {

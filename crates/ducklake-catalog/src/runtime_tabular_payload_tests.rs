@@ -101,3 +101,32 @@ mod perf_tests {
         }
     }
 }
+
+#[test]
+fn given_text_with_separators_when_encoded_then_it_fits_one_field_and_reads_back() {
+    for text in [
+        "",
+        "plain",
+        "a\tb\nc\rd",
+        "\x1a",
+        "\x1at",
+        "\x1f",
+        "NULL",
+        "é\t",
+    ] {
+        let encoded = super::encode_text(text);
+
+        assert!(!encoded.is_empty());
+        assert!(!encoded.contains(['\t', '\n', '\r', '\x1f']));
+        assert_eq!(super::decode_text(&encoded), text);
+    }
+}
+
+#[test]
+fn given_an_empty_field_when_decoded_then_it_differs_from_empty_text() {
+    assert_eq!(super::decode_optional_text(""), None);
+    assert_eq!(
+        super::decode_optional_text(&super::encode_text("")),
+        Some(String::new())
+    );
+}

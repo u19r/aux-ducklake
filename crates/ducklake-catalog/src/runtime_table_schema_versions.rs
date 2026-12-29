@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
+
 use crate::{
-    CatalogError, CatalogId, CatalogResult, DuckLakeSnapshotId, OrderedCatalogKv, TableId,
-    runtime_snapshots::snapshot_by_ducklake_sequence, schema_version_state::load_schema_version_at,
-    table_store::list_table_rows_for_table,
+    CatalogError, CatalogId, CatalogOrderId, CatalogResult, DuckLakeSnapshotId, OrderedCatalogKv,
+    TableId, schema_version_state::load_schema_version_at, table_store::list_table_rows_for_table,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -17,8 +18,12 @@ impl TableSchemaVersions {
         table_id: TableId,
         snapshot_id: DuckLakeSnapshotId,
     ) -> CatalogResult<Self> {
-        let snapshot = snapshot_by_ducklake_sequence(kv, catalog, snapshot_id)?
-            .ok_or(CatalogError::NotFound("table schema snapshot"))?;
+        let snapshot = crate::snapshot_by_raw_sequence(
+            kv,
+            catalog,
+            crate::RawSnapshotSequence(snapshot_id.0),
+        )?
+        .ok_or(CatalogError::NotFound("table schema snapshot"))?;
         let mut rows = list_table_rows_for_table(kv, catalog, table_id)?;
         if !rows
             .iter()
@@ -49,7 +54,30 @@ impl TableSchemaVersions {
     }
 }
 
-fn has_schema_change(previous: &crate::TableRow, current: &crate::TableRow) -> bool {
+/// The last schema version of a table that has each of its partition specs.
+pub(crate) fn partition_schema_versions(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    table_id: TableId,
+) -> CatalogResult<BTreeMap<u64, u64>> {
+    let mut last_orders = BTreeMap::<u64, CatalogOrderId>::new();
+    for row in list_table_rows_for_table(kv, catalog, table_id)? {
+        if let Some(partition) = &row.partition {
+            let order = last_orders
+                .entry(partition.partition_id)
+                .or_insert(row.validity.begin_order);
+            *order = row.validity.begin_order.max(*order);
+        }
+    }
+    last_orders
+        .into_iter()
+        .map(|(partition_id, order)| {
+            Ok((partition_id, load_schema_version_at(kv, catalog, order)?))
+        })
+        .collect()
+}
+
+pub(crate) fn has_schema_change(previous: &crate::TableRow, current: &crate::TableRow) -> bool {
     previous.partition != current.partition
         || previous.columns.len() != current.columns.len()
         || previous

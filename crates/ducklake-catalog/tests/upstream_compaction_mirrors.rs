@@ -321,7 +321,7 @@ fn mirrors_compaction_partitioned_table_test_replacement_files_keep_partition_va
     assert_current_file_ids(&kv, catalog, table, &[5, 6]);
     assert_partition_files(&kv, catalog, table, "1", &[5]);
     assert_partition_files(&kv, catalog, table, "2", &[6]);
-    assert_file_ids_at(&kv, catalog, table, first_insert.order, &[1, 2, 3, 4]);
+    assert_file_ids_at(&kv, catalog, table, first_insert.order, &[5, 6]);
 }
 
 #[test]

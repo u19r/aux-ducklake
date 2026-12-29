@@ -136,6 +136,15 @@ impl DeleteScanFile {
             inline_file_deletions,
         }
     }
+
+    #[must_use]
+    pub(crate) fn with_inline_deletions(
+        mut self,
+        inline_file_deletions: BTreeMap<u64, CatalogOrderId>,
+    ) -> Self {
+        self.inline_file_deletions = inline_file_deletions;
+        self
+    }
 }
 
 impl DataFileChange {

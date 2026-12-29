@@ -35,6 +35,13 @@ impl std::ops::Deref for RuntimePayload {
 }
 
 impl RuntimePayload {
+    pub(crate) fn into_shared(self) -> Arc<Vec<u8>> {
+        match self {
+            Self::Owned(bytes) => Arc::new(bytes),
+            Self::Shared(bytes) => bytes,
+        }
+    }
+
     pub(crate) fn into_vec(self) -> Vec<u8> {
         match self {
             Self::Owned(bytes) => bytes,

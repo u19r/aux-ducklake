@@ -1,29 +1,22 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    CatalogId, CatalogOrderId, CatalogResult, ColumnId, CommitAttemptId, DataFileId, DataFileRow,
-    DataMutationCommit, DeleteFileId, DeleteFileRow, DuckLakeSnapshotId, FileColumnStatsRow,
-    FilePartitionValueRow, InlineFileDeletionRow, InlineTableFlush, PartitionKeyIndex, SchemaId,
-    SnapshotCommitMetadata, TableId,
-    data_mutation_intents::DeleteFileMaterialization,
-    inline_change_feed::data_file_covers_inline_begin,
-    inline_data::list_unflushed_inline_table_payloads_at,
-    runtime_foundationdb::{
-        runtime_foundationdb_commit_data_and_inline_mutation,
-        runtime_foundationdb_commit_data_mutation,
-    },
+    CatalogId, CatalogOrderId, CatalogResult, CommitAttemptId, DataFileId, DataFileRow,
+    DataMutationCommit, DeleteFileFormat, DeleteFileId, DeleteFileRow, DuckLakeSnapshotId,
+    FileColumnStatsRow, FilePartitionValueRow, InlineFileDeletionRow, InlineTableFlush,
+    PartitionKeyIndex, SchemaId, SnapshotCommitMetadata, TableId,
+    runtime_file_stats_payload::{FILE_COLUMN_STATS, parse_file_column_stats},
+    runtime_foundationdb::runtime_foundationdb_commit_data_mutation,
     runtime_protocol::RuntimeCatalogBackend,
     runtime_snapshot_range::{ProposedCommitSnapshot, SemanticDeleteCoverageBegin},
     runtime_tabular_payload::{
         TabularPayload, parse_u32_field, parse_u64_field, parse_uuid_u128_field,
     },
-    snapshot_by_ducklake_sequence,
-    table_store::load_table_at,
 };
 
 const COMMIT_DATA_MUTATION: &str = "CommitDataMutation";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RuntimeDataMutation {
     pub(crate) snapshot_fence: Option<crate::snapshot_fence::SnapshotFence>,
     pub(crate) proposed_commit_snapshot: Option<ProposedCommitSnapshot>,
@@ -33,7 +26,9 @@ pub(crate) struct RuntimeDataMutation {
     pub(crate) data_files: Vec<DataFileRow>,
     pub(crate) data_file_visibility: Vec<RuntimeDataFileVisibility>,
     pub(crate) file_partition_sets: Vec<RuntimeFilePartitionSet>,
-    pub(crate) materialized_delete_files: Vec<DeleteFileMaterialization>,
+    /// The specs of each table that the same transaction repartitions.
+    pub(crate) transaction_partition_specs: BTreeSet<(TableId, u64)>,
+    pub(crate) delete_files: Vec<DeleteFileRow>,
     pub(crate) delete_file_visibility: Vec<RuntimeDeleteFileVisibility>,
     pub(crate) inline_flushes: Vec<InlineTableFlush>,
     pub(crate) partition_values: Vec<FilePartitionValueRow>,
@@ -43,43 +38,11 @@ pub(crate) struct RuntimeDataMutation {
 }
 
 impl RuntimeDataMutation {
-    pub(crate) fn materialized_delete_files(&self) -> Vec<DeleteFileRow> {
-        DeleteFileMaterialization::rows(&self.materialized_delete_files)
-    }
-
     pub(crate) fn resolve_proposed_commit_snapshot_from_inline_flushes(&mut self) {
         self.proposed_commit_snapshot = proposed_commit_snapshot_covering_inline_flushes(
             self.proposed_commit_snapshot,
             &self.inline_flushes,
         );
-    }
-}
-
-struct InlineFlushTargets<'a> {
-    flushes: &'a mut Vec<InlineTableFlush>,
-    delete_files: &'a mut [DeleteFileMaterialization],
-}
-
-impl InlineFlushTargets<'_> {
-    fn complete_inline_flush(
-        &mut self,
-        file: &DataFileRow,
-        schema_id: SchemaId,
-        public_sequence: u64,
-    ) {
-        let flush = InlineTableFlush::new(
-            file.table_id,
-            schema_id,
-            crate::RawSnapshotSequence(public_sequence),
-        );
-        if !self.flushes.contains(&flush) {
-            self.flushes.push(flush);
-        }
-        for delete_file in self.delete_files.iter_mut() {
-            if delete_file.data_file_id() == file.data_file_id {
-                delete_file.mark_materializes_inline_deletes();
-            }
-        }
     }
 }
 
@@ -119,27 +82,7 @@ pub(crate) fn commit_data_mutation(
     let mut mutation = data_mutation_payload_values(payload)?;
     mutation.resolve_proposed_commit_snapshot_from_inline_flushes();
     let (commit, affected_table_ids) =
-        { runtime_foundationdb_commit_data_mutation(catalog, mutation)? };
-    Ok(data_mutation_payload(commit, &affected_table_ids))
-}
-
-pub(crate) fn commit_data_and_inline_mutation(
-    _backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    payload: &[u8],
-    inline_rows: Vec<crate::runtime_inline_ops::RuntimeInlineRows>,
-    inline_deletes: Vec<crate::runtime_inline_ops::RuntimeInlineDelete>,
-    commit_snapshot: Option<DuckLakeSnapshotId>,
-) -> CatalogResult<Vec<u8>> {
-    let mut mutation = data_mutation_payload_values(payload)?;
-    mutation.resolve_proposed_commit_snapshot_from_inline_flushes();
-    let (commit, affected_table_ids) = runtime_foundationdb_commit_data_and_inline_mutation(
-        catalog,
-        mutation,
-        inline_rows,
-        inline_deletes,
-        commit_snapshot,
-    )?;
+        runtime_foundationdb_commit_data_mutation(catalog, &mutation)?;
     Ok(data_mutation_payload(commit, &affected_table_ids))
 }
 
@@ -168,6 +111,8 @@ pub(crate) fn resolve_data_file_visibility(
         };
         file.validity.begin_order = resolved.begin_order;
         file.max_partial_order = resolved.max_partial_order;
+        let commit_order = crate::ids::incomplete_fdb_order();
+        file.published_order = (resolved.begin_order != commit_order).then_some(commit_order);
     }
     for visibility in &mutation.delete_file_visibility {
         let resolved = resolve_delete_file_visibility_orders(
@@ -177,17 +122,17 @@ pub(crate) fn resolve_data_file_visibility(
             proposed_commit_snapshot,
         )?;
         let Some(file) = mutation
-            .materialized_delete_files
+            .delete_files
             .iter_mut()
-            .find(|intent| intent.row().delete_file_id == visibility.delete_file_id)
+            .find(|file| file.delete_file_id == visibility.delete_file_id)
         else {
             return Err(crate::CatalogError::Decode(format!(
                 "visibility references missing delete file {}",
                 visibility.delete_file_id.0
             )));
         };
-        file.row_mut().validity.begin_order = resolved.begin_order;
-        file.row_mut().max_partial_order = resolved.max_partial_order;
+        file.validity.begin_order = resolved.begin_order;
+        file.max_partial_order = resolved.max_partial_order;
     }
     Ok(())
 }
@@ -254,69 +199,6 @@ pub(crate) fn resolve_delete_file_visibility_orders(
     })
 }
 
-pub(crate) fn complete_inline_flushes_from_materialized_files(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    mutation: &mut RuntimeDataMutation,
-) -> CatalogResult<()> {
-    let mut targets = InlineFlushTargets {
-        flushes: &mut mutation.inline_flushes,
-        delete_files: &mut mutation.materialized_delete_files,
-    };
-    for file in mutation
-        .data_files
-        .iter()
-        .filter(|file| file.max_partial_order.is_some())
-    {
-        complete_inline_flushes_for_materialized_file(kv, catalog, &mut targets, file)?;
-    }
-    Ok(())
-}
-
-fn complete_inline_flushes_for_materialized_file(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    targets: &mut InlineFlushTargets<'_>,
-    file: &DataFileRow,
-) -> CatalogResult<()> {
-    let Some(max_partial_order) = file.max_partial_order else {
-        return Ok(());
-    };
-    let table = load_table_at(kv, catalog, file.table_id, file.validity.begin_order)?
-        .ok_or(crate::CatalogError::NotFound("table"))?;
-    for inlined in &table.inlined_data_tables {
-        let schema_id = SchemaId(inlined.schema_version);
-        let payloads = list_unflushed_inline_table_payloads_at(
-            kv,
-            catalog,
-            file.table_id,
-            schema_id,
-            max_partial_order,
-        )?;
-        let orders = payloads
-            .iter()
-            .filter(|payload| data_file_covers_inline_begin(file, payload.begin_order))
-            .map(|payload| payload.begin_order)
-            .collect();
-        let sequences = crate::inline_data_snapshot_sequences::active_data_snapshot_sequences(
-            kv, catalog, &orders,
-        )?;
-        for payload in payloads {
-            if !data_file_covers_inline_begin(file, payload.begin_order) {
-                continue;
-            }
-            let Some(public_sequence) = sequences.get(&payload.begin_order) else {
-                return Err(crate::CatalogError::Decode(format!(
-                    "inline payload for table {} at order {} has no public snapshot sequence",
-                    file.table_id.0, payload.begin_order
-                )));
-            };
-            targets.complete_inline_flush(file, schema_id, *public_sequence);
-        }
-    }
-    Ok(())
-}
-
 fn delete_file_visibility_order(
     kv: &impl crate::OrderedCatalogKv,
     catalog: CatalogId,
@@ -330,10 +212,9 @@ fn delete_file_visibility_order(
     {
         return Ok(crate::ids::incomplete_fdb_order());
     }
-    if let Some(snapshot) = snapshot_by_ducklake_sequence(kv, catalog, snapshot_id)? {
-        return Ok(snapshot.order);
-    }
-    if let Some(snapshot) = crate::snapshot_by_public_sequence(kv, catalog, snapshot_id)? {
+    if let Some(snapshot) =
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(snapshot_id.0))?
+    {
         return Ok(snapshot.order);
     }
     Err(crate::CatalogError::Decode(format!(
@@ -355,10 +236,9 @@ fn data_file_visibility_order(
     {
         return Ok(crate::ids::incomplete_fdb_order());
     }
-    if let Some(snapshot) = snapshot_by_ducklake_sequence(kv, catalog, snapshot_id)? {
-        return Ok(snapshot.order);
-    }
-    if let Some(snapshot) = crate::snapshot_by_public_sequence(kv, catalog, snapshot_id)? {
+    if let Some(snapshot) =
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(snapshot_id.0))?
+    {
         return Ok(snapshot.order);
     }
     Err(crate::CatalogError::Decode(format!(
@@ -585,94 +465,17 @@ pub(crate) fn data_mutation_payload_values(payload: &[u8]) -> CatalogResult<Runt
                 ));
             }
             ["file_partition_set", data_file_id, table_id, partition_id] => {
-                mutation.file_partition_sets.push(RuntimeFilePartitionSet {
-                    data_file_id: DataFileId(parse_u64_field(
-                        COMMIT_DATA_MUTATION,
-                        data_file_id,
-                        "partition set data file id",
-                    )?),
-                    table_id: TableId(parse_u64_field(
-                        COMMIT_DATA_MUTATION,
-                        table_id,
-                        "partition set table id",
-                    )?),
-                    partition_id: parse_u64_field(
-                        COMMIT_DATA_MUTATION,
-                        partition_id,
-                        "partition id",
-                    )?,
-                });
+                mutation.file_partition_sets.push(parse_file_partition_set(
+                    COMMIT_DATA_MUTATION,
+                    [data_file_id, table_id, partition_id],
+                )?);
             }
-            [
-                "file_column_stats",
-                data_file_id,
-                table_id,
-                column_id,
-                value_count,
-                null_count,
-                min_value,
-                max_value,
-                extra_stats,
-            ] => {
+            [FILE_COLUMN_STATS, stats @ ..] if let Ok(stats) = stats.try_into() => {
                 mutation
                     .file_column_stats
-                    .push(file_column_stats_row(FileColumnStatsInput {
-                        data_file_id,
-                        table_id,
-                        column_id,
-                        value_count: Some(*value_count),
-                        null_count,
-                        min_value,
-                        max_value,
-                        extra_stats,
-                    })?);
+                    .push(parse_file_column_stats(COMMIT_DATA_MUTATION, stats)?);
             }
-            [
-                "file_column_stats",
-                data_file_id,
-                table_id,
-                column_id,
-                value_count,
-                null_count,
-                min_value,
-                max_value,
-            ] => {
-                mutation
-                    .file_column_stats
-                    .push(file_column_stats_row(FileColumnStatsInput {
-                        data_file_id,
-                        table_id,
-                        column_id,
-                        value_count: Some(*value_count),
-                        null_count,
-                        min_value,
-                        max_value,
-                        extra_stats: "",
-                    })?);
-            }
-            [
-                "file_column_stats",
-                data_file_id,
-                table_id,
-                column_id,
-                null_count,
-                min_value,
-                max_value,
-            ] => {
-                mutation
-                    .file_column_stats
-                    .push(file_column_stats_row(FileColumnStatsInput {
-                        data_file_id,
-                        table_id,
-                        column_id,
-                        value_count: None,
-                        null_count,
-                        min_value,
-                        max_value,
-                        extra_stats: "",
-                    })?);
-            }
-            fields @ ["delete_file", ..] if matches!(fields.len(), 9 | 10) => {
+            fields @ ["delete_file", ..] if matches!(fields.len(), 9 | 10 | 12) => {
                 let id = fields[1];
                 let data_file_id = fields[3];
                 let path = fields[4];
@@ -681,6 +484,12 @@ pub(crate) fn data_mutation_payload_values(payload: &[u8]) -> CatalogResult<Runt
                 let begin_snapshot = fields[7];
                 let max_partial_snapshot = fields[8];
                 let encryption_key = fields.get(9).copied().unwrap_or_default();
+                let footer_size = fields.get(10).copied().unwrap_or("0");
+                let format = fields
+                    .get(11)
+                    .map_or(Ok(DeleteFileFormat::Parquet), |value| {
+                        DeleteFileFormat::parse(value)
+                    })?;
                 let delete_file_id =
                     DeleteFileId(parse_u64_field(COMMIT_DATA_MUTATION, id, "delete file id")?);
                 push_delete_file_from_payload(
@@ -694,6 +503,8 @@ pub(crate) fn data_mutation_payload_values(payload: &[u8]) -> CatalogResult<Runt
                         begin_snapshot,
                         max_partial_snapshot,
                         encryption_key,
+                        footer_size,
+                        format,
                     },
                 )?;
             }
@@ -720,6 +531,8 @@ pub(crate) fn data_mutation_payload_values(payload: &[u8]) -> CatalogResult<Runt
                         begin_snapshot,
                         max_partial_snapshot: "",
                         encryption_key: "",
+                        footer_size: "0",
+                        format: DeleteFileFormat::Parquet,
                     },
                 )?;
             }
@@ -804,6 +617,7 @@ pub(crate) fn data_mutation_payload_values(payload: &[u8]) -> CatalogResult<Runt
             _ => return Err(row.invalid()),
         }
     }
+    apply_file_partition_sets(&mut mutation.data_files, &mutation.file_partition_sets)?;
     Ok(mutation)
 }
 
@@ -852,33 +666,41 @@ struct DeleteFileInput<'a> {
     begin_snapshot: &'a str,
     max_partial_snapshot: &'a str,
     encryption_key: &'a str,
+    footer_size: &'a str,
+    format: DeleteFileFormat,
 }
 
 fn push_delete_file_from_payload(
     mutation: &mut RuntimeDataMutation,
     input: DeleteFileInput<'_>,
 ) -> CatalogResult<()> {
-    mutation
-        .materialized_delete_files
-        .push(DeleteFileMaterialization::historical_delete_file(
-            DeleteFileRow::new(
-                input.delete_file_id,
-                DataFileId(parse_u64_field(
-                    COMMIT_DATA_MUTATION,
-                    input.data_file_id,
-                    "data file id",
-                )?),
-                input.path.to_owned(),
-                parse_u64_field(COMMIT_DATA_MUTATION, input.delete_count, "delete count")?,
-                parse_u64_field(
-                    COMMIT_DATA_MUTATION,
-                    input.file_size_bytes,
-                    "delete file size bytes",
-                )?,
-                CatalogOrderId::uuid_v7(0),
-            )
-            .with_encryption_key(input.encryption_key),
-        ));
+    mutation.delete_files.push(
+        DeleteFileRow::new(
+            input.delete_file_id,
+            DataFileId(parse_u64_field(
+                COMMIT_DATA_MUTATION,
+                input.data_file_id,
+                "data file id",
+            )?),
+            input.path.to_owned(),
+            parse_u64_field(COMMIT_DATA_MUTATION, input.delete_count, "delete count")?,
+            parse_u64_field(
+                COMMIT_DATA_MUTATION,
+                input.file_size_bytes,
+                "delete file size bytes",
+            )?,
+            CatalogOrderId::uuid_v7(0),
+        )
+        .with_encryption_key(input.encryption_key)
+        .with_format(
+            input.format,
+            parse_u64_field(
+                COMMIT_DATA_MUTATION,
+                input.footer_size,
+                "delete file footer size",
+            )?,
+        ),
+    );
     if !input.begin_snapshot.is_empty() {
         mutation
             .delete_file_visibility
@@ -983,6 +805,47 @@ fn data_mutation_payload(commit: DataMutationCommit, affected_table_ids: &[Table
     .into_bytes()
 }
 
+/// Records the partition spec of each file that a payload names in a
+/// `file_partition_set` row.
+pub(crate) fn apply_file_partition_sets(
+    data_files: &mut [DataFileRow],
+    partition_sets: &[RuntimeFilePartitionSet],
+) -> CatalogResult<()> {
+    let mut partition_sets = partition_sets
+        .iter()
+        .map(|set| ((set.data_file_id, set.table_id), set.partition_id))
+        .collect::<BTreeMap<_, _>>();
+    for file in data_files {
+        file.partition_id = partition_sets.remove(&(file.data_file_id, file.table_id));
+    }
+    if let Some(((data_file_id, table_id), _)) = partition_sets.pop_first() {
+        return Err(crate::CatalogError::Decode(format!(
+            "payload sets the partition of data file {} in table {} without adding the file",
+            data_file_id.0, table_id.0
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_file_partition_set(
+    operation: &'static str,
+    [data_file_id, table_id, partition_id]: [&str; 3],
+) -> CatalogResult<RuntimeFilePartitionSet> {
+    Ok(RuntimeFilePartitionSet {
+        data_file_id: DataFileId(parse_u64_field(
+            operation,
+            data_file_id,
+            "partition set data file id",
+        )?),
+        table_id: TableId(parse_u64_field(
+            operation,
+            table_id,
+            "partition set table id",
+        )?),
+        partition_id: parse_u64_field(operation, partition_id, "partition id")?,
+    })
+}
+
 pub(crate) fn affected_table_ids(mutation: &RuntimeDataMutation) -> CatalogResult<Vec<TableId>> {
     let mut table_ids = BTreeSet::new();
     let visibility_overrides = mutation
@@ -998,61 +861,6 @@ pub(crate) fn affected_table_ids(mutation: &RuntimeDataMutation) -> CatalogResul
             .map(|file| file.table_id),
     );
     Ok(table_ids.into_iter().collect())
-}
-
-fn optional_string_field(value: &str) -> Option<String> {
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_owned())
-    }
-}
-
-struct FileColumnStatsInput<'a> {
-    data_file_id: &'a str,
-    table_id: &'a str,
-    column_id: &'a str,
-    value_count: Option<&'a str>,
-    null_count: &'a str,
-    min_value: &'a str,
-    max_value: &'a str,
-    extra_stats: &'a str,
-}
-
-fn file_column_stats_row(input: FileColumnStatsInput<'_>) -> CatalogResult<FileColumnStatsRow> {
-    Ok(FileColumnStatsRow::new(
-        DataFileId(parse_u64_field(
-            COMMIT_DATA_MUTATION,
-            input.data_file_id,
-            "file column stats data file id",
-        )?),
-        TableId(parse_u64_field(
-            COMMIT_DATA_MUTATION,
-            input.table_id,
-            "file column stats table id",
-        )?),
-        ColumnId(parse_u64_field(
-            COMMIT_DATA_MUTATION,
-            input.column_id,
-            "file column stats column id",
-        )?),
-        parse_u64_field(
-            COMMIT_DATA_MUTATION,
-            input.null_count,
-            "file column stats null count",
-        )?,
-        optional_string_field(input.min_value),
-        optional_string_field(input.max_value),
-    )
-    .with_value_count(match input.value_count {
-        Some(value) => Some(parse_u64_field(
-            COMMIT_DATA_MUTATION,
-            value,
-            "file column stats value count",
-        )?),
-        None => None,
-    })
-    .with_extra_stats(optional_string_field(input.extra_stats)))
 }
 
 #[cfg(test)]

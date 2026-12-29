@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogResult, DuckLakeSnapshotId, KvBatch,
     MutableCatalogKv, OrderedCatalogKv, RangeDirection, SchemaId, TableId,
-    inline_change_feed::{InlineRowChangeKind, stage_inline_row_change},
+    inline_change_feed::stage_inline_row_deletions,
     inline_data::{
         InlineTableChunkRow, assemble_inline_payload, decode_inline_table_item,
         inline_chunk_visible_at, inline_table_end_orders_at, inline_table_prefix,
     },
-    list_inline_row_changes, public_snapshot_sequence_for_order, snapshot_by_ducklake_sequence,
+    list_inline_row_deletions,
+    snapshot_ids::{required_snapshot_id, snapshot_ids_at},
     store::{
         invalidate_runtime_read_context, latest_snapshot, snapshot_row_for_next_sequence,
         stage_snapshot,
@@ -62,14 +63,14 @@ pub fn commit_delete_inline_table_rows_at_snapshot(
     let existing_deletions =
         ExistingInlineDeletions::load(kv, catalog, table_id, schema_id, latest.order)?;
     let mut batch = KvBatch::new();
-    let mut deleted_row_count = 0;
+    let mut newly_deleted = BTreeSet::new();
     let rewritten_payload_count = 0;
     let mut hidden_versions_by_row_id = BTreeMap::<u64, usize>::new();
 
+    let begin_snapshots =
+        snapshot_ids_at(kv, catalog, &visible_payloads.keys().copied().collect())?;
     for (begin_order, chunks) in visible_payloads {
-        let begin_snapshot = public_snapshot_sequence_for_order(kv, catalog, begin_order)?
-            .ok_or(CatalogError::NotFound("inline payload snapshot"))?
-            .0;
+        let begin_snapshot = required_snapshot_id(&begin_snapshots, begin_order)?;
         if begin_snapshot >= target.snapshot.sequence.0 {
             continue;
         }
@@ -94,19 +95,11 @@ pub fn commit_delete_inline_table_rows_at_snapshot(
                     table_id.0, schema_id.0
                 )));
             }
-            stage_inline_row_change(
-                &mut batch,
-                catalog,
-                table_id,
-                schema_id,
-                order,
-                InlineRowChangeKind::Deleted,
-                *row_id,
-            );
-            deleted_row_count += 1;
+            newly_deleted.insert(*row_id);
         }
     }
 
+    let deleted_row_count = newly_deleted.len();
     if deleted_row_count == 0 {
         return Ok(InlineTableDeleteCommit {
             deleted_row_count: 0,
@@ -114,6 +107,14 @@ pub fn commit_delete_inline_table_rows_at_snapshot(
         });
     }
 
+    stage_inline_row_deletions(
+        &mut batch,
+        catalog,
+        table_id,
+        schema_id,
+        order,
+        &newly_deleted,
+    );
     if target.stage_snapshot {
         stage_snapshot(&mut batch, catalog, &target.snapshot);
     }
@@ -137,7 +138,11 @@ fn inline_delete_target(
     commit_snapshot: Option<DuckLakeSnapshotId>,
 ) -> CatalogResult<InlineDeleteTarget> {
     if let Some(commit_snapshot) = commit_snapshot
-        && let Some(snapshot) = snapshot_by_ducklake_sequence(kv, catalog, commit_snapshot)?
+        && let Some(snapshot) = crate::snapshot_by_raw_sequence(
+            kv,
+            catalog,
+            crate::RawSnapshotSequence(commit_snapshot.0),
+        )?
     {
         return Ok(InlineDeleteTarget {
             snapshot,
@@ -165,19 +170,18 @@ impl ExistingInlineDeletions {
     ) -> CatalogResult<Self> {
         let start_order = CatalogOrderId::from_bytes(latest_order.kind(), [0; CatalogOrderId::LEN]);
         let mut by_row_id = BTreeMap::<u64, BTreeSet<u64>>::new();
-        for change in list_inline_row_changes(kv, catalog, table_id, start_order, latest_order)? {
-            if change.schema_id != schema_id || change.kind != InlineRowChangeKind::Deleted {
-                continue;
-            }
-            let Some(delete_snapshot) =
-                public_snapshot_sequence_for_order(kv, catalog, change.order)?
-            else {
-                continue;
-            };
+        let deletions =
+            list_inline_row_deletions(kv, catalog, table_id, schema_id, start_order, latest_order)?;
+        let snapshot_ids = snapshot_ids_at(
+            kv,
+            catalog,
+            &deletions.iter().map(|change| change.order).collect(),
+        )?;
+        for change in deletions {
             by_row_id
                 .entry(change.row_id)
                 .or_default()
-                .insert(delete_snapshot.0);
+                .insert(required_snapshot_id(&snapshot_ids, change.order)?);
         }
         Ok(Self { by_row_id })
     }

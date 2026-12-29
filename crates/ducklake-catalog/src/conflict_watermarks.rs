@@ -5,7 +5,7 @@ use crate::{
     CatalogError, CatalogId, CatalogResult, KvBatch, OrderedCatalogKv, TableId,
     keys::{
         conflict_max_catalog_id_key, conflict_max_file_id_key, conflict_watermarks_initialized_key,
-        current_schema_version_key, table_next_row_id_key,
+        table_last_column_id_key, table_next_row_id_key,
     },
 };
 
@@ -28,7 +28,6 @@ pub(crate) fn stage_conflict_watermarks_initialized(batch: &mut KvBatch, catalog
     );
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_max_catalog_id_watermark(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -50,26 +49,6 @@ pub(crate) fn load_conflict_watermarks(
 ) -> CatalogResult<ConflictWatermarkValues> {
     let values = fetch_conflict_values(kv, catalog, &conflict_watermark_keys(catalog))?;
     decode_conflict_watermarks(catalog, &values)
-}
-
-pub(crate) fn load_conflict_snapshot_values(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-) -> CatalogResult<(ConflictWatermarkValues, Option<u64>)> {
-    let [marker, catalog_key, file_key] = conflict_watermark_keys(catalog);
-    let keys = [
-        marker,
-        catalog_key,
-        file_key,
-        current_schema_version_key(catalog),
-    ];
-    let [marker, catalog_id, file_id, schema] = fetch_conflict_values(kv, catalog, &keys)?;
-    let watermarks = decode_conflict_watermarks(catalog, &[marker, catalog_id, file_id])?;
-    let schema_version = schema
-        .as_deref()
-        .map(|value| crate::schema_version_state::decode_schema_version(&keys[3], value))
-        .transpose()?;
-    Ok((watermarks, schema_version))
 }
 
 fn fetch_conflict_values<const N: usize>(
@@ -260,6 +239,37 @@ pub(crate) fn stage_fdb_table_next_row_id(
     candidate: u64,
 ) {
     stage_fdb_max_u64(kv, trx, table_next_row_id_key(catalog, table_id), candidate);
+}
+
+/// The highest column id that a commit reserved without storing the column.
+pub(crate) fn last_reserved_column_id(
+    kv: &(impl OrderedCatalogKv + ?Sized),
+    catalog: CatalogId,
+    table_id: TableId,
+) -> CatalogResult<Option<u64>> {
+    load_u64(kv, &table_last_column_id_key(catalog, table_id))
+}
+
+/// Keeps later commits from giving out ids that a transaction used without
+/// storing the object, because data files of that transaction can hold them.
+#[cfg(feature = "foundationdb")]
+pub(crate) fn stage_reserved_ids(
+    unit: &crate::fdb_commit_unit::FdbCommitUnit,
+    reserved: &crate::runtime_commit_attempt_ops::ReservedIds,
+) {
+    for (table_id, column_id) in &reserved.columns {
+        stage_fdb_max_u64(
+            &unit.kv,
+            &unit.trx,
+            table_last_column_id_key(unit.catalog, *table_id),
+            column_id.0,
+        );
+        unit.mark_changed();
+    }
+    for id in &reserved.catalog_ids {
+        stage_fdb_max_catalog_id_watermark(&unit.kv, &unit.trx, unit.catalog, *id);
+        unit.mark_changed();
+    }
 }
 
 #[cfg(feature = "foundationdb")]

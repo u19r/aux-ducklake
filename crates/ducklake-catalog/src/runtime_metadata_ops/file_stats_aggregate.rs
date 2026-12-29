@@ -3,22 +3,27 @@ use std::{
     sync::OnceLock,
 };
 
-use super::{GlobalStatsFileRow, GlobalTableStats, leaf_column_ids};
+use super::{
+    GlobalStatsFileRow, GlobalTableStats, leaf_column_ids, stored_table_stats::decode_stored_stats,
+};
 use crate::{
-    CatalogCacheNamespace, CatalogError, CatalogId, CatalogOrderId, CatalogResult,
+    CatalogCacheNamespace, CatalogError, CatalogId, CatalogOrderId, CatalogResult, ColumnId,
     OrderedCatalogKv, TableId, TableRow,
     bounded_cache::{BoundedCache, static_bounded_cache},
     conflict_watermarks::decode_table_next_row_id,
     keys::{
         current_table_row_key, file_column_stats_key, table_file_stats_version_key,
-        table_next_row_id_key,
+        table_next_row_id_key, table_stats_key,
     },
+    retyped_file_bounds::RetypedFileBounds,
+    table_store::list_table_rows_for_table,
 };
 
 #[derive(Clone, Default)]
 pub(super) struct FileStatsReadStamp {
     pub(super) allocated_next_row_id: u64,
     version: Option<Vec<u8>>,
+    stored: Option<Vec<u8>>,
 }
 
 pub(super) struct FileStatsAggregateInput<'a> {
@@ -70,7 +75,6 @@ struct FileStatsAggregate {
     columns: Vec<FileStatsColumnIdentity>,
     files: Vec<GlobalStatsFileRow>,
     stats: GlobalTableStats,
-    unknown_row_count: u64,
 }
 
 impl FileStatsAggregate {
@@ -86,7 +90,7 @@ impl FileStatsAggregate {
 
     fn stats_for_allocator(&self, allocated_next_row_id: u64) -> GlobalTableStats {
         let mut stats = self.stats.clone();
-        stats.include_allocated_rows(allocated_next_row_id, self.unknown_row_count);
+        stats.include_allocated_rows(allocated_next_row_id);
         stats
     }
 }
@@ -120,6 +124,7 @@ impl StatsTableInputs {
                     current_table_row_key(catalog, *id),
                     table_next_row_id_key(catalog, *id),
                     table_file_stats_version_key(catalog, *id),
+                    table_stats_key(catalog, *id),
                 ]
             })
             .collect::<Vec<_>>();
@@ -127,12 +132,32 @@ impl StatsTableInputs {
         Self::parse_values(catalog, &ids, values)
     }
 
+    /// The statistics that the commits of `table` kept, if they still hold.
+    /// Without `latest`, those of the caller's own open commit hold too.
+    pub(super) fn stored_stats(
+        &self,
+        table: &TableRow,
+        latest: Option<CatalogOrderId>,
+    ) -> CatalogResult<Option<GlobalTableStats>> {
+        let Some(stamp) = self.stamps.get(&table.table_id) else {
+            return Ok(None);
+        };
+        let Some(value) = &stamp.stored else {
+            return Ok(None);
+        };
+        let mut stats = decode_stored_stats(table, latest, value)?;
+        if let Some(stats) = &mut stats {
+            stats.include_allocated_rows(stamp.allocated_next_row_id);
+        }
+        Ok(stats)
+    }
+
     fn parse_values(
         catalog: CatalogId,
         ids: &[TableId],
         values: Vec<Option<Vec<u8>>>,
     ) -> CatalogResult<Self> {
-        if values.len() != ids.len() * 3 {
+        if values.len() != ids.len() * 4 {
             return Err(CatalogError::Backend(
                 "statistics table batch has wrong key count".to_owned(),
             ));
@@ -141,11 +166,12 @@ impl StatsTableInputs {
         let mut tables = Vec::with_capacity(ids.len());
         let mut stamps = BTreeMap::new();
         for id in ids {
-            if let Some(value) = values.next().expect("validated triples") {
+            if let Some(value) = values.next().expect("validated groups") {
                 tables.push(crate::table_store::decode_current_table_row(*id, &value)?);
             }
-            let allocated = values.next().expect("validated triples");
-            let version = values.next().expect("validated triples");
+            let allocated = values.next().expect("validated groups");
+            let version = values.next().expect("validated groups");
+            let stored = values.next().expect("validated groups");
             stamps.insert(
                 *id,
                 FileStatsReadStamp {
@@ -155,6 +181,7 @@ impl StatsTableInputs {
                         allocated.as_deref(),
                     )?,
                     version,
+                    stored,
                 },
             );
         }
@@ -173,6 +200,7 @@ pub(super) fn fetch_file_stats_read_stamps(
             [
                 table_next_row_id_key(catalog, table.table_id),
                 table_file_stats_version_key(catalog, table.table_id),
+                table_stats_key(catalog, table.table_id),
             ]
         })
         .collect::<Vec<_>>();
@@ -190,7 +218,7 @@ impl FileStatsReadStamp {
         ids: &[TableId],
         values: Vec<Option<Vec<u8>>>,
     ) -> CatalogResult<BTreeMap<TableId, Self>> {
-        if values.len() != ids.len() * 2 {
+        if values.len() != ids.len() * 3 {
             return Err(CatalogError::Backend(
                 "table statistics stamp batch has wrong key count".to_owned(),
             ));
@@ -198,8 +226,9 @@ impl FileStatsReadStamp {
         let mut values = values.into_iter();
         ids.iter()
             .map(|id| {
-                let allocated = values.next().expect("validated pairs");
-                let version = values.next().expect("validated pairs");
+                let allocated = values.next().expect("validated groups");
+                let version = values.next().expect("validated groups");
+                let stored = values.next().expect("validated groups");
                 Ok((
                     *id,
                     Self {
@@ -209,6 +238,7 @@ impl FileStatsReadStamp {
                             allocated.as_deref(),
                         )?,
                         version,
+                        stored,
                     },
                 ))
             })
@@ -260,16 +290,25 @@ fn fetch_file_stats_reduction(
         .iter()
         .map(|file| file.data_file_id)
         .collect::<Vec<_>>();
+    let versions = list_table_rows_for_table(kv, catalog, table.table_id)?;
+    let retyped =
+        RetypedFileBounds::for_table(kv, catalog, table.table_id, &versions, file_ids.iter())?;
     visit_aggregate_source_rows(kv, catalog, (&file_ids, &columns), |row| {
         if row.table_id != table.table_id {
             return Err(CatalogError::Decode(
                 "file statistics belong to another table".to_owned(),
             ));
         }
-        stats.accumulate_file_column_stats_ref(row);
+        if retyped.affect(row.table_id, row.column_id) {
+            let mut row = crate::FileColumnStatsRow::from(row);
+            retyped.restate(&mut row);
+            stats.accumulate_file_column_stats(&row);
+        } else {
+            stats.accumulate_file_column_stats_ref(row);
+        }
         Ok(())
     })?;
-    stats.finish_file_coverage();
+    stats.finish_files_with_added_columns(&columns_added_as_null(table, &versions));
     Ok(FileStatsAggregate {
         columns: table
             .columns
@@ -278,11 +317,30 @@ fn fetch_file_stats_reduction(
             .collect(),
         files: files.to_vec(),
         stats,
-        unknown_row_count: files
-            .iter()
-            .filter(|file| file.row_id_start.is_none())
-            .fold(0_u64, |count, file| count.saturating_add(file.record_count)),
     })
+}
+
+/// The root columns that read as NULL in files that are older than the column,
+/// and when each was added.
+fn columns_added_as_null(
+    table: &TableRow,
+    versions: &[TableRow],
+) -> BTreeMap<ColumnId, CatalogOrderId> {
+    let has_column =
+        |version: &TableRow, id| version.columns.iter().any(|column| column.column_id == id);
+    table
+        .columns
+        .iter()
+        .filter(|column| column.parent_id.is_none() && column.initial_default.is_none())
+        .filter_map(|column| {
+            // Versions before the first one with the column may be gone.
+            versions
+                .windows(2)
+                .find(|pair| has_column(&pair[1], column.column_id))
+                .filter(|pair| !has_column(&pair[0], column.column_id))
+                .map(|pair| (column.column_id, pair[1].validity.begin_order))
+        })
+        .collect()
 }
 
 #[cfg(test)]

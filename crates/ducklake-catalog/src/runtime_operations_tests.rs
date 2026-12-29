@@ -7,7 +7,7 @@ fn operation_policy_owns_mutability_and_cost_family() {
         ("CommitAttempt", "data_mutation"),
         ("ChangePartitionKeys", "schema"),
         ("RegisterInlineRows", "inline"),
-        ("ExpireSnapshots", "snapshot_maintenance"),
+        ("CommitWithoutSnapshot", "snapshot_maintenance"),
         ("MergeAdjacentFiles", "compaction"),
     ] {
         let policy = runtime_operation_policy(operation);
@@ -17,10 +17,8 @@ fn operation_policy_owns_mutability_and_cost_family() {
 
     for (operation, family) in [
         ("GetCatalogForSnapshot", "read"),
-        ("ListCurrentDataFilesForPartitionScans", "read"),
         ("EndRuntimeReadContext", "read_context"),
         ("ReadInlineRowsForFlush", "inline"),
-        ("RenderBoundedMutationMirrorSql", "metadata"),
         ("ListKnownFilesForCleanup", "cleanup"),
     ] {
         let policy = runtime_operation_policy(operation);
@@ -35,6 +33,21 @@ fn unknown_operation_is_non_mutating_and_visible_as_unknown_cost() {
 
     assert!(!policy.mutates_catalog);
     assert_eq!(policy.family, "unknown");
+}
+
+#[test]
+fn given_an_unknown_operation_when_requested_then_it_fails() {
+    let request = RuntimeRequest::new(
+        "unknown-operation",
+        crate::runtime_protocol::RuntimeCatalogBackend::FoundationDb,
+        "FutureOperation",
+        Vec::new(),
+    )
+    .unwrap();
+
+    let error = payload_for_request(&(&request).into()).unwrap_err();
+
+    assert!(error.to_string().contains("FutureOperation"));
 }
 
 #[test]

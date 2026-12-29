@@ -6,11 +6,10 @@ mod tests {
     };
 
     use super::super::{
-        MergeSourceContext, RewriteSourceContext, derive_merge_replacement_stats,
+        MergeSourceContext, derive_merge_replacement_stats,
         list_partition_values_for_source_file_ids, merge_stats_for_replacement,
-        normalize_merge_replacements, normalize_rewrite_replacement_row_ids_from_sources,
-        reject_rewrite_source_delete_conflicts_since_base, reject_source_delete_files,
-        rewrite_source_deletions,
+        normalize_merge_replacements, reject_rewrite_source_delete_conflicts_since_base,
+        reject_source_delete_files, rewritten_delete_files,
     };
     use crate::{
         CatalogId, CatalogOrderId, ColumnId, DataFileId, DataFileRow, DeleteFileId, DeleteFileRow,
@@ -245,7 +244,7 @@ mod tests {
             .iter()
             .find(|row| row.column_id == ColumnId(2))
             .unwrap();
-        assert_eq!(label_stats.value_count, Some(9));
+        assert_eq!(label_stats.value_count, None);
         assert_eq!(label_stats.null_count, 7);
         assert_eq!(label_stats.min_value.as_deref(), Some("eight"));
         assert_eq!(label_stats.max_value.as_deref(), Some("seven"));
@@ -760,9 +759,9 @@ mod tests {
             BTreeSet::from([DataFileId(1), DataFileId(2)]),
         );
 
-        let deletions = rewrite_source_deletions(&kv, catalog, table, &sources[..2]).unwrap();
+        let delete_files = rewritten_delete_files(&kv, catalog, table, &sources[..2]).unwrap();
 
-        assert_eq!(deletions.inline_file_deletions.len(), 2);
+        assert!(delete_files.is_empty());
         assert_eq!(kv.inline_deletion_table_scans(), 0);
         assert_eq!(kv.inline_deletion_file_scans(), 2);
     }
@@ -828,10 +827,9 @@ mod tests {
             BTreeSet::from([DataFileId(1), DataFileId(2)]),
         );
 
-        let deletions = rewrite_source_deletions(&kv, catalog, table, &sources).unwrap();
+        let delete_files = rewritten_delete_files(&kv, catalog, table, &sources).unwrap();
 
-        assert_eq!(deletions.expired_delete_files.len(), 1);
-        assert_eq!(deletions.inline_file_deletions.len(), 1);
+        assert_eq!(delete_files.len(), 1);
         assert_eq!(kv.inline_deletion_table_scans(), 0);
         assert_eq!(kv.inline_deletion_file_scans(), 1);
     }
@@ -898,74 +896,12 @@ mod tests {
             BTreeSet::from([DataFileId(1), DataFileId(2)]),
         );
 
-        let deletions = rewrite_source_deletions(&kv, catalog, table, &sources).unwrap();
+        let delete_files = rewritten_delete_files(&kv, catalog, table, &sources).unwrap();
 
-        assert_eq!(deletions.expired_delete_files.len(), 2);
-        assert!(deletions.inline_file_deletions.is_empty());
+        assert_eq!(delete_files.len(), 2);
         assert_eq!(kv.latest_snapshot_gets(), 0);
         assert_eq!(kv.inline_deletion_table_scans(), 0);
         assert_eq!(kv.inline_deletion_file_scans(), 0);
-    }
-
-    #[test]
-    fn given_rewrite_sources_loaded_when_normalizing_replacements_then_source_rows_are_reused() {
-        let catalog = CatalogId(88);
-        let table = TableId(1);
-        let mut inner = FakeOrderedCatalogKv::new();
-        crate::initialize_catalog_if_absent(&mut inner, catalog).unwrap();
-        commit_append_data_files(
-            &mut inner,
-            catalog,
-            vec![
-                DataFileRow::new(
-                    DataFileId(1),
-                    table,
-                    "main/table-1/source-1.parquet",
-                    3,
-                    128,
-                    CatalogOrderId::uuid_v7(0),
-                )
-                .with_row_id_start(100),
-                DataFileRow::new(
-                    DataFileId(2),
-                    table,
-                    "main/table-1/source-2.parquet",
-                    2,
-                    128,
-                    CatalogOrderId::uuid_v7(0),
-                )
-                .with_row_id_start(103),
-            ],
-        )
-        .unwrap();
-        let kv = SourceDataFileReadCountingKv::new(inner, catalog);
-        let mut replacements = vec![DataFileRow::new(
-            DataFileId(10),
-            table,
-            "main/table-1/replacement.parquet",
-            2,
-            128,
-            CatalogOrderId::uuid_v7(0),
-        )];
-
-        let source_context = RewriteSourceContext::load(
-            &kv,
-            catalog,
-            &[DataFileId(1), DataFileId(2)],
-            &replacements,
-        )
-        .unwrap();
-        normalize_rewrite_replacement_row_ids_from_sources(
-            source_context.sources(),
-            &mut replacements,
-        )
-        .unwrap();
-
-        assert_eq!(source_context.table_id(), table);
-        assert_eq!(replacements[0].row_id_start, 103);
-        assert!(replacements[0].row_id_start_known);
-        assert_eq!(kv.source_data_file_gets(), 0);
-        assert_eq!(kv.source_data_file_batch_gets(), 1);
     }
 
     #[test]

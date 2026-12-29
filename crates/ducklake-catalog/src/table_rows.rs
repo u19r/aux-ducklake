@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
     CatalogError, CatalogResult, ValidityWindow,
     ids::{CatalogOrderId, ColumnId, SchemaId, TableId},
@@ -101,7 +103,7 @@ pub struct TableRow {
 }
 
 impl TableRow {
-    const VERSION: u8 = 8;
+    const VERSION: u8 = 9;
     #[cfg(feature = "foundationdb")]
     pub(crate) const BEGIN_ORDER_BYTES_OFFSET: usize = 1 + 8 + 8 + 1;
     #[cfg(feature = "foundationdb")]
@@ -160,6 +162,17 @@ impl TableRow {
         left == right
     }
 
+    /// Whether the columns that both rows have are of the same types.
+    pub(crate) fn has_same_column_types_as(&self, other: &Self) -> bool {
+        self.columns.iter().all(|column| {
+            other
+                .columns
+                .iter()
+                .find(|other| other.column_id == column.column_id)
+                .is_none_or(|other| other.column_type == column.column_type)
+        })
+    }
+
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
@@ -189,28 +202,7 @@ impl TableRow {
         encode_string(&mut out, &self.name);
         encode_string(&mut out, &self.path);
         encode_optional_string(&mut out, self.comment.as_deref());
-        out.extend_from_slice(&(self.columns.len() as u32).to_be_bytes());
-        for column in &self.columns {
-            out.extend_from_slice(&column.column_id.0.to_be_bytes());
-            out.push(u8::from(column.nulls_allowed));
-            match column.parent_id {
-                Some(parent_id) => {
-                    out.push(1);
-                    out.extend_from_slice(&parent_id.0.to_be_bytes());
-                }
-                None => {
-                    out.push(0);
-                    out.extend_from_slice(&0_u64.to_be_bytes());
-                }
-            }
-            encode_string(&mut out, &column.name);
-            encode_string(&mut out, &column.column_type);
-            encode_optional_string(&mut out, column.comment.as_deref());
-            encode_optional_string(&mut out, column.initial_default.as_deref());
-            encode_optional_string(&mut out, column.default_value.as_deref());
-            encode_string(&mut out, &column.default_value_type);
-            out.push(u8::from(column.created_with_table));
-        }
+        encode_columns(&mut out, &self.columns);
         out.extend_from_slice(&(self.inlined_data_tables.len() as u32).to_be_bytes());
         for inlined_table in &self.inlined_data_tables {
             encode_string(&mut out, &inlined_table.table_name);
@@ -299,36 +291,7 @@ impl TableRow {
         let name = decode_string(bytes, &mut offset, "table name")?;
         let path = decode_string(bytes, &mut offset, "table path")?;
         let comment = decode_optional_string(bytes, &mut offset, "table comment")?;
-        let column_count = decode_u32(bytes, &mut offset, "column count")? as usize;
-        let mut columns = Vec::with_capacity(column_count);
-        for _ in 0..column_count {
-            let column_id = ColumnId(decode_u64(bytes, &mut offset, "column id")?);
-            let nulls_allowed = decode_bool(bytes, &mut offset, "column nulls_allowed")?;
-            let has_parent = decode_bool(bytes, &mut offset, "column parent marker")?;
-            let parent_value = decode_u64(bytes, &mut offset, "column parent id")?;
-            let parent_id = has_parent.then_some(ColumnId(parent_value));
-            let column_name = decode_string(bytes, &mut offset, "column name")?;
-            let column_type = decode_string(bytes, &mut offset, "column type")?;
-            let comment = decode_optional_string(bytes, &mut offset, "column comment")?;
-            let initial_default =
-                decode_optional_string(bytes, &mut offset, "column initial default")?;
-            let default_value = decode_optional_string(bytes, &mut offset, "column default value")?;
-            let default_value_type =
-                decode_string(bytes, &mut offset, "column default value type")?;
-            let created_with_table = decode_bool(bytes, &mut offset, "column created with table")?;
-            columns.push(
-                TableColumnRow::new(
-                    column_id,
-                    column_name,
-                    column_type,
-                    nulls_allowed,
-                    parent_id,
-                )
-                .with_default_metadata(initial_default, default_value, default_value_type)
-                .with_comment(comment)
-                .with_created_with_table(created_with_table),
-            );
-        }
+        let columns = decode_columns(bytes, &mut offset)?;
         let inlined_table_count = decode_u32(bytes, &mut offset, "inlined table count")? as usize;
         let mut inlined_data_tables = Vec::with_capacity(inlined_table_count);
         for _ in 0..inlined_table_count {
@@ -383,6 +346,158 @@ impl TableRow {
             validity: ValidityWindow::new(begin_order, end_order),
         })
     }
+}
+
+const COLUMN_NULLS_ALLOWED: u8 = 1;
+const COLUMN_CREATED_WITH_TABLE: u8 = 1 << 1;
+const COLUMN_HAS_PARENT: u8 = 1 << 2;
+const COLUMN_HAS_COMMENT: u8 = 1 << 3;
+const COLUMN_HAS_INITIAL_DEFAULT: u8 = 1 << 4;
+const COLUMN_HAS_DEFAULT: u8 = 1 << 5;
+const COLUMN_FLAGS: u8 = (1 << 6) - 1;
+
+/// Columns repeat few names and types, so each distinct text is stored once and
+/// numbers take only the bytes they need. A row has to fit one FoundationDB
+/// value even for a table of thousands of nested columns.
+fn encode_columns(out: &mut Vec<u8>, columns: &[TableColumnRow]) {
+    let mut texts = BTreeMap::new();
+    encode_varint(out, columns.len() as u64);
+    for column in columns {
+        let optional = [
+            (COLUMN_HAS_COMMENT, column.comment.as_deref()),
+            (
+                COLUMN_HAS_INITIAL_DEFAULT,
+                column.initial_default.as_deref(),
+            ),
+            (COLUMN_HAS_DEFAULT, column.default_value.as_deref()),
+        ];
+        let mut flags = 0;
+        if column.nulls_allowed {
+            flags |= COLUMN_NULLS_ALLOWED;
+        }
+        if column.created_with_table {
+            flags |= COLUMN_CREATED_WITH_TABLE;
+        }
+        if column.parent_id.is_some() {
+            flags |= COLUMN_HAS_PARENT;
+        }
+        for (flag, value) in optional {
+            if value.is_some() {
+                flags |= flag;
+            }
+        }
+        out.push(flags);
+        encode_varint(out, column.column_id.0);
+        if let Some(parent_id) = column.parent_id {
+            encode_varint(out, parent_id.0);
+        }
+        encode_repeated_text(out, &mut texts, &column.name);
+        encode_repeated_text(out, &mut texts, &column.column_type);
+        encode_repeated_text(out, &mut texts, &column.default_value_type);
+        for value in optional.into_iter().filter_map(|(_, value)| value) {
+            encode_repeated_text(out, &mut texts, value);
+        }
+    }
+}
+
+fn decode_columns(bytes: &[u8], offset: &mut usize) -> CatalogResult<Vec<TableColumnRow>> {
+    let mut texts = Vec::new();
+    let column_count = decode_varint(bytes, offset, "column count")?;
+    let mut columns = Vec::new();
+    for _ in 0..column_count {
+        let flags = *bytes
+            .get(*offset)
+            .filter(|flags| **flags & !COLUMN_FLAGS == 0)
+            .ok_or_else(|| CatalogError::Decode("column flags are invalid".to_owned()))?;
+        *offset += 1;
+        let column_id = ColumnId(decode_varint(bytes, offset, "column id")?);
+        let parent_id = (flags & COLUMN_HAS_PARENT != 0)
+            .then(|| decode_varint(bytes, offset, "column parent id").map(ColumnId))
+            .transpose()?;
+        let name = decode_repeated_text(bytes, offset, &mut texts, "column name")?;
+        let column_type = decode_repeated_text(bytes, offset, &mut texts, "column type")?;
+        let default_value_type =
+            decode_repeated_text(bytes, offset, &mut texts, "column default value type")?;
+        let mut optional_text = |flag, label| {
+            (flags & flag != 0)
+                .then(|| decode_repeated_text(bytes, offset, &mut texts, label))
+                .transpose()
+        };
+        let comment = optional_text(COLUMN_HAS_COMMENT, "column comment")?;
+        let initial_default = optional_text(COLUMN_HAS_INITIAL_DEFAULT, "column initial default")?;
+        let default_value = optional_text(COLUMN_HAS_DEFAULT, "column default value")?;
+        columns.push(
+            TableColumnRow::new(
+                column_id,
+                name,
+                column_type,
+                flags & COLUMN_NULLS_ALLOWED != 0,
+                parent_id,
+            )
+            .with_default_metadata(initial_default, default_value, default_value_type)
+            .with_comment(comment)
+            .with_created_with_table(flags & COLUMN_CREATED_WITH_TABLE != 0),
+        );
+    }
+    Ok(columns)
+}
+
+/// Writes the number of the text among the distinct ones so far, and the text
+/// itself the first time.
+fn encode_repeated_text<'a>(out: &mut Vec<u8>, texts: &mut BTreeMap<&'a str, u64>, text: &'a str) {
+    let next = texts.len() as u64;
+    let index = *texts.entry(text).or_insert(next);
+    encode_varint(out, index);
+    if index == next {
+        encode_varint(out, text.len() as u64);
+        out.extend_from_slice(text.as_bytes());
+    }
+}
+
+fn decode_repeated_text(
+    bytes: &[u8],
+    offset: &mut usize,
+    texts: &mut Vec<String>,
+    label: &str,
+) -> CatalogResult<String> {
+    let invalid = || CatalogError::Decode(format!("{label} is invalid"));
+    let index = usize::try_from(decode_varint(bytes, offset, label)?).map_err(|_| invalid())?;
+    if index == texts.len() {
+        let len = usize::try_from(decode_varint(bytes, offset, label)?).map_err(|_| invalid())?;
+        let end = offset.checked_add(len).ok_or_else(invalid)?;
+        let text = bytes.get(*offset..end).ok_or_else(invalid)?;
+        texts.push(String::from_utf8(text.to_vec()).map_err(|_| invalid())?);
+        *offset = end;
+    }
+    texts.get(index).cloned().ok_or_else(invalid)
+}
+
+/// Seven bits per byte, lowest first; the top bit marks that more follow.
+pub(crate) fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value & 0x7f) as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+pub(crate) fn decode_varint(bytes: &[u8], offset: &mut usize, label: &str) -> CatalogResult<u64> {
+    let mut value = 0_u64;
+    for shift in (0..u64::BITS).step_by(7) {
+        let byte = *bytes
+            .get(*offset)
+            .ok_or_else(|| CatalogError::Decode(format!("{label} is truncated")))?;
+        *offset += 1;
+        let bits = u64::from(byte & 0x7f);
+        if (bits << shift) >> shift != bits {
+            break;
+        }
+        value |= bits << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(CatalogError::Decode(format!("{label} exceeds 64 bits")))
 }
 
 fn encode_string(out: &mut Vec<u8>, value: &str) {
@@ -470,3 +585,7 @@ fn decode_bool(bytes: &[u8], offset: &mut usize, field: &str) -> CatalogResult<b
     *offset += 1;
     Ok(value)
 }
+
+#[cfg(test)]
+#[path = "table_rows_tests.rs"]
+mod tests;

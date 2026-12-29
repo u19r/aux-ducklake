@@ -2,10 +2,7 @@ use crate::{
     CatalogId, CatalogResult, MacroId, MacroRow, TableId, ViewCommentChange, ViewRename, ViewRow,
 };
 #[cfg(feature = "foundationdb")]
-use crate::{
-    DuckLakeSnapshotId, latest_snapshot, list_tables_at, list_views_at,
-    public_snapshot_sequence_for_order,
-};
+use crate::{DuckLakeSnapshotId, RawSnapshotSequence};
 
 #[cfg(feature = "foundationdb")]
 pub(crate) fn runtime_foundationdb_drop_tables(
@@ -23,55 +20,14 @@ pub(crate) fn runtime_foundationdb_create_views(
     views: Vec<ViewRow>,
 ) -> CatalogResult<Vec<ViewRow>> {
     let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
-    reject_current_view_create_conflicts(&kv, catalog, &views)?;
-    let mut created = Vec::with_capacity(views.len());
-    for view in views {
-        created.push(kv.create_view_versionstamped(catalog, view)?);
-    }
-    Ok(created)
-}
-
-#[cfg(feature = "foundationdb")]
-fn reject_current_view_create_conflicts(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    views: &[ViewRow],
-) -> CatalogResult<()> {
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(());
-    };
-    let current_views = list_views_at(kv, catalog, latest.order)?;
-    let current_tables = list_tables_at(kv, catalog, latest.order)?;
-    for view in views {
-        if current_views
-            .iter()
-            .any(|existing| existing.view_id == view.view_id)
-        {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict creating view {}: view id {} already exists",
-                view.name, view.view_id.0
-            )));
-        }
-        let name_exists = current_views.iter().any(|existing| {
-            existing.schema_id == view.schema_id && existing.name.eq_ignore_ascii_case(&view.name)
-        }) || current_tables.iter().any(|existing| {
-            existing.schema_id == view.schema_id && existing.name.eq_ignore_ascii_case(&view.name)
-        });
-        if name_exists {
-            return Err(crate::CatalogError::InvalidMutation(format!(
-                "conflict creating view {}: name already exists in schema {}",
-                view.name, view.schema_id.0
-            )));
-        }
-    }
-    Ok(())
+    kv.create_views_versionstamped(catalog, views)
 }
 
 #[cfg(feature = "foundationdb")]
 pub(crate) fn runtime_foundationdb_rename_views(
     catalog: CatalogId,
     renames: Vec<ViewRename>,
-) -> CatalogResult<Vec<crate::RenamedView>> {
+) -> CatalogResult<usize> {
     let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
     kv.rename_views_versionstamped(catalog, &renames)
 }
@@ -80,7 +36,7 @@ pub(crate) fn runtime_foundationdb_rename_views(
 pub(crate) fn runtime_foundationdb_drop_views(
     catalog: CatalogId,
     view_ids: Vec<TableId>,
-) -> CatalogResult<Vec<crate::DroppedView>> {
+) -> CatalogResult<usize> {
     let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
     kv.drop_views_versionstamped(catalog, &view_ids)
 }
@@ -90,34 +46,13 @@ pub(crate) fn runtime_foundationdb_change_view_comment(
     catalog: CatalogId,
     commit_snapshot: Option<DuckLakeSnapshotId>,
     change: ViewCommentChange,
-) -> CatalogResult<crate::ChangedViewComment> {
-    let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
-    reject_stale_object_commit(&kv, catalog, commit_snapshot, "change view comment")?;
-    kv.change_view_comment_versionstamped(catalog, &change)
-}
-
-#[cfg(feature = "foundationdb")]
-fn reject_stale_object_commit(
-    kv: &impl crate::OrderedCatalogKv,
-    catalog: CatalogId,
-    commit_snapshot: Option<DuckLakeSnapshotId>,
-    operation: &str,
 ) -> CatalogResult<()> {
-    let Some(commit_snapshot) = commit_snapshot else {
-        return Ok(());
-    };
-    let Some(latest) = latest_snapshot(kv, catalog)? else {
-        return Ok(());
-    };
-    let latest_public = public_snapshot_sequence_for_order(kv, catalog, latest.order)?
-        .unwrap_or(DuckLakeSnapshotId(latest.sequence.0));
-    if latest_public.0 > commit_snapshot.0 {
-        return Err(crate::CatalogError::InvalidMutation(format!(
-            "conflict during {operation}: proposed snapshot {} is stale after latest snapshot {}",
-            commit_snapshot.0, latest_public.0
-        )));
-    }
-    Ok(())
+    let kv = crate::runtime_foundationdb::open_foundationdb_catalog()?;
+    kv.change_view_comment_versionstamped(
+        catalog,
+        commit_snapshot.map(|snapshot| RawSnapshotSequence(snapshot.0)),
+        &change,
+    )
 }
 
 #[cfg(feature = "foundationdb")]
@@ -161,7 +96,7 @@ pub(crate) fn runtime_foundationdb_create_views(
 pub(crate) fn runtime_foundationdb_rename_views(
     _catalog: CatalogId,
     _renames: Vec<ViewRename>,
-) -> CatalogResult<Vec<crate::RenamedView>> {
+) -> CatalogResult<usize> {
     foundationdb_runtime_error()
 }
 
@@ -169,7 +104,7 @@ pub(crate) fn runtime_foundationdb_rename_views(
 pub(crate) fn runtime_foundationdb_drop_views(
     _catalog: CatalogId,
     _view_ids: Vec<TableId>,
-) -> CatalogResult<Vec<crate::DroppedView>> {
+) -> CatalogResult<usize> {
     foundationdb_runtime_error()
 }
 
@@ -178,7 +113,7 @@ pub(crate) fn runtime_foundationdb_change_view_comment(
     _catalog: CatalogId,
     _commit_snapshot: Option<crate::DuckLakeSnapshotId>,
     _change: ViewCommentChange,
-) -> CatalogResult<crate::ChangedViewComment> {
+) -> CatalogResult<()> {
     foundationdb_runtime_error()
 }
 
@@ -206,8 +141,3 @@ fn foundationdb_runtime_error<T>() -> CatalogResult<T> {
         "foundationdb runtime requires ducklake-catalog --features foundationdb".to_owned(),
     ))
 }
-
-#[cfg(all(test, feature = "foundationdb"))]
-#[cfg(test)]
-#[path = "runtime_foundationdb_objects_tests.rs"]
-mod runtime_foundationdb_objects_tests;

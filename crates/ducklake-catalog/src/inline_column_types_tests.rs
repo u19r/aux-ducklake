@@ -17,8 +17,20 @@ mod tests {
 
         assert_eq!(
             payload,
-            "column\t1\ts\tSTRUCT(i INTEGER, j INTEGER)\ttrue\n"
+            "column\t1\ts\tSTRUCT(\"i\" INTEGER, \"j\" INTEGER)\ttrue\n"
         );
+    }
+
+    #[test]
+    fn given_struct_child_named_like_a_keyword_when_rendering_inline_columns_then_name_is_quoted() {
+        let table = table_with_columns(vec![
+            TableColumnRow::new(ColumnId(1), "s", "struct", true, None),
+            TableColumnRow::new(ColumnId(2), "end", "INTEGER", true, Some(ColumnId(1))),
+        ]);
+
+        let payload = inline_columns_payload(&table).unwrap();
+
+        assert_eq!(payload, "column\t1\ts\tSTRUCT(\"end\" INTEGER)\ttrue\n");
     }
 
     #[test]
@@ -75,7 +87,7 @@ mod tests {
 
         assert_eq!(
             payload,
-            "column\t1\ts\tSTRUCT(lat DOUBLE, speed INTEGER, ok BOOLEAN)\ttrue\n"
+            "column\t1\ts\tSTRUCT(\"lat\" DOUBLE, \"speed\" INTEGER, \"ok\" BOOLEAN)\ttrue\n"
         );
     }
 

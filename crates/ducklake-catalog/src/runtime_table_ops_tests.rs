@@ -24,7 +24,7 @@ mod tests {
             String::from_utf8(create_tables_payload(&[TableId(18)], vec![table])).unwrap();
 
         assert!(payload.contains("created_table_count=1\n"));
-        assert!(payload.contains("created_table\t18\t17\t0\tevents\n"));
+        assert!(payload.contains("created_table\t18\t17\n"));
     }
 
     #[test]

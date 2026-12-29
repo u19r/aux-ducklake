@@ -42,7 +42,7 @@ export AUX_DUCKLAKE_FDB_CLUSTER_FILE='/etc/foundationdb/fdb.cluster'
 Use a unique prefix ending in `/` for each catalog, including staging, tests, and restore
 targets. An unset prefix falls back to `dl/`; shared, benchmark, test, and production
 catalogs must set an explicit prefix. Set `AUX_DUCKLAKE_RUNTIME_CATALOG_IDENTITY` only to
-override the stable identity normally derived from the metadata path, database, and schema.
+override the stable identity normally derived from the metadata path and schema.
 
 This build uses tuple-encoded FoundationDB keys for server-side index joins and a new
 snapshot-index format. Create catalogs under a fresh prefix. Catalogs written with earlier
@@ -66,6 +66,12 @@ DROP TABLE dl.main.usage_smoke;
 With `aux_catalog`, metadata lives in FoundationDB under the configured prefix; the
 metadata path remains part of the attach syntax and catalog identity. Data files live
 under `DATA_PATH`. Backups must cover both the catalog metadata and data-file storage.
+
+The metadata tables can be read with SQL, for example
+`SELECT * FROM __ducklake_metadata_dl.ducklake_data_file`, or with
+`ducklake_metadata_table('dl', 'ducklake_data_file')`. Each query reads the latest commit from
+FoundationDB, also inside a transaction, and lists the whole table, so use it for inspection only.
+The tables are read-only, and inlined rows have no table of their own.
 DuckLake writes immutable files; compaction replaces files rather than updating them in place.
 
 `DATA_INLINING_ROW_LIMIT 0` disables data inlining. Set a positive limit, such as `100`,
@@ -93,9 +99,9 @@ the [Cargo target-slot guide](../aux-infra/docs/cargo-target-slots.md).
 
 | Command | Output |
 | --- | --- |
-| `just ducklake-release` | Default release archives under `artifacts/` |
-| `just ducklake-release linux-arm64` | One platform archive; also supports `linux-amd64` and `macos-arm64` |
-| `just release` | Local release shell and shared library under `third_party/ducklake/build/release/` |
+| `just release` | Default release archives under `artifacts/` |
+| `just release linux-arm64` | One platform archive; also supports `linux-amd64` and `macos-arm64` |
+| `just ducklake-build-release-local` | Local release shell and shared library under `third_party/ducklake/build/release/` |
 | `just ducklake-fetch` then `just build` | Matching debug shell and standalone extension |
 
 For standalone-extension development, also build the FoundationDB runtime:

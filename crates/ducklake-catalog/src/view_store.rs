@@ -1,11 +1,5 @@
 use std::collections::BTreeSet;
-#[cfg(not(test))]
-use std::sync::OnceLock;
 
-#[cfg(not(test))]
-use crate::CatalogCacheNamespace;
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
     CatalogError, CatalogId, CatalogResult, KvBatch, MutableCatalogKv, OrderedCatalogKv,
     RangeDirection, SnapshotRow, TableId, ValidityWindow, ViewRow,
@@ -16,14 +10,11 @@ use crate::{
     store::{latest_snapshot, stage_snapshot},
 };
 
-#[cfg(not(test))]
-static VIEW_ROWS_CACHE: OnceLock<
-    BoundedCache<(CatalogCacheNamespace, CatalogId, CatalogOrderId), Vec<ViewRow>>,
-> = OnceLock::new();
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewCommentChange {
     pub view_id: TableId,
+    /// The commented column; `None` for a comment on the view itself.
+    pub column_name: Option<String>,
     pub comment: Option<String>,
 }
 
@@ -32,7 +23,26 @@ impl ViewCommentChange {
     pub fn new(view_id: TableId, comment: Option<impl Into<String>>) -> Self {
         Self {
             view_id,
+            column_name: None,
             comment: comment.map(Into::into),
+        }
+    }
+
+    #[must_use]
+    pub fn on_column(mut self, column_name: impl Into<String>) -> Self {
+        self.column_name = Some(column_name.into());
+        self
+    }
+
+    pub(crate) fn apply_to(self, view: &mut ViewRow) {
+        match (self.column_name, self.comment) {
+            (None, comment) => view.comment = comment,
+            (Some(column), Some(comment)) => {
+                view.column_comments.insert(column, comment);
+            }
+            (Some(column), None) => {
+                view.column_comments.remove(&column);
+            }
         }
     }
 }
@@ -123,12 +133,15 @@ pub fn commit_change_view_comment(
     let latest = latest_snapshot(kv, catalog)?.ok_or(CatalogError::NotFound("catalog snapshot"))?;
     let mut previous = load_view_at(kv, catalog, change.view_id, latest.order)?
         .ok_or(CatalogError::NotFound("view"))?;
-    let previous_comment = previous.comment.clone();
+    let previous_comment = match &change.column_name {
+        Some(column) => previous.column_comments.get(column).cloned(),
+        None => previous.comment.clone(),
+    };
     let order = kv.generated_order_id()?;
     let snapshot = SnapshotRow::new(order, latest.sequence.next());
     previous.validity.end_order = Some(order);
     let mut next = previous.clone();
-    next.comment = change.comment.clone();
+    change.clone().apply_to(&mut next);
     next.validity = ValidityWindow::new(order, None);
 
     let mut batch = KvBatch::new();
@@ -249,47 +262,15 @@ pub(crate) fn list_view_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<ViewRow>> {
-    #[cfg(test)]
-    {
-        list_view_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let Some(latest) = latest_snapshot(kv, catalog)? else {
-            return list_view_rows_uncached(kv, catalog);
-        };
-        let key = (kv.catalog_cache_namespace(), catalog, latest.order);
-        let cache = static_bounded_cache(&VIEW_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_view_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_view_rows_uncached(kv, catalog)
 }
 
 pub(crate) fn list_view_rows_for_snapshot_cache(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
+    _snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<ViewRow>> {
-    #[cfg(test)]
-    {
-        let _ = snapshot_order;
-        list_view_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let key = (kv.catalog_cache_namespace(), catalog, snapshot_order);
-        let cache = static_bounded_cache(&VIEW_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_view_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_view_rows_uncached(kv, catalog)
 }
 
 pub(crate) fn list_view_rows_uncached(
@@ -298,6 +279,22 @@ pub(crate) fn list_view_rows_uncached(
 ) -> CatalogResult<Vec<ViewRow>> {
     kv.scan_prefix(
         &view_object_scan_prefix(catalog),
+        RangeDirection::Forward,
+        usize::MAX,
+    )?
+    .into_iter()
+    .map(|item| decode_view_item(catalog, &item.key, &item.value))
+    .collect()
+}
+
+/// Every stored version of one view, oldest first.
+pub(crate) fn list_view_versions(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    view_id: TableId,
+) -> CatalogResult<Vec<ViewRow>> {
+    kv.scan_prefix(
+        &view_object_prefix(catalog, view_id),
         RangeDirection::Forward,
         usize::MAX,
     )?

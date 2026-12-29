@@ -92,25 +92,23 @@ mod tests {
         let catalog = CatalogId(0);
         let mut kv = FakeOrderedCatalogKv::new();
         let first = SnapshotRow::new(kv.generated_order_id(), RawSnapshotSequence(1));
-        let helper = SnapshotRow::new(kv.generated_order_id(), RawSnapshotSequence(1));
         let latest = SnapshotRow::new(kv.generated_order_id(), RawSnapshotSequence(2));
         let mut batch = KvBatch::new();
         stage_snapshot(&mut batch, catalog, &first);
-        stage_snapshot(&mut batch, catalog, &helper);
         stage_snapshot(&mut batch, catalog, &latest);
         kv.commit(batch).unwrap();
 
         let kv = LatestSnapshotScanRejectingKv::new(kv, catalog);
         assert_eq!(
             snapshot_by_raw_sequence(&kv, catalog, first.sequence).unwrap(),
-            Some(helper.clone()),
-            "the exact index must retain the newest helper snapshot for a raw sequence"
+            Some(first.clone()),
+            "a raw sequence must resolve without a scan over snapshot history"
         );
 
         let mut kv = kv.inner;
         assert_eq!(
             expire_snapshots(&mut kv, catalog, &[first.sequence]).unwrap(),
-            vec![first.clone(), helper.clone()]
+            vec![first.clone()]
         );
         assert!(
             list_snapshots(&kv, catalog)
@@ -120,7 +118,7 @@ mod tests {
         );
         assert_eq!(
             snapshot_by_raw_sequence(&kv, catalog, first.sequence).unwrap(),
-            Some(helper),
+            Some(first),
             "expiry must retain raw history for internal snapshot resolution"
         );
     }

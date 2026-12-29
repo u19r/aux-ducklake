@@ -12,7 +12,7 @@ use crate::{
         reject_current_data_file_row_id_overlaps_except, stage_append_data_file,
         stage_append_data_file_without_change,
     },
-    delete_change_feed::list_table_deletion_scan_files,
+    delete_change_feed::data_files_with_deletes_after,
     file_partitions::{remove_cached_file_partition_values, stage_file_partition_value},
     file_stats::{
         list_file_column_stats_for_data_file_ids, remove_cached_file_column_stats_rows,
@@ -20,9 +20,10 @@ use crate::{
     },
     file_visibility::{
         current_delete_file_id, stage_expire_current_data_file, stage_expire_current_delete_file,
+        stage_replace_current_data_file,
     },
     keys::data_file_key,
-    list_inline_file_deletions_at,
+    list_inline_file_deletions_at, load_table_at,
     maintenance::{
         stage_scheduled_compacted_data_file_cleanup, stage_scheduled_delete_file_cleanup,
     },
@@ -56,6 +57,12 @@ pub fn commit_merge_adjacent_data_files(
             "merge-adjacent compaction requires source data files".to_owned(),
         ));
     }
+    let table_id = compaction_table_id(
+        kv,
+        catalog,
+        &compaction.source_file_ids,
+        &compaction.new_files,
+    )?;
     let latest = latest_snapshot(kv, catalog)?;
     reject_empty_replacement_for_non_empty_sources(kv, catalog, &compaction)?;
     if let Some(snapshot) = latest.as_ref() {
@@ -70,6 +77,13 @@ pub fn commit_merge_adjacent_data_files(
     let snapshot = snapshot_row_for_next_sequence(latest, order);
     let mut batch = KvBatch::new();
     stage_snapshot(&mut batch, catalog, &snapshot);
+    stage_snapshot_operation(
+        &mut batch,
+        catalog,
+        order,
+        SnapshotOperationKind::MergeAdjacent,
+        table_id,
+    );
 
     let mut expired_sources = Vec::new();
     for source_file_id in &compaction.source_file_ids {
@@ -83,9 +97,10 @@ pub fn commit_merge_adjacent_data_files(
         )?);
     }
     derive_merge_replacement_row_ids(&mut compaction.new_files, &expired_sources)?;
-    apply_merge_replacement_visibility(&mut compaction.new_files, &expired_sources, order);
+    apply_merge_replacement_visibility(&mut compaction.new_files, &expired_sources);
     for new_file in &mut compaction.new_files {
         new_file.validity.end_order = None;
+        new_file.published_order = Some(order);
         stage_merge_replacement_data_file(kv, &mut batch, catalog, new_file, order)?;
     }
     stage_new_file_partition_values(
@@ -174,12 +189,6 @@ pub fn commit_rewrite_delete_data_files(
         catalog,
         &compaction.source_file_ids,
         &compaction.new_files,
-    )?;
-    normalize_rewrite_replacement_row_ids(
-        kv,
-        catalog,
-        &compaction.source_file_ids,
-        &mut compaction.new_files,
     )?;
     let inline_deletions = latest
         .as_ref()
@@ -315,8 +324,15 @@ fn expire_compacted_source_file(
             data_file_id.0
         )));
     }
-    let data_file = stage_expire_current_data_file(kv, batch, catalog, data_file_id, end_order)?;
-    stage_scheduled_compacted_data_file_cleanup(batch, catalog, data_file_id);
+    let data_file = match delete_policy {
+        DeleteFilePolicy::Reject => {
+            stage_scheduled_compacted_data_file_cleanup(batch, catalog, data_file_id);
+            stage_replace_current_data_file(kv, batch, catalog, data_file_id, end_order)?
+        }
+        DeleteFilePolicy::Allow => {
+            stage_expire_current_data_file(kv, batch, catalog, data_file_id, end_order)?
+        }
+    };
     Ok(ExpiredSourceFile {
         data_file,
         delete_file_id,
@@ -355,82 +371,6 @@ fn reject_empty_replacement_for_non_empty_sources(
     Ok(())
 }
 
-fn normalize_rewrite_replacement_row_ids(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    source_file_ids: &[DataFileId],
-    new_files: &mut [DataFileRow],
-) -> CatalogResult<()> {
-    let sources = load_source_files(kv, catalog, source_file_ids)?;
-    let source_start = min_known_source_row_id_start(&sources)?;
-    derive_unknown_rewrite_replacement_row_ids(&sources, new_files)?;
-    for new_file in new_files {
-        if new_file.row_id_start_known && new_file.row_id_start < source_start {
-            new_file.row_id_start = source_start.saturating_add(new_file.row_id_start);
-        }
-    }
-    Ok(())
-}
-
-fn min_known_source_row_id_start(sources: &[DataFileRow]) -> CatalogResult<u64> {
-    sources
-        .iter()
-        .filter(|source| source.row_id_start_known)
-        .map(|source| source.row_id_start)
-        .min()
-        .ok_or_else(|| {
-            CatalogError::InvalidMutation(
-                "rewrite-delete compaction requires source row id metadata".to_owned(),
-            )
-        })
-}
-
-fn load_source_files(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    source_file_ids: &[DataFileId],
-) -> CatalogResult<Vec<DataFileRow>> {
-    source_file_ids
-        .iter()
-        .map(|source_file_id| load_data_file(kv, catalog, *source_file_id))
-        .collect::<CatalogResult<Vec<_>>>()
-}
-
-fn derive_unknown_rewrite_replacement_row_ids(
-    sources: &[DataFileRow],
-    new_files: &mut [DataFileRow],
-) -> CatalogResult<()> {
-    let unknown_record_count: u64 = new_files
-        .iter()
-        .filter(|file| !file.row_id_start_known)
-        .map(|file| file.record_count)
-        .sum();
-    if unknown_record_count == 0 {
-        return Ok(());
-    }
-    let source_end = max_known_source_row_id_end(sources)?;
-    let mut next_start = source_end.saturating_sub(unknown_record_count);
-    for new_file in new_files.iter_mut().filter(|file| !file.row_id_start_known) {
-        new_file.row_id_start = next_start;
-        new_file.row_id_start_known = true;
-        next_start = next_start.saturating_add(new_file.record_count);
-    }
-    Ok(())
-}
-
-fn max_known_source_row_id_end(sources: &[DataFileRow]) -> CatalogResult<u64> {
-    sources
-        .iter()
-        .filter(|source| source.row_id_start_known)
-        .map(|source| source.row_id_start.saturating_add(source.record_count))
-        .max()
-        .ok_or_else(|| {
-            CatalogError::InvalidMutation(
-                "rewrite-delete compaction requires source row id metadata".to_owned(),
-            )
-        })
-}
-
 fn derive_single_source_rewrite_stats(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -446,7 +386,9 @@ fn derive_single_source_rewrite_stats(
         .map(|mut row| {
             row.data_file_id = new_file.data_file_id;
             row.table_id = new_file.table_id;
-            row.value_count = Some(new_file.record_count);
+            // The source does not tell which of its values were deleted.
+            row.value_count = (row.known_null_count() == Some(0)).then_some(new_file.record_count);
+            row.exact_bounds = crate::ExactBounds::default();
             row
         })
         .collect();
@@ -500,7 +442,9 @@ fn reject_active_inline_deletions_for_merge_sources(
     Ok(())
 }
 
-fn reject_merge_source_conflicts_since_base(
+/// Rejects a compaction whose source files or table layout changed since the
+/// snapshot that it read. Other files of the table may change.
+pub(crate) fn reject_merge_source_conflicts_since_base(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
@@ -536,6 +480,7 @@ fn reject_merge_source_conflicts_since_base(
 
     if let Some(changed_at) =
         table_schema_conflict_since_base(kv, catalog, table_id, base_order, through_order)?
+        && !has_same_column_types(kv, catalog, table_id, base_order, through_order)?
     {
         return Err(CatalogError::TableSchemaConflict {
             table_id,
@@ -543,6 +488,22 @@ fn reject_merge_source_conflicts_since_base(
         });
     }
     Ok(())
+}
+
+/// Readers of a replacement file take its values to be of the types that the
+/// table had when the file was published. Columns can come and go.
+fn has_same_column_types(
+    kv: &impl OrderedCatalogKv,
+    catalog: CatalogId,
+    table_id: TableId,
+    base_order: CatalogOrderId,
+    through_order: CatalogOrderId,
+) -> CatalogResult<bool> {
+    let base = load_table_at(kv, catalog, table_id, base_order)?;
+    let through = load_table_at(kv, catalog, table_id, through_order)?;
+    Ok(base
+        .zip(through)
+        .is_some_and(|(base, through)| base.has_same_column_types_as(&through)))
 }
 
 fn reject_rewrite_source_conflicts_since_base(
@@ -561,21 +522,20 @@ fn reject_rewrite_source_conflicts_since_base(
         through_order,
         source_file_ids,
     )?;
-    let source_file_ids: BTreeSet<DataFileId> = source_file_ids.iter().copied().collect();
-    let conflicting_changes =
-        list_table_deletion_scan_files(kv, catalog, table_id, base_order, through_order)?
-            .into_iter()
-            .filter(|scan| {
-                scan.snapshot_order > base_order
-                    && source_file_ids.contains(&scan.data_file.data_file_id)
-            })
-            .map(|scan| crate::DataFileChange {
-                table_id,
-                order: scan.snapshot_order,
-                kind: DataFileChangeKind::Removed,
-                data_file_id: scan.data_file.data_file_id,
-            })
-            .collect::<Vec<_>>();
+    let deleted = data_files_with_deletes_after(kv, catalog, table_id, base_order, through_order)?;
+    let conflicting_changes = source_file_ids
+        .iter()
+        .filter_map(|data_file_id| {
+            deleted
+                .get(data_file_id)
+                .map(|order| crate::DataFileChange {
+                    table_id,
+                    order: *order,
+                    kind: DataFileChangeKind::Removed,
+                    data_file_id: *data_file_id,
+                })
+        })
+        .collect::<Vec<_>>();
     if !conflicting_changes.is_empty() {
         return Err(CatalogError::LogicalConflict {
             table_id,
@@ -618,25 +578,11 @@ fn compaction_table_id(
 fn apply_merge_replacement_visibility(
     new_files: &mut [DataFileRow],
     expired_sources: &[ExpiredSourceFile],
-    merge_order: CatalogOrderId,
 ) {
     let Some(first_source) = expired_sources.first() else {
         return;
     };
     let first_begin = first_source.data_file.validity.begin_order;
-    if expired_sources
-        .iter()
-        .all(|source| source.data_file.validity.begin_order == first_begin)
-    {
-        for new_file in new_files {
-            if has_explicit_merge_visibility(new_file) {
-                continue;
-            }
-            new_file.validity.begin_order = merge_order;
-            new_file.max_partial_order = None;
-        }
-        return;
-    }
     let max_partial = expired_sources
         .iter()
         .map(|source| {
@@ -704,16 +650,16 @@ fn stage_new_file_partition_values(
     new_files: &[DataFileRow],
 ) -> CatalogResult<()> {
     for row in partition_values {
-        let Some(data_file) = new_files
+        if !new_files
             .iter()
-            .find(|data_file| data_file.data_file_id == row.data_file_id)
-        else {
+            .any(|data_file| data_file.data_file_id == row.data_file_id)
+        {
             return Err(CatalogError::InvalidMutation(format!(
                 "partition value references unknown data file {}",
                 row.data_file_id.0
             )));
-        };
-        stage_file_partition_value(batch, catalog, row, data_file);
+        }
+        stage_file_partition_value(batch, catalog, row);
     }
     Ok(())
 }

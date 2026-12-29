@@ -186,13 +186,12 @@ fn given_compacted_sources_when_listing_hidden_current_data_files_then_only_repl
 }
 
 #[test]
-fn given_compacted_sources_when_cleanup_all_runs_then_scheduled_files_are_returned_and_metadata_remains()
+fn given_compacted_sources_when_cleanup_all_runs_then_scheduled_files_are_returned_and_time_travel_reads_the_merged_file()
  {
     // Upstream: test/sql/add_files/add_files_compaction.test
     // Storage request: replace compacted source files and schedule their
     // physical paths for cleanup. Required return: cleanup_all lists the
-    // scheduled files immediately, then removing cleanup records clears only
-    // the cleanup markers and preserves historical data-file metadata.
+    // scheduled files immediately, and earlier snapshots read the merged file.
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
     let table = TableId(10);
@@ -247,8 +246,8 @@ fn given_compacted_sources_when_cleanup_all_runs_then_scheduled_files_are_return
             .iter()
             .map(|file| file.data_file_id)
             .collect::<Vec<_>>(),
-        vec![DataFileId(1), DataFileId(2), DataFileId(3)],
-        "draining scheduled physical cleanup must preserve time-travel source metadata"
+        vec![DataFileId(4)],
+        "draining scheduled physical cleanup must preserve time travel"
     );
     assert!(
         list_old_data_files_for_cleanup(&kv, catalog)
@@ -618,11 +617,11 @@ fn given_inline_file_deletes_across_schema_changes_when_listing_deletions_then_d
 }
 
 #[test]
-fn given_physical_delete_file_when_registered_then_deletion_scan_returns_previous_delete_context() {
+fn given_cumulative_delete_file_when_registered_then_deletion_scan_returns_only_the_newest_file() {
     // Upstream: delete/deletion_vector and rewrite_data_files families.
     // Storage request: save multiple delete files for one data file.
-    // Required return: later delete scan includes the previous delete file so
-    // rewrites can compose correctly.
+    // Required return: the newest file holds every delete with its snapshot. A
+    // scan that starts later also returns it as the earlier deletes to skip.
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
     let table = TableId(10);
@@ -643,54 +642,53 @@ fn given_physical_delete_file_when_registered_then_deletion_scan_returns_previou
         )],
     )
     .unwrap();
+    let first_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
+    let used_order = kv.generated_order_id();
+    let second_order = CatalogOrderId::from_u128(u128::from_be_bytes(used_order.as_bytes()) + 1);
     commit_register_delete_files(
         &mut kv,
         catalog,
-        vec![DeleteFileRow::new(
-            DeleteFileId(2),
-            DataFileId(1),
-            "main/orders/delete-2.parquet",
-            2,
-            100,
-            CatalogOrderId::uuid_v7(0),
-        )],
+        vec![
+            DeleteFileRow::new(
+                DeleteFileId(2),
+                DataFileId(1),
+                "main/orders/delete-2.parquet",
+                4,
+                100,
+                first_snapshot.order,
+            )
+            .with_max_partial_order(Some(second_order)),
+        ],
     )
     .unwrap();
     let second_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
 
-    let scans =
-        list_table_deletion_scan_files(&kv, catalog, table, start, second_snapshot.order).unwrap();
+    assert_eq!(second_snapshot.order, second_order);
 
-    assert_eq!(scans.len(), 2);
-    assert_eq!(
-        scans[0].delete_file.as_ref().unwrap().delete_file_id,
-        DeleteFileId(1)
-    );
-    assert!(
-        scans[0].previous_delete_file.is_none(),
-        "first delete file should not have previous delete context"
-    );
-    assert_eq!(
-        scans[1].delete_file.as_ref().unwrap().delete_file_id,
-        DeleteFileId(2)
-    );
-    assert_eq!(
-        scans[1]
-            .previous_delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        DeleteFileId(1)
-    );
+    for (start, previous) in [(start, None), (second_order, Some(DeleteFileId(2)))] {
+        let scans =
+            list_table_deletion_scan_files(&kv, catalog, table, start, second_order).unwrap();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].snapshot_order, first_snapshot.order);
+        assert_eq!(
+            scans[0].delete_file.as_ref().unwrap().delete_file_id,
+            DeleteFileId(2)
+        );
+        assert_eq!(
+            scans[0]
+                .previous_delete_file
+                .as_ref()
+                .map(|row| row.delete_file_id),
+            previous
+        );
+    }
 }
 
 #[test]
-fn given_delete_file_then_rewrite_when_listing_deletions_then_full_delete_keeps_prior_delete_context()
- {
+fn given_delete_file_then_rewrite_when_listing_deletions_then_the_rewrite_deletes_nothing() {
     // Upstream: rewrite_data_files/* and deletion_vector_multi_snapshot.
     // Storage request: save a partial delete file, then rewrite the data file.
-    // Required return: delete planning sees both the partial delete and later
-    // full-file deletion.
+    // Required return: only the partial delete. The rewrite moves rows.
     let mut kv = FakeOrderedCatalogKv::new();
     let catalog = CatalogId(1);
     let table = TableId(10);
@@ -727,24 +725,13 @@ fn given_delete_file_then_rewrite_when_listing_deletions_then_full_delete_keeps_
     let scans =
         list_table_deletion_scan_files(&kv, catalog, table, append_order, rewrite_order).unwrap();
 
-    assert_eq!(scans.len(), 2);
+    assert_eq!(scans.len(), 1);
+    assert!(!scans[0].full_file_delete);
     assert_eq!(
         scans[0].delete_file.as_ref().unwrap().delete_file_id,
         delete[0].delete_file_id
     );
-    assert!(
-        scans[1].full_file_delete,
-        "rewrite must expose the source file as a full-file deletion"
-    );
-    assert_eq!(
-        scans[1]
-            .previous_delete_file
-            .as_ref()
-            .unwrap()
-            .delete_file_id,
-        delete[0].delete_file_id,
-        "full-file rewrite should retain prior delete context"
-    );
+    assert_eq!(scans[0].previous_delete_file, None);
 }
 
 #[test]

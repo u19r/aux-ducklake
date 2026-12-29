@@ -1,9 +1,8 @@
-use futures::try_join;
-
 use crate::{
     CatalogError, CatalogId, CatalogResult, ColumnId, DataFileId, DataFileRow, FdbOrderedCatalogKv,
-    FileColumnStatsRow, FilePartitionValueRow, PartitionKeyIndex, RangeDirection, TableId,
+    FileColumnStatsRow, FilePartitionValueRow, PartitionKeyIndex,
     fdb_async::{MAX_FDB_READ_RETRIES, is_retryable_async_catalog_error},
+    fdb_data_mutation_staging::{stage_maintenance_version, stage_rows_removed},
     fdb_runtime::map_fdb_commit_error,
     file_partitions::remove_cached_file_partition_values,
     file_stats::{
@@ -11,17 +10,15 @@ use crate::{
     },
     keys::{
         KeyFamily, current_data_file_key, data_file_begin_key, data_file_end_key, data_file_key,
-        family_prefix, file_column_stats_key, file_column_stats_lookup_key,
-        file_partition_value_key, file_partition_value_prefix, partition_value_lookup_key,
+        family_prefix, file_column_stats_key, file_partition_value_key,
+        file_partition_value_prefix,
     },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsyncFileCleanupMetadataCounts {
     pub partition_values: usize,
-    pub partition_lookups: usize,
     pub column_stats: usize,
-    pub column_stats_lookups: usize,
 }
 
 impl FdbOrderedCatalogKv {
@@ -43,12 +40,11 @@ impl FdbOrderedCatalogKv {
                 data_file_id.0
             )));
         }
-        let (partition_lookups, stats_lookups) = try_join!(
-            self.partition_lookup_keys_for_data_file(catalog, data_file_id),
-            self.stats_lookup_keys_for_data_file(catalog, data_file_id),
-        )?;
-
         let trx = self.create_transaction()?;
+        if let Some((key, end_order)) = crate::file_history::reclaimed_history_entry(catalog, &row)
+        {
+            stage_rows_removed(self, &trx, catalog, row.table_id, &key, end_order)?;
+        }
         trx.clear(&self.namespaced_key(&data_file_key(catalog, data_file_id)));
         trx.clear(&self.namespaced_key(&data_file_begin_key(
             catalog,
@@ -71,9 +67,7 @@ impl FdbOrderedCatalogKv {
         )));
         self.clear_prefix_in_transaction(&trx, &file_partition_value_prefix(catalog, data_file_id));
         self.clear_prefix_in_transaction(&trx, &file_column_stats_prefix(catalog, data_file_id));
-        for key in partition_lookups.into_iter().chain(stats_lookups) {
-            trx.clear(&self.namespaced_key(&key));
-        }
+        stage_maintenance_version(self, &trx)?;
         trx.commit().await.map_err(map_fdb_commit_error)?;
         crate::immutable_file_metadata::remove_immutable_data_file_metadata(
             self,
@@ -142,33 +136,14 @@ impl FdbOrderedCatalogKv {
             &partition.encode(),
         );
         trx.set(
-            &self.namespaced_key(&partition_value_lookup_key(
-                catalog,
-                partition.table_id,
-                partition.partition_key_index,
-                &partition.partition_value,
-                partition.data_file_id,
-            )),
-            &partition.encode(),
-        );
-        let encoded_stats = stats.encode();
-        trx.set(
             &self.namespaced_key(&file_column_stats_key(
                 catalog,
                 stats.data_file_id,
                 stats.column_id,
             )),
-            &encoded_stats,
+            &stats.encode(),
         );
-        trx.set(
-            &self.namespaced_key(&file_column_stats_lookup_key(
-                catalog,
-                stats.table_id,
-                stats.column_id,
-                stats.data_file_id,
-            )),
-            &encoded_stats,
-        );
+        stage_maintenance_version(self, &trx)?;
         trx.commit().await.map_err(map_fdb_commit_error)?;
         remove_cached_file_partition_values(self, catalog, partition.data_file_id);
         remove_cached_file_column_stats_rows(self, catalog, std::slice::from_ref(stats));
@@ -179,86 +154,20 @@ impl FdbOrderedCatalogKv {
         &self,
         catalog: CatalogId,
         data_file_id: DataFileId,
-        table_id: TableId,
         partition_key_index: PartitionKeyIndex,
-        partition_value: &str,
         column_id: ColumnId,
     ) -> CatalogResult<AsyncFileCleanupMetadataCounts> {
         let partition_value_key =
             file_partition_value_key(catalog, data_file_id, partition_key_index);
-        let partition_lookup_key = partition_value_lookup_key(
-            catalog,
-            table_id,
-            partition_key_index,
-            partition_value,
-            data_file_id,
-        );
         let column_stats_key = file_column_stats_key(catalog, data_file_id, column_id);
-        let column_stats_lookup_key =
-            file_column_stats_lookup_key(catalog, table_id, column_id, data_file_id);
-        let (partition_values, partition_lookups, column_stats, column_stats_lookups) = futures::try_join!(
+        let (partition_values, column_stats) = futures::try_join!(
             self.get_async(&partition_value_key),
-            self.get_async(&partition_lookup_key),
             self.get_async(&column_stats_key),
-            self.get_async(&column_stats_lookup_key),
         )?;
         Ok(AsyncFileCleanupMetadataCounts {
             partition_values: usize::from(partition_values.is_some()),
-            partition_lookups: usize::from(partition_lookups.is_some()),
             column_stats: usize::from(column_stats.is_some()),
-            column_stats_lookups: usize::from(column_stats_lookups.is_some()),
         })
-    }
-
-    async fn partition_lookup_keys_for_data_file(
-        &self,
-        catalog: CatalogId,
-        data_file_id: DataFileId,
-    ) -> CatalogResult<Vec<Vec<u8>>> {
-        let rows = self
-            .scan_prefix_async(
-                &file_partition_value_prefix(catalog, data_file_id),
-                RangeDirection::Forward,
-                usize::MAX,
-            )
-            .await?;
-        rows.into_iter()
-            .map(|item| {
-                let row = FilePartitionValueRow::decode(&item.value)?;
-                Ok(partition_value_lookup_key(
-                    catalog,
-                    row.table_id,
-                    row.partition_key_index,
-                    &row.partition_value,
-                    row.data_file_id,
-                ))
-            })
-            .collect()
-    }
-
-    async fn stats_lookup_keys_for_data_file(
-        &self,
-        catalog: CatalogId,
-        data_file_id: DataFileId,
-    ) -> CatalogResult<Vec<Vec<u8>>> {
-        let rows = self
-            .scan_prefix_async(
-                &file_column_stats_prefix(catalog, data_file_id),
-                RangeDirection::Forward,
-                usize::MAX,
-            )
-            .await?;
-        rows.into_iter()
-            .map(|item| {
-                let row = FileColumnStatsRow::decode(&item.value)?;
-                Ok(file_column_stats_lookup_key(
-                    catalog,
-                    row.table_id,
-                    row.column_id,
-                    row.data_file_id,
-                ))
-            })
-            .collect()
     }
 }
 

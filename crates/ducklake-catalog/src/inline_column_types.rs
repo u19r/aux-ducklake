@@ -98,6 +98,7 @@ fn inline_leaf_type(column_type: &str) -> &str {
         "timestamptz" => "TIMESTAMPTZ",
         "timestamptz_ns" => "TIMESTAMPTZ_NS",
         "timetz" => "TIMETZ",
+        "null" => "\"NULL\"",
         _ => column_type,
     }
 }
@@ -109,22 +110,9 @@ fn child_columns(columns: &[TableColumnRow], parent_id: ColumnId) -> Vec<&TableC
         .collect()
 }
 
+/// Always quoted, because any word can be reserved in some position.
 fn sql_identifier(name: &str) -> String {
-    if is_simple_identifier(name) {
-        return name.to_owned();
-    }
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn is_simple_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first == '_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]

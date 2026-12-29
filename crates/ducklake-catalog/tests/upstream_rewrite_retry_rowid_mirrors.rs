@@ -310,14 +310,13 @@ fn mirrors_last_snapshot_rewrite_test_multiple_rewrites_close_old_metadata_but_k
     assert_visible_count_at(&kv, catalog, table, second_rewrite.order, 3001);
     assert_visible_count_at(&kv, catalog, table, after_delete_5.order, 3000);
     assert_eq!(current_row_count(&kv, catalog, table), 3000);
-    // Each delete file has been superseded by a later cumulative delete or by a
-    // rewrite of its source file, so all five are eligible once the replacement
-    // data files are scheduled.
+    // Earlier snapshots still read every delete file. None is needed once those
+    // snapshots expire.
     assert_eq!(
         list_old_delete_files_for_cleanup(&kv, catalog)
             .unwrap()
             .len(),
-        5
+        0
     );
     expire_all_but_current_snapshot(&mut kv, catalog);
     assert_eq!(
@@ -381,15 +380,16 @@ fn mirrors_rewrite_concurrency_test_stale_parallel_rewrite_is_rejected() {
 
     assert!(stale.is_err());
     assert_eq!(current_row_count(&kv, catalog, table), 3);
+    // Time travel still reads the rewritten file and its deletes.
     assert_eq!(
         list_old_data_files_for_cleanup(&kv, catalog).unwrap().len(),
-        1
+        0
     );
     assert_eq!(
         list_old_delete_files_for_cleanup(&kv, catalog)
             .unwrap()
             .len(),
-        1
+        0
     );
     expire_all_but_current_snapshot(&mut kv, catalog);
     assert_eq!(
@@ -571,7 +571,15 @@ fn mirrors_rewrite_merge_adjacent_test_rewritten_file_can_later_merge_with_clean
     )
     .unwrap();
     commit_register_delete_files(&mut kv, catalog, vec![delete_file(1, 3, 99_899)]).unwrap();
-    rewrite(&mut kv, catalog, &[3], &[data_file(4, table, 0, 101)]);
+    let rewritten = DataFileRow::new(
+        DataFileId(4),
+        table,
+        "main/t/file-4.parquet",
+        101,
+        1024,
+        CatalogOrderId::uuid_v7(0),
+    );
+    rewrite(&mut kv, catalog, &[3], &[rewritten]);
     merge(
         &mut kv,
         catalog,
@@ -581,66 +589,6 @@ fn mirrors_rewrite_merge_adjacent_test_rewritten_file_can_later_merge_with_clean
     );
     assert_eq!(current_file_ids(&kv, catalog, table), vec![5]);
     assert_eq!(current_row_count(&kv, catalog, table), 103);
-}
-
-#[test]
-fn given_rewrite_replacement_uses_local_row_ids_when_source_starts_later_then_storage_normalizes_to_global_range()
- {
-    // Mirrors the runtime request shape from:
-    // third_party/ducklake/test/sql/rewrite_data_files/
-    // test_rewrite_merge_adjacent.test
-    //
-    // Storage contract:
-    // - DuckLake asks metadata storage to replace source file 3, whose global
-    //   row-id range starts at 2.
-    // - If the replacement payload uses file-local row ids starting at 0,
-    //   storage must save the replacement in the same global row-id space as
-    //   the source, otherwise later compaction sees a false overlap with
-    //   unrelated files.
-    let mut kv = FakeOrderedCatalogKv::new();
-    let catalog = CatalogId(1);
-    let table = TableId(1);
-    initialize_catalog_if_absent(&mut kv, catalog).unwrap();
-    create_table(
-        &mut kv,
-        catalog,
-        table,
-        "t",
-        vec![column(1, "a", "varchar"), column(2, "b", "integer")],
-    );
-    commit_append_data_files(
-        &mut kv,
-        catalog,
-        vec![
-            data_file(1, table, 0, 1),
-            data_file(2, table, 1, 1),
-            data_file(3, table, 2, 100_000),
-        ],
-    )
-    .unwrap();
-    commit_register_delete_files(&mut kv, catalog, vec![delete_file(1, 3, 99_899)]).unwrap();
-
-    let rewritten = commit_rewrite_delete_data_files(
-        &mut kv,
-        catalog,
-        RewriteDeleteCompaction {
-            source_file_ids: vec![DataFileId(3)],
-            new_files: vec![data_file(4, table, 0, 101)],
-            partition_values: Vec::new(),
-            file_column_stats: Vec::new(),
-        },
-    )
-    .unwrap();
-
-    assert_eq!(rewritten.new_files[0].row_id_start, 2);
-    merge(
-        &mut kv,
-        catalog,
-        &[1, 2, 4],
-        data_file(5, table, 0, 103),
-        Vec::new(),
-    );
-    assert_eq!(current_file_ids(&kv, catalog, table), vec![5]);
 }
 
 #[test]

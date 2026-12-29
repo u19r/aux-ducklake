@@ -1,6 +1,6 @@
 use crate::{
-    CatalogId, CatalogResult, DataFileId, DataFileRow, DeleteFileId, DeleteFileRow, KvBatch,
-    OrderedCatalogKv, RangeDirection, TableId,
+    CatalogId, CatalogResult, DataFileId, DataFileRow, DeleteFileRow, KvBatch, OrderedCatalogKv,
+    RangeDirection, TableId,
     data_file_store::*,
     ids::{CatalogOrderId, incomplete_fdb_order},
     keys::{
@@ -9,59 +9,20 @@ use crate::{
         delete_file_timeline_scan_end,
     },
 };
-pub(super) fn decode_data_file_id(bytes: &[u8]) -> CatalogResult<DataFileId> {
-    if bytes.len() != 8 {
-        return Err(crate::CatalogError::Decode(format!(
-            "data file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(DataFileId(u64::from_be_bytes(bytes.try_into().map_err(
-        |_| crate::CatalogError::Decode("data file id pointer is truncated".to_owned()),
-    )?)))
-}
-
-pub(super) fn decode_delete_file_id(bytes: &[u8]) -> CatalogResult<DeleteFileId> {
-    if bytes.len() != 8 {
-        return Err(crate::CatalogError::Decode(format!(
-            "delete file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(DeleteFileId(u64::from_be_bytes(bytes.try_into().map_err(
-        |_| crate::CatalogError::Decode("delete file id pointer is truncated".to_owned()),
-    )?)))
-}
-
-pub(super) fn data_file_from_current_index_value(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    value: &[u8],
-) -> CatalogResult<DataFileRow> {
-    match DataFileRow::decode(value) {
-        Ok(row) => Ok(row),
-        Err(_) => load_data_file(kv, catalog, decode_data_file_id(value)?),
-    }
-}
 
 pub(super) fn data_file_from_begin_index_item(
-    kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     key: &[u8],
     value: &[u8],
 ) -> CatalogResult<DataFileRow> {
-    match DataFileRow::decode(value) {
-        Ok(mut row) => {
-            row.validity.begin_order = data_file_begin_order_from_key(
-                catalog,
-                row.table_id,
-                key,
-                row.validity.begin_order.kind(),
-            )?;
-            Ok(row)
-        }
-        Err(_) => load_data_file(kv, catalog, decode_data_file_id(value)?),
-    }
+    let mut row = DataFileRow::decode(value)?;
+    row.validity.begin_order = data_file_begin_order_from_key(
+        catalog,
+        row.table_id,
+        key,
+        row.validity.begin_order.kind(),
+    )?;
+    Ok(row)
 }
 
 pub(super) fn data_file_begin_order_from_key(
@@ -101,17 +62,6 @@ pub(super) fn load_data_file(
     DataFileRow::decode(&value)
 }
 
-pub(super) fn load_delete_file(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    delete_file_id: DeleteFileId,
-) -> CatalogResult<DeleteFileRow> {
-    let Some(value) = kv.get(&delete_file_key(catalog, delete_file_id))? else {
-        return Err(crate::CatalogError::NotFound("delete file"));
-    };
-    DeleteFileRow::decode(&value)
-}
-
 pub(super) fn stage_close_current_delete_file(
     kv: &impl OrderedCatalogKv,
     batch: &mut KvBatch,
@@ -127,7 +77,7 @@ pub(super) fn stage_close_current_delete_file(
     else {
         return Ok(());
     };
-    let mut row = current_delete_file_from_index_value(kv, catalog, &value)?;
+    let mut row = DeleteFileRow::decode(&value)?;
     if row.delete_file_id == next_delete_file.delete_file_id {
         return Err(crate::CatalogError::InvalidMutation(format!(
             "delete file {} is already current",
@@ -170,7 +120,7 @@ pub(super) fn inherit_current_delete_begin_order(
     else {
         return Ok(());
     };
-    let current = current_delete_file_from_index_value(kv, catalog, &pointer)?;
+    let current = DeleteFileRow::decode(&pointer)?;
     if current.delete_file_id == next_delete_file.delete_file_id {
         return Ok(());
     }
@@ -191,7 +141,7 @@ pub(super) fn load_delete_file_at(
         RangeDirection::Reverse,
         1,
     )? {
-        let row = delete_file_from_timeline_item(kv, catalog, data_file_id, &item)?;
+        let row = delete_file_from_timeline_item(catalog, data_file_id, &item)?;
         let timeline_order = delete_file_timeline_order_from_key(
             catalog,
             data_file_id,
@@ -218,41 +168,25 @@ pub(crate) fn delete_file_can_answer_snapshot(
     timeline_order <= snapshot_order
 }
 
-pub(crate) fn current_delete_file_from_index_value(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    value: &[u8],
-) -> CatalogResult<DeleteFileRow> {
-    match DeleteFileRow::decode(value) {
-        Ok(row) => Ok(row),
-        Err(_) => load_delete_file(kv, catalog, decode_delete_file_id(value)?),
-    }
-}
-
 pub(crate) fn delete_file_from_timeline_item(
-    kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     data_file_id: DataFileId,
     item: &crate::RangeItem,
 ) -> CatalogResult<DeleteFileRow> {
-    match DeleteFileRow::decode(&item.value) {
-        Ok(mut row) => {
-            let timeline_order = delete_file_timeline_order_from_key(
-                catalog,
-                data_file_id,
-                &item.key,
-                row.validity.begin_order.kind(),
-            )?;
-            if row.validity.begin_order == incomplete_fdb_order() {
-                row.validity.begin_order = timeline_order;
-            }
-            if row.max_partial_order == Some(incomplete_fdb_order()) {
-                row.max_partial_order = Some(timeline_order);
-            }
-            Ok(row)
-        }
-        Err(_) => load_delete_file(kv, catalog, decode_delete_file_id(&item.value)?),
+    let mut row = DeleteFileRow::decode(&item.value)?;
+    let timeline_order = delete_file_timeline_order_from_key(
+        catalog,
+        data_file_id,
+        &item.key,
+        row.validity.begin_order.kind(),
+    )?;
+    if row.validity.begin_order == incomplete_fdb_order() {
+        row.validity.begin_order = timeline_order;
     }
+    if row.max_partial_order == Some(incomplete_fdb_order()) {
+        row.max_partial_order = Some(timeline_order);
+    }
+    Ok(row)
 }
 
 pub(super) fn delete_file_timeline_key_for_row(
@@ -266,10 +200,7 @@ pub(super) fn delete_file_timeline_key_for_row(
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        let delete_file_id = match DeleteFileRow::decode(&item.value) {
-            Ok(existing) => existing.delete_file_id,
-            Err(_) => decode_delete_file_id(&item.value)?,
-        };
+        let delete_file_id = DeleteFileRow::decode(&item.value)?.delete_file_id;
         if delete_file_id == row.delete_file_id {
             record_runtime_method_stage(
                 "method.data_file_store.delete_file_timeline_key_for_row",

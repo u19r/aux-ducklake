@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogResult, ColumnDefaultChange, ColumnRename,
-    ColumnTypeChange, DuckLakeSnapshotId, OrderedCatalogKv, TableColumnRow, TableId,
+    ColumnTypeChange, OrderedCatalogKv, TableColumnRow, TableId,
     commit_append_table_columns_with_conflict_check, commit_change_table_column_defaults,
     commit_change_table_column_defaults_with_conflict_check,
     commit_change_table_column_types_with_conflict_check,
@@ -20,7 +20,6 @@ use crate::{
         RENAME_TABLES, one_column_table, parse_column_drops, parse_column_rows,
         parse_comment_changes, parse_partition_changes, parse_sort_change, parse_table_renames,
     },
-    snapshot_by_public_sequence,
     table_store::load_current_table_row,
 };
 
@@ -287,16 +286,24 @@ fn ddl_base_snapshot(
     ddl: &DdlPayload<'_>,
 ) -> CatalogResult<crate::SnapshotRow> {
     if let Some(read_snapshot_id) = ddl.read_snapshot_id {
-        return snapshot_by_public_sequence(kv, catalog, read_snapshot_id)?
-            .ok_or(CatalogError::NotFound("base snapshot"));
+        return crate::snapshot_by_raw_sequence(
+            kv,
+            catalog,
+            crate::RawSnapshotSequence(read_snapshot_id.0),
+        )?
+        .ok_or(CatalogError::NotFound("base snapshot"));
     }
-    if let Some(snapshot) = snapshot_by_public_sequence(kv, catalog, ddl.commit_snapshot_id)? {
+    if let Some(snapshot) = crate::snapshot_by_raw_sequence(
+        kv,
+        catalog,
+        crate::RawSnapshotSequence(ddl.commit_snapshot_id.0),
+    )? {
         return Ok(snapshot);
     }
     let base_snapshot_id = ddl.commit_snapshot_id.0.checked_sub(1).ok_or_else(|| {
         CatalogError::InvalidMutation("commit snapshot id must be greater than 0".to_owned())
     })?;
-    snapshot_by_public_sequence(kv, catalog, DuckLakeSnapshotId(base_snapshot_id))?
+    crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(base_snapshot_id))?
         .ok_or(CatalogError::NotFound("base snapshot"))
 }
 

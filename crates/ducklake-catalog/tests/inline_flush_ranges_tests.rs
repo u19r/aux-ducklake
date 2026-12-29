@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ducklake_catalog::{
     CatalogId, CatalogOrderId, ColumnId, DataFileId, DataFileRow, FdbDataMutation,
     FdbOrderedCatalogKv, InlineTableFlush, InlinedTableRow, OrderedCatalogKv, SchemaId,
-    TableColumnRow, TableId, TableRow, keys::inline_current_row_key, latest_snapshot,
+    TableColumnRow, TableId, TableRow, keys::inline_live_rows_prefix, latest_snapshot,
 };
 
 #[test]
@@ -63,14 +63,9 @@ fn given_later_rows_between_flush_ids_when_flushing_then_gaps_and_later_rows_are
         b"row\t12\ti:12\nrow\t14\ti:14\n".to_vec(),
     )
     .unwrap();
-    let retained = [12, 14].map(|id| {
-        let key = inline_current_row_key(catalog, table, schema, id);
-        let value = kv
-            .get(&key)
-            .unwrap()
-            .expect("later row exists before flush");
-        (key, value)
-    });
+    for id in 10..15 {
+        assert!(is_inline_row_live(&kv, catalog, table, schema, id));
+    }
 
     let committed = kv
         .commit_data_mutation_versionstamped(
@@ -94,18 +89,26 @@ fn given_later_rows_between_flush_ids_when_flushing_then_gaps_and_later_rows_are
         .unwrap();
 
     assert_eq!(committed.flushed_inline_count, 1);
-    for id in [10, 11, 13] {
-        assert!(
-            kv.get(&inline_current_row_key(catalog, table, schema, id))
-                .unwrap()
-                .is_none()
-        );
-    }
-    for (key, value) in retained {
+    for id in 10..15 {
         assert_eq!(
-            kv.get(&key).unwrap(),
-            Some(value),
-            "later payload must remain byte-identical"
+            is_inline_row_live(&kv, catalog, table, schema, id),
+            [12, 14].contains(&id),
+            "row {id}"
         );
     }
+}
+
+/// Whether the catalog counts an inline row as live.
+fn is_inline_row_live(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    table: TableId,
+    schema: SchemaId,
+    row_id: usize,
+) -> bool {
+    let mut key = inline_live_rows_prefix(catalog, table, schema);
+    key.extend_from_slice(&(row_id as u64 / 1024).to_be_bytes());
+    kv.get(&key)
+        .unwrap()
+        .is_some_and(|block| block[row_id % 1024 / 8] & (1 << (row_id % 8)) != 0)
 }

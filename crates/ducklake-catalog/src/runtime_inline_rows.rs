@@ -7,7 +7,7 @@ use crate::CatalogCacheNamespace;
 use crate::bounded_cache::{BoundedCache, static_bounded_cache};
 use crate::{
     CatalogId, CatalogResult, OrderedCatalogKv, SchemaId, SnapshotRow, TableRow,
-    inline_data::{InlineTablePayloadRow, list_unflushed_inline_table_payloads_at},
+    inline_data::InlineTablePayloadRow,
     inline_read_schema::table_row_for_inline_schema,
     runtime_metrics::RuntimeMetricStage,
     runtime_snapshot_range::{ChangeFeedEndSnapshot, ChangeFeedStartSnapshot, ReadSnapshot},
@@ -20,7 +20,6 @@ const MAX_INLINE_GLOBAL_STATS_WORKERS: usize = 100;
 pub(crate) struct ReadInlineRowsPayload {
     pub(crate) table_name: String,
     pub(crate) snapshot: Option<ReadSnapshot>,
-    pub(crate) include_flushed: bool,
     pub(crate) include_deleted: bool,
 }
 
@@ -74,7 +73,7 @@ pub(crate) fn read_inline_rows_aggregate_stats_payload(
 ) -> CatalogResult<Vec<u8>> {
     let metric_prefix = "ReadInlineRowsForAggregateStats";
     let started = RuntimeMetricStage::start();
-    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot, InlineStatsRequest::Global)?
+    let snapshot = inline_read_snapshot(kv, catalog, payload.snapshot)?
         .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
     record_inline_stage(metric_prefix, "Snapshot", started);
     let started = RuntimeMetricStage::start();
@@ -92,7 +91,7 @@ pub(crate) fn read_inline_rows_aggregate_stats_payload(
     };
     record_inline_stage(metric_prefix, "Schema", started);
     let started = RuntimeMetricStage::start();
-    let mut payloads = context.payloads(kv, catalog, payload.include_flushed)?;
+    let mut payloads = context.payloads(kv, catalog)?;
     record_inline_stage(metric_prefix, "Payloads", started);
     render_aggregate_inline_stats_payload(kv, catalog, &context, &mut payloads, &payload)
 }
@@ -229,18 +228,8 @@ impl InlineTableSnapshotContext {
         &self,
         kv: &impl OrderedCatalogKv,
         catalog: CatalogId,
-        include_flushed: bool,
     ) -> CatalogResult<Vec<InlineTablePayloadRow>> {
-        if include_flushed {
-            return crate::list_inline_table_payloads_at(
-                kv,
-                catalog,
-                self.table.table_id,
-                self.schema_id,
-                self.snapshot.order,
-            );
-        }
-        list_unflushed_inline_table_payloads_at(
+        crate::list_inline_table_payloads_at(
             kv,
             catalog,
             self.table.table_id,
@@ -267,7 +256,7 @@ static INLINE_TABLE_SNAPSHOT_CONTEXT_CACHE: OnceLock<
 #[cfg(not(test))]
 fn inline_table_snapshot_context_cache()
 -> &'static BoundedCache<InlineTableSnapshotContextCacheKey, InlineTableSnapshotContext> {
-    static_bounded_cache(&INLINE_TABLE_SNAPSHOT_CONTEXT_CACHE, 256)
+    static_bounded_cache(&INLINE_TABLE_SNAPSHOT_CONTEXT_CACHE, 64)
 }
 
 #[cfg(not(test))]

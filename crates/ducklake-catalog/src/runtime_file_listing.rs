@@ -1,49 +1,28 @@
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(feature = "foundationdb", not(test)))]
 #[cfg(feature = "foundationdb")]
-use std::cmp::Ordering;
-#[cfg(feature = "foundationdb")]
-use std::collections::HashMap;
-#[cfg(not(test))]
-use std::sync::OnceLock;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 #[cfg(feature = "foundationdb")]
 use futures::executor::block_on;
 
-#[cfg(not(test))]
-use crate::bounded_cache::{BoundedCache, static_bounded_cache};
+#[cfg(any(feature = "foundationdb", not(test)))]
 #[cfg(feature = "foundationdb")]
-use crate::data_file_store::without_backfilled_source_duplicates;
-#[cfg(feature = "foundationdb")]
-use crate::file_partitions::{
-    PartitionScanFilter, list_current_data_files_for_partition_scan,
-    list_partition_lookup_values_for_key, partition_value_lookup_ids, partitioned_data_file_ids,
-};
-#[cfg(feature = "foundationdb")]
-use crate::latest_snapshot;
+use crate::file_history::FileHistory;
 #[cfg(test)]
 use crate::list_data_files_with_deletes_at;
 #[cfg(feature = "foundationdb")]
+use crate::load_table_at;
+#[cfg(feature = "foundationdb")]
 use crate::runtime_inline_snapshot::capture::capture_inline_current_rows_at_read_version;
-#[cfg(feature = "runtime-metrics")]
-use crate::runtime_metrics::record_runtime_method_elapsed;
 #[cfg(feature = "foundationdb")]
 use crate::runtime_protocol::RuntimePayload;
-#[cfg(feature = "foundationdb")]
-use crate::typed_scalar::{compare_typed_scalars, normalize_catalog_scalar_type};
 use crate::{
     AttachedDataFile, CatalogCacheNamespace, CatalogId, CatalogOrderId, CatalogResult, DataFileId,
-    DuckLakeSnapshotId, OrderedCatalogKv, PartitionKeyIndex, SchemaId, SnapshotRow, TableId,
-    inline_data::{
-        InlineGroupOrderRequest, inline_table_all_end_orders,
-        list_inline_file_deletions_for_data_files_at,
-    },
+    OrderedCatalogKv, SnapshotRow, TableId,
+    inline_data::list_inline_file_deletions_for_data_files_at,
     keys::snapshot_key,
-    list_all_snapshots, load_table_at,
     runtime_metrics::RuntimeMetricStage,
-    runtime_snapshots::SnapshotReadContext,
     schema_version_state::{resolve_schema_version_reads, schema_version_read_ranges},
 };
 #[cfg(feature = "runtime-metrics")]
@@ -58,79 +37,15 @@ pub(crate) struct ListDataFilesAtPayload {
     pub(crate) table_id: TableId,
 }
 
-#[derive(Clone)]
-pub(crate) struct CurrentPartitionFilesPayload {
-    pub(crate) table_id: TableId,
-    pub(crate) partition_key_index: PartitionKeyIndex,
-    pub(crate) partition_value: String,
-}
-
-#[derive(Clone)]
-pub(crate) struct CurrentPartitionFilesBatchPayload {
-    pub(crate) table_id: TableId,
-    pub(crate) partition_key_index: PartitionKeyIndex,
-    pub(crate) partition_values: Vec<String>,
-}
-
-#[derive(Clone)]
-pub(crate) struct PartitionFilesAtPayload {
-    pub(crate) snapshot_id: u64,
-    pub(crate) table_id: TableId,
-    pub(crate) partition_key_index: PartitionKeyIndex,
-    pub(crate) partition_value: String,
-}
-
-#[derive(Clone)]
-pub(crate) struct PartitionFilesAtBatchPayload {
-    pub(crate) snapshot_id: u64,
-    pub(crate) table_id: TableId,
-    pub(crate) partition_key_index: PartitionKeyIndex,
-    pub(crate) partition_values: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum PartitionPruneComparison {
-    Equal,
-    GreaterThan,
-    GreaterThanOrEqual,
-    LessThan,
-    LessThanOrEqual,
-}
-
-#[derive(Clone)]
-pub(crate) struct CurrentPartitionPruneFilesPayload {
-    pub(crate) table_id: TableId,
-    pub(crate) partition_key_index: PartitionKeyIndex,
-    pub(crate) column_type: String,
-    pub(crate) comparison: PartitionPruneComparison,
-    pub(crate) partition_value: String,
-}
-
-#[derive(Clone)]
-pub(crate) struct PartitionPruneFilesAtPayload {
-    pub(crate) snapshot_id: u64,
-    pub(crate) table_id: TableId,
-    pub(crate) partition_key_index: PartitionKeyIndex,
-    pub(crate) column_type: String,
-    pub(crate) comparison: PartitionPruneComparison,
-    pub(crate) partition_value: String,
-}
-
 #[cfg(test)]
 pub(crate) fn data_files_at_payload(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     payload: ListDataFilesAtPayload,
 ) -> CatalogResult<Vec<u8>> {
-    let mut request = FileListingRequestContext::for_current_catalog(kv, catalog)?;
+    let request = FileListingRequestContext::for_current_catalog(kv, catalog)?;
     let snapshot = request.resolve_snapshot(kv, catalog, payload.snapshot_id)?;
-    let files = suppress_unflushed_inline_materialization_files(
-        kv,
-        catalog,
-        payload.table_id,
-        snapshot.order,
-        list_data_files_with_deletes_at(kv, catalog, payload.table_id, snapshot.order)?,
-    )?;
+    let files = list_data_files_with_deletes_at(kv, catalog, payload.table_id, snapshot.order)?;
     let mut out = String::new();
     push_files_payload(&mut out, kv, catalog, snapshot.order, &files)?;
     Ok(out.into_bytes())
@@ -143,23 +58,20 @@ pub(crate) fn foundationdb_data_files_at_payload(
     payload: ListDataFilesAtPayload,
 ) -> CatalogResult<RuntimePayload> {
     let started = RuntimeMetricStage::start();
-    #[cfg(not(test))]
-    let cache_key = FileListingPayloadCacheKey::data_files_at(
-        kv.catalog_cache_namespace(),
-        catalog,
-        payload.table_id,
-        payload.snapshot_id,
-    );
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled()
-        && let Some(payload) = file_listing_payload_cache().get_ref(&cache_key)
-    {
-        return Ok(payload.into());
-    }
     let read_kv = runtime_read_snapshot_kv(kv)?;
-    let mut request = FileListingRequestContext::for_current_catalog(&read_kv, catalog)?;
+    let request = FileListingRequestContext::for_current_catalog(&read_kv, catalog)?;
     let snapshot = request.resolve_snapshot(&read_kv, catalog, payload.snapshot_id)?;
     record_list_data_files_at_stage("Snapshot", started);
+    let read_kv = read_ahead_of_file_listing(
+        &read_kv,
+        catalog,
+        payload.table_id,
+        snapshot.order,
+        request
+            .latest
+            .as_ref()
+            .is_some_and(|latest| latest.order == snapshot.order),
+    )?;
     let files = foundationdb_attached_data_files_at_order(
         &read_kv,
         catalog,
@@ -170,12 +82,55 @@ pub(crate) fn foundationdb_data_files_at_payload(
     let mut out = String::new();
     push_files_payload(&mut out, &read_kv, catalog, snapshot.order, &files)?;
     record_list_data_files_at_stage("Render", started);
-    let payload = Arc::new(out.into_bytes());
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        file_listing_payload_cache().insert(cache_key, payload.clone());
+    Ok(out.into_bytes().into())
+}
+
+/// Fetches what the listing of a table's files reads, and the inline rows that
+/// a read of the latest snapshot captures.
+#[cfg(feature = "foundationdb")]
+fn read_ahead_of_file_listing(
+    kv: &crate::FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    table_id: TableId,
+    snapshot_order: CatalogOrderId,
+    is_latest: bool,
+) -> CatalogResult<crate::FdbOrderedCatalogKv> {
+    let mut keys = vec![
+        crate::keys::latest_snapshot_row_key(catalog),
+        crate::file_history::reclaimed_history_key(catalog, table_id),
+        crate::file_history::removed_rows_key(catalog, table_id),
+    ];
+    let mut prefixes = vec![
+        crate::object_keys::table_object_prefix(catalog, table_id),
+        crate::keys::current_data_file_prefix(catalog, table_id),
+        crate::change_keys::table_delete_file_change_prefix(catalog, table_id),
+        crate::keys::inline_file_deletion_table_prefix(catalog, table_id),
+    ];
+    let mut ranges = Vec::new();
+    if is_latest {
+        prefixes.push(
+            crate::runtime_inline_snapshot::history::inline_flush_watermark_table_prefix(
+                catalog, table_id,
+            ),
+        );
+        let (inline_keys, inline_ranges) =
+            crate::runtime_inline_snapshot::live_rows::expected_history_ranges(
+                kv,
+                catalog,
+                table_id,
+                snapshot_order,
+            );
+        keys.extend(inline_keys);
+        ranges = inline_ranges;
+    } else {
+        prefixes.push(crate::keys::data_file_begin_prefix(catalog, table_id));
     }
-    Ok(payload.into())
+    ranges.extend(
+        prefixes
+            .iter()
+            .map(|prefix| crate::kv::CatalogReadRange::of_prefix(prefix)),
+    );
+    kv.with_read_ahead(keys, ranges)
 }
 
 #[cfg(feature = "foundationdb")]
@@ -206,15 +161,6 @@ fn foundationdb_attached_data_files_at_order_inner(
     let files =
         foundationdb_attached_visible_data_files_at(kv, catalog, table_id, snapshot_order, files)?;
     record_list_data_files_at_stage("AttachDeletes", started);
-    let started = RuntimeMetricStage::start();
-    let files = suppress_unflushed_inline_materialization_files(
-        kv,
-        catalog,
-        table_id,
-        snapshot_order,
-        files,
-    )?;
-    record_list_data_files_at_stage("InlineSuppression", started);
     Ok(files)
 }
 
@@ -243,455 +189,27 @@ fn record_list_data_files_at_stage(stage: &str, started: RuntimeMetricStage) {
 fn record_list_data_files_at_stage(_stage: &str, _started: RuntimeMetricStage) {}
 
 #[cfg(feature = "foundationdb")]
-pub(crate) fn foundationdb_current_partition_files_payload(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    payload: CurrentPartitionFilesPayload,
-) -> CatalogResult<RuntimePayload> {
-    #[cfg(not(test))]
-    let cache_key = FileListingPayloadCacheKey::current_partition_files(
-        kv.catalog_cache_namespace(),
-        catalog,
-        payload.table_id,
-        payload.partition_key_index,
-        payload.partition_value.clone(),
-    );
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled()
-        && let Some(payload) = file_listing_payload_cache().get_ref(&cache_key)
-    {
-        return Ok(payload.into());
-    }
-    let read_kv = runtime_read_snapshot_kv(kv)?;
-    let snapshot = latest_snapshot(&read_kv, catalog)?
-        .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
-    if let Some(table) = load_table_at(&read_kv, catalog, payload.table_id, snapshot.order)? {
-        capture_inline_current_rows_at_read_version(&read_kv, catalog, &table, snapshot.order)?;
-    }
-    let files = list_current_data_files_for_partition_scan(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        payload.partition_key_index,
-        &payload.partition_value,
-    )?;
-    let files =
-        block_on(read_kv.attach_current_delete_files_async(catalog, files, snapshot.order))?;
-    let rendered = partition_files_payload(
-        &read_kv,
-        catalog,
-        snapshot.order,
-        payload.partition_value,
-        &files,
-    )?;
-    let rendered = Arc::new(rendered);
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        file_listing_payload_cache().insert(cache_key, rendered.clone());
-    }
-    Ok(rendered.into())
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn foundationdb_current_partition_files_batch_payload(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    payload: CurrentPartitionFilesBatchPayload,
-) -> CatalogResult<RuntimePayload> {
-    let read_kv = runtime_read_snapshot_kv(kv)?;
-    let snapshot = latest_snapshot(&read_kv, catalog)?
-        .ok_or_else(|| crate::CatalogError::Decode("catalog snapshot does not exist".to_owned()))?;
-    if let Some(table) = load_table_at(&read_kv, catalog, payload.table_id, snapshot.order)? {
-        capture_inline_current_rows_at_read_version(&read_kv, catalog, &table, snapshot.order)?;
-    }
-    let mut out = String::new();
-    for partition_value in payload.partition_values {
-        let files = list_current_data_files_for_partition_scan(
-            &read_kv,
-            catalog,
-            payload.table_id,
-            payload.partition_key_index,
-            &partition_value,
-        )?;
-        let files =
-            block_on(read_kv.attach_current_delete_files_async(catalog, files, snapshot.order))?;
-        push_partition_files_payload(
-            &mut out,
-            &read_kv,
-            catalog,
-            snapshot.order,
-            &partition_value,
-            &files,
-        )?;
-    }
-    Ok(out.into_bytes().into())
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn foundationdb_current_partition_prune_files_payload(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    payload: CurrentPartitionPruneFilesPayload,
-) -> CatalogResult<RuntimePayload> {
-    let read_kv = runtime_read_snapshot_kv(kv)?;
-    let partition_values = matching_partition_values(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        payload.partition_key_index,
-        &payload.column_type,
-        payload.comparison,
-        &payload.partition_value,
-    )?;
-    if partition_values.is_empty() {
-        return Ok(Vec::new().into());
-    }
-    foundationdb_current_partition_files_batch_payload(
-        &read_kv,
-        catalog,
-        CurrentPartitionFilesBatchPayload {
-            table_id: payload.table_id,
-            partition_key_index: payload.partition_key_index,
-            partition_values,
-        },
-    )
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn foundationdb_partition_files_at_payload(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    payload: PartitionFilesAtPayload,
-) -> CatalogResult<RuntimePayload> {
-    #[cfg(not(test))]
-    let cache_key = FileListingPayloadCacheKey::partition_files_at(
-        kv.catalog_cache_namespace(),
-        catalog,
-        payload.table_id,
-        payload.snapshot_id,
-        payload.partition_key_index,
-        payload.partition_value.clone(),
-    );
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled()
-        && let Some(payload) = file_listing_payload_cache().get_ref(&cache_key)
-    {
-        return Ok(payload.into());
-    }
-    let read_kv = runtime_read_snapshot_kv(kv)?;
-    let mut request = FileListingRequestContext::for_current_catalog(&read_kv, catalog)?;
-    let snapshot = request.resolve_snapshot(&read_kv, catalog, payload.snapshot_id)?;
-    if let Some(table) = load_table_at(&read_kv, catalog, payload.table_id, snapshot.order)? {
-        capture_inline_current_rows_at_read_version(&read_kv, catalog, &table, snapshot.order)?;
-    }
-    let filter = PartitionScanFilter::load(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        payload.partition_key_index,
-        &payload.partition_value,
-    )?;
-    let files = match foundationdb_cached_attached_visible_data_files_at(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        snapshot.order,
-    ) {
-        Some(files) => files
-            .iter()
-            .filter(|attached| filter.includes(attached.data_file.data_file_id))
-            .cloned()
-            .collect::<Vec<_>>(),
-        None => {
-            let files = foundationdb_visible_data_files_at(
-                &read_kv,
-                catalog,
-                payload.table_id,
-                snapshot.order,
-            )?
-            .iter()
-            .filter(|data_file| filter.includes(data_file.data_file_id))
-            .cloned()
-            .collect();
-            block_on(read_kv.attach_delete_files_at_async(catalog, files, snapshot.order))?
-        }
-    };
-    let rendered = partition_files_payload(
-        &read_kv,
-        catalog,
-        snapshot.order,
-        payload.partition_value,
-        &files,
-    )?;
-    let rendered = Arc::new(rendered);
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        file_listing_payload_cache().insert(cache_key, rendered.clone());
-    }
-    Ok(rendered.into())
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn foundationdb_partition_files_at_batch_payload(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    payload: PartitionFilesAtBatchPayload,
-) -> CatalogResult<RuntimePayload> {
-    let read_kv = runtime_read_snapshot_kv(kv)?;
-    let mut request = FileListingRequestContext::for_current_catalog(&read_kv, catalog)?;
-    let snapshot = request.resolve_snapshot(&read_kv, catalog, payload.snapshot_id)?;
-    if let Some(table) = load_table_at(&read_kv, catalog, payload.table_id, snapshot.order)? {
-        capture_inline_current_rows_at_read_version(&read_kv, catalog, &table, snapshot.order)?;
-    }
-    let attached_files = match foundationdb_cached_attached_visible_data_files_at(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        snapshot.order,
-    ) {
-        Some(files) => files,
-        None => {
-            let files = foundationdb_visible_data_files_at(
-                &read_kv,
-                catalog,
-                payload.table_id,
-                snapshot.order,
-            )?;
-            foundationdb_attached_visible_data_files_at(
-                &read_kv,
-                catalog,
-                payload.table_id,
-                snapshot.order,
-                files,
-            )?
-        }
-    };
-    let partitioned = partitioned_data_file_ids(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        payload.partition_key_index,
-    )?;
-    let file_index = PartitionBatchFileIndex::new(&attached_files, &partitioned);
-    let mut out = String::new();
-    for partition_value in payload.partition_values {
-        let matched = partition_value_lookup_ids(
-            &read_kv,
-            catalog,
-            payload.table_id,
-            payload.partition_key_index,
-            &partition_value,
-        )?;
-        let files = file_index
-            .positions_for(&matched)
-            .into_iter()
-            .map(|index| attached_files[index].clone())
-            .collect::<Vec<_>>();
-        push_partition_files_payload(
-            &mut out,
-            &read_kv,
-            catalog,
-            snapshot.order,
-            &partition_value,
-            &files,
-        )?;
-    }
-    Ok(out.into_bytes().into())
-}
-
-#[cfg(feature = "foundationdb")]
-struct PartitionBatchFileIndex {
-    positions_by_id: HashMap<DataFileId, usize>,
-    unpartitioned_positions: Vec<usize>,
-}
-
-#[cfg(feature = "foundationdb")]
-impl PartitionBatchFileIndex {
-    fn new(
-        files: &[AttachedDataFile],
-        partitioned: &std::collections::HashSet<DataFileId>,
-    ) -> Self {
-        Self {
-            positions_by_id: files
-                .iter()
-                .enumerate()
-                .map(|(index, attached)| (attached.data_file.data_file_id, index))
-                .collect(),
-            unpartitioned_positions: files
-                .iter()
-                .enumerate()
-                .filter_map(|(index, attached)| {
-                    (!partitioned.contains(&attached.data_file.data_file_id)).then_some(index)
-                })
-                .collect(),
-        }
-    }
-
-    fn positions_for(&self, matched: &std::collections::HashSet<DataFileId>) -> Vec<usize> {
-        let mut positions = self.unpartitioned_positions.clone();
-        positions.extend(
-            matched
-                .iter()
-                .filter_map(|data_file_id| self.positions_by_id.get(data_file_id).copied()),
-        );
-        positions.sort_unstable();
-        positions.dedup();
-        positions
-    }
-}
-
-#[cfg(feature = "foundationdb")]
-pub(crate) fn foundationdb_partition_prune_files_at_payload(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    payload: PartitionPruneFilesAtPayload,
-) -> CatalogResult<RuntimePayload> {
-    let read_kv = runtime_read_snapshot_kv(kv)?;
-    let partition_values = matching_partition_values(
-        &read_kv,
-        catalog,
-        payload.table_id,
-        payload.partition_key_index,
-        &payload.column_type,
-        payload.comparison,
-        &payload.partition_value,
-    )?;
-    if partition_values.is_empty() {
-        return Ok(Vec::new().into());
-    }
-    foundationdb_partition_files_at_batch_payload(
-        &read_kv,
-        catalog,
-        PartitionFilesAtBatchPayload {
-            snapshot_id: payload.snapshot_id,
-            table_id: payload.table_id,
-            partition_key_index: payload.partition_key_index,
-            partition_values,
-        },
-    )
-}
-
-#[cfg(feature = "foundationdb")]
-fn matching_partition_values(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    partition_key_index: PartitionKeyIndex,
-    column_type: &str,
-    comparison: PartitionPruneComparison,
-    partition_value: &str,
-) -> CatalogResult<Vec<String>> {
-    let mut values = BTreeSet::new();
-    for row in list_partition_lookup_values_for_key(kv, catalog, table_id, partition_key_index)? {
-        if partition_value_matches(
-            &row.partition_value,
-            column_type,
-            comparison,
-            partition_value,
-        ) {
-            values.insert(row.partition_value);
-        }
-    }
-    Ok(values.into_iter().collect())
-}
-
-#[cfg(feature = "foundationdb")]
-fn partition_value_matches(
-    candidate: &str,
-    column_type: &str,
-    comparison: PartitionPruneComparison,
-    boundary: &str,
-) -> bool {
-    if candidate == "__HIVE_DEFAULT_PARTITION__" {
-        return false;
-    }
-    match compare_typed_scalars(
-        normalize_catalog_scalar_type(column_type),
-        candidate,
-        boundary,
-    ) {
-        Some(ordering) => compare_partition_order(ordering, comparison),
-        None => true,
-    }
-}
-
-#[cfg(feature = "foundationdb")]
-fn compare_partition_order(ordering: Ordering, comparison: PartitionPruneComparison) -> bool {
-    match comparison {
-        PartitionPruneComparison::Equal => ordering == Ordering::Equal,
-        PartitionPruneComparison::GreaterThan => ordering == Ordering::Greater,
-        PartitionPruneComparison::GreaterThanOrEqual => ordering != Ordering::Less,
-        PartitionPruneComparison::LessThan => ordering == Ordering::Less,
-        PartitionPruneComparison::LessThanOrEqual => ordering != Ordering::Greater,
-    }
-}
-
-fn partition_files_payload(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
-    partition_value: String,
-    files: &[AttachedDataFile],
-) -> CatalogResult<Vec<u8>> {
-    let mut out = String::new();
-    push_partition_files_payload(
-        &mut out,
-        kv,
-        catalog,
-        snapshot_order,
-        &partition_value,
-        files,
-    )?;
-    Ok(out.into_bytes())
-}
-
-fn push_partition_files_payload(
-    out: &mut String,
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
-    partition_value: &str,
-    files: &[AttachedDataFile],
-) -> CatalogResult<()> {
-    out.push_str(&format!("partition_value={partition_value}\n"));
-    push_files_payload(out, kv, catalog, snapshot_order, files)?;
-    Ok(())
-}
-
-#[cfg(feature = "foundationdb")]
 fn foundationdb_visible_data_files_at(
     kv: &crate::FdbOrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Arc<Vec<crate::DataFileRow>>> {
-    #[cfg(not(test))]
-    let cache_key = VisibleDataFilesAtCacheKey {
-        namespace: kv.catalog_cache_namespace(),
-        catalog,
-        table_id,
-        snapshot_order,
+    let history = FileHistory::load(kv, catalog, snapshot_order)?;
+    // Without later commits, the current files are the visible ones.
+    let is_latest = kv.read_ahead.is_some()
+        && crate::store::latest_snapshot_uncached(kv, catalog)
+            .row?
+            .is_some_and(|latest| latest.order == snapshot_order);
+    let mut rows = if is_latest {
+        block_on(kv.list_current_data_files_async(catalog, table_id))?
+    } else {
+        block_on(kv.list_data_files_begun_by_async(catalog, table_id, snapshot_order))?
     };
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled()
-        && let Some(rows) = visible_data_files_at_cache().get(cache_key)
-    {
-        return Ok(rows);
-    }
+    history.reject_reclaimed(kv, catalog, table_id, &rows)?;
+    rows.retain(|row| history.is_visible_at(row, snapshot_order));
 
-    let rows = without_backfilled_source_duplicates(
-        kv,
-        catalog,
-        block_on(kv.list_data_files_at_async(catalog, table_id, snapshot_order))?,
-    )?;
-
-    let rows = Arc::new(rows);
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        visible_data_files_at_cache().insert(cache_key, rows.clone());
-    }
-
-    Ok(rows)
+    Ok(Arc::new(rows))
 }
 
 #[cfg(feature = "foundationdb")]
@@ -702,513 +220,44 @@ fn foundationdb_attached_visible_data_files_at(
     snapshot_order: CatalogOrderId,
     data_files: Arc<Vec<crate::DataFileRow>>,
 ) -> CatalogResult<Arc<Vec<AttachedDataFile>>> {
-    #[cfg(test)]
-    let _ = table_id;
-    #[cfg(not(test))]
-    let cache_key = VisibleDataFilesAtCacheKey {
-        namespace: kv.catalog_cache_namespace(),
-        catalog,
-        table_id,
-        snapshot_order,
-    };
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled()
-        && let Some(files) = attached_visible_data_files_at_cache().get(cache_key)
-    {
-        return Ok(files);
-    }
-
     let attached = block_on(kv.attach_delete_files_at_async(
         catalog,
         Arc::unwrap_or_clone(data_files),
         snapshot_order,
     ))?;
+    crate::file_history::reject_removed_rows(kv, catalog, table_id, snapshot_order)?;
 
-    let attached = Arc::new(attached);
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        attached_visible_data_files_at_cache().insert(cache_key, attached.clone());
-    }
-
-    Ok(attached)
-}
-
-#[cfg(all(feature = "foundationdb", not(test)))]
-fn foundationdb_cached_attached_visible_data_files_at(
-    kv: &crate::FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-) -> Option<Arc<Vec<AttachedDataFile>>> {
-    if !crate::store::runtime_read_context_enabled() {
-        return None;
-    }
-    attached_visible_data_files_at_cache().get(VisibleDataFilesAtCacheKey {
-        namespace: kv.catalog_cache_namespace(),
-        catalog,
-        table_id,
-        snapshot_order,
-    })
-}
-
-#[cfg(all(feature = "foundationdb", test))]
-fn foundationdb_cached_attached_visible_data_files_at(
-    _kv: &crate::FdbOrderedCatalogKv,
-    _catalog: CatalogId,
-    _table_id: TableId,
-    _snapshot_order: CatalogOrderId,
-) -> Option<Arc<Vec<AttachedDataFile>>> {
-    None
+    Ok(Arc::new(attached))
 }
 
 struct FileListingRequestContext {
     latest: Option<SnapshotRow>,
-    snapshots: Option<SnapshotReadContext>,
 }
 
 impl FileListingRequestContext {
     fn for_current_catalog(kv: &impl OrderedCatalogKv, catalog: CatalogId) -> CatalogResult<Self> {
         Ok(Self {
             latest: crate::latest_snapshot(kv, catalog)?,
-            snapshots: None,
         })
     }
 
+    /// An open transaction may still read a snapshot that expired.
     fn resolve_snapshot(
-        &mut self,
+        &self,
         kv: &impl OrderedCatalogKv,
         catalog: CatalogId,
         snapshot_id: u64,
     ) -> CatalogResult<SnapshotRow> {
-        let snapshot_id = DuckLakeSnapshotId(snapshot_id);
-        let latest = self.latest.clone();
-        if let Some(snapshot) = latest
-            .as_ref()
-            .filter(|snapshot| snapshot_id.0 >= snapshot.sequence.0)
+        if let Some(latest) = &self.latest
+            && snapshot_id >= latest.sequence.0
         {
-            return Ok(snapshot.clone());
+            return Ok(latest.clone());
         }
-        let snapshot_context = self.snapshot_context(kv, catalog)?;
-        if let Some(snapshot) = snapshot_context.public_snapshot(snapshot_id).or_else(|| {
-            latest_or_next_public_snapshot(latest.as_ref(), snapshot_context, snapshot_id)
-        }) {
-            return Ok(snapshot);
-        }
-        if let Some(snapshot) = snapshot_context.ducklake_snapshot(snapshot_id) {
-            return Ok(snapshot);
-        }
-        if let Some(snapshot) = self.latest_or_next_raw_snapshot(snapshot_id) {
-            return Ok(snapshot);
-        }
-        if let Some(snapshot) = list_all_snapshots(kv, catalog)?
-            .into_iter()
-            .filter(|snapshot| snapshot.sequence.0 == snapshot_id.0)
-            .max_by_key(|snapshot| snapshot.order)
-        {
-            return Ok(snapshot);
-        }
-        self.latest_committed_snapshot().ok_or_else(|| {
-            crate::CatalogError::Decode(format!("snapshot {} does not exist", snapshot_id.0))
-        })
+        crate::snapshot_by_raw_sequence(kv, catalog, crate::RawSnapshotSequence(snapshot_id))?
+            .ok_or_else(|| {
+                crate::CatalogError::Decode(format!("snapshot {snapshot_id} does not exist"))
+            })
     }
-
-    fn latest_or_next_raw_snapshot(&self, snapshot_id: DuckLakeSnapshotId) -> Option<SnapshotRow> {
-        let latest = self.latest.clone()?;
-        let latest_sequence = DuckLakeSnapshotId(latest.sequence.0);
-        (snapshot_id >= latest_sequence).then_some(latest)
-    }
-
-    fn latest_committed_snapshot(&self) -> Option<SnapshotRow> {
-        self.latest.clone()
-    }
-
-    fn snapshot_context(
-        &mut self,
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-    ) -> CatalogResult<&SnapshotReadContext> {
-        if self.snapshots.is_none() {
-            self.snapshots = Some(SnapshotReadContext::for_current_catalog(kv, catalog)?);
-        }
-        self.snapshots.as_ref().ok_or_else(|| {
-            crate::CatalogError::Decode("file-listing snapshot context was not initialized".into())
-        })
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct FileListingPayloadCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    table_id: TableId,
-    kind: FileListingPayloadKind,
-}
-
-#[cfg(not(test))]
-impl FileListingPayloadCacheKey {
-    fn data_files_at(
-        namespace: CatalogCacheNamespace,
-        catalog: CatalogId,
-        table_id: TableId,
-        requested_snapshot_id: u64,
-    ) -> Self {
-        Self {
-            namespace,
-            catalog,
-            table_id,
-            kind: FileListingPayloadKind::DataFilesAt {
-                requested_snapshot_id,
-            },
-        }
-    }
-
-    fn current_partition_files(
-        namespace: CatalogCacheNamespace,
-        catalog: CatalogId,
-        table_id: TableId,
-        partition_key_index: PartitionKeyIndex,
-        partition_value: String,
-    ) -> Self {
-        Self {
-            namespace,
-            catalog,
-            table_id,
-            kind: FileListingPayloadKind::CurrentPartitionFiles {
-                partition_key_index,
-                partition_value,
-            },
-        }
-    }
-
-    fn partition_files_at(
-        namespace: CatalogCacheNamespace,
-        catalog: CatalogId,
-        table_id: TableId,
-        requested_snapshot_id: u64,
-        partition_key_index: PartitionKeyIndex,
-        partition_value: String,
-    ) -> Self {
-        Self {
-            namespace,
-            catalog,
-            table_id,
-            kind: FileListingPayloadKind::PartitionFilesAt {
-                requested_snapshot_id,
-                partition_key_index,
-                partition_value,
-            },
-        }
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FileListingPayloadKind {
-    DataFilesAt {
-        requested_snapshot_id: u64,
-    },
-    CurrentPartitionFiles {
-        partition_key_index: PartitionKeyIndex,
-        partition_value: String,
-    },
-    PartitionFilesAt {
-        requested_snapshot_id: u64,
-        partition_key_index: PartitionKeyIndex,
-        partition_value: String,
-    },
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct VisibleDataFilesAtCacheKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-}
-
-#[cfg(not(test))]
-static FILE_LISTING_PAYLOAD_CACHE: OnceLock<
-    BoundedCache<FileListingPayloadCacheKey, Arc<Vec<u8>>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-static VISIBLE_DATA_FILES_AT_CACHE: OnceLock<
-    BoundedCache<VisibleDataFilesAtCacheKey, Arc<Vec<crate::DataFileRow>>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-static ATTACHED_VISIBLE_DATA_FILES_AT_CACHE: OnceLock<
-    BoundedCache<VisibleDataFilesAtCacheKey, Arc<Vec<AttachedDataFile>>>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-fn file_listing_payload_cache() -> &'static BoundedCache<FileListingPayloadCacheKey, Arc<Vec<u8>>> {
-    static_bounded_cache(&FILE_LISTING_PAYLOAD_CACHE, 1024)
-}
-
-#[cfg(not(test))]
-fn visible_data_files_at_cache()
--> &'static BoundedCache<VisibleDataFilesAtCacheKey, Arc<Vec<crate::DataFileRow>>> {
-    static_bounded_cache(&VISIBLE_DATA_FILES_AT_CACHE, 512)
-}
-
-#[cfg(not(test))]
-fn attached_visible_data_files_at_cache()
--> &'static BoundedCache<VisibleDataFilesAtCacheKey, Arc<Vec<AttachedDataFile>>> {
-    static_bounded_cache(&ATTACHED_VISIBLE_DATA_FILES_AT_CACHE, 512)
-}
-
-#[cfg(not(test))]
-pub(crate) fn invalidate_file_listing_read_context(catalog: CatalogId) {
-    if let Some(cache) = FILE_LISTING_PAYLOAD_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog);
-    }
-    if let Some(cache) = VISIBLE_DATA_FILES_AT_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog || key.namespace.has_read_context());
-    }
-    if let Some(cache) = ATTACHED_VISIBLE_DATA_FILES_AT_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog || key.namespace.has_read_context());
-    }
-}
-
-#[cfg(not(test))]
-pub(crate) fn end_file_listing_read_context(
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    read_context_id: u64,
-) {
-    let namespace = namespace
-        .without_read_context()
-        .with_read_context(Some(read_context_id));
-    if let Some(cache) = FILE_LISTING_PAYLOAD_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog || key.namespace != namespace);
-    }
-    if let Some(cache) = VISIBLE_DATA_FILES_AT_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog || key.namespace != namespace);
-    }
-    if let Some(cache) = ATTACHED_VISIBLE_DATA_FILES_AT_CACHE.get() {
-        cache.retain(|key, _| key.catalog != catalog || key.namespace != namespace);
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn invalidate_file_listing_read_context(_catalog: CatalogId) {}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn end_file_listing_read_context(
-    _namespace: CatalogCacheNamespace,
-    _catalog: CatalogId,
-    _read_context_id: u64,
-) {
-}
-
-fn latest_or_next_public_snapshot(
-    latest: Option<&SnapshotRow>,
-    snapshots: &SnapshotReadContext,
-    snapshot_id: DuckLakeSnapshotId,
-) -> Option<SnapshotRow> {
-    let latest = latest.cloned()?;
-    let latest_public_snapshot_id = snapshots.latest_public_snapshot_id()?;
-    (snapshot_id > latest_public_snapshot_id).then_some(latest)
-}
-
-fn suppress_unflushed_inline_materialization_files(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-    files: impl Into<Arc<Vec<AttachedDataFile>>>,
-) -> CatalogResult<Arc<Vec<AttachedDataFile>>> {
-    let files = files.into();
-    let started = RuntimeMetricStage::start();
-    if files.is_empty() {
-        record_runtime_method_stage(
-            "method.runtime_file_listing.suppress_unflushed_inline_materialization_files",
-            started,
-        );
-        return Ok(files);
-    }
-    if !files.iter().any(|attached| {
-        matches!(
-            file_listing_role(&attached.data_file),
-            FileListingRole::InlineMaterializationFile { .. }
-        )
-    }) {
-        record_runtime_method_stage(
-            "method.runtime_file_listing.suppress_unflushed_inline_materialization_files",
-            started,
-        );
-        return Ok(files);
-    }
-    let context =
-        InlineSuppressionContext::for_table_snapshot(kv, catalog, table_id, snapshot_order)?;
-    if context.is_empty() {
-        record_runtime_method_stage(
-            "method.runtime_file_listing.suppress_unflushed_inline_materialization_files",
-            started,
-        );
-        return Ok(files);
-    }
-    let files = if files.iter().any(|attached| {
-        should_suppress_unflushed_inline_materialization_file(&attached.data_file, &context)
-    }) {
-        Arc::new(
-            files
-                .iter()
-                .filter(|attached| {
-                    !should_suppress_unflushed_inline_materialization_file(
-                        &attached.data_file,
-                        &context,
-                    )
-                })
-                .cloned()
-                .collect(),
-        )
-    } else {
-        files
-    };
-    record_runtime_method_stage(
-        "method.runtime_file_listing.suppress_unflushed_inline_materialization_files",
-        started,
-    );
-    Ok(files)
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FileListingRole {
-    OrdinaryFile,
-    InlineMaterializationFile { begin_order: CatalogOrderId },
-    BackfilledCompactionReplacement,
-}
-
-fn should_suppress_unflushed_inline_materialization_file(
-    file: &crate::DataFileRow,
-    context: &InlineSuppressionContext,
-) -> bool {
-    match file_listing_role(file) {
-        FileListingRole::InlineMaterializationFile { begin_order } => {
-            context.suppresses(begin_order)
-        }
-        FileListingRole::OrdinaryFile | FileListingRole::BackfilledCompactionReplacement => false,
-    }
-}
-
-pub(crate) fn file_listing_role(file: &crate::DataFileRow) -> FileListingRole {
-    let Some(max_partial_order) = file.max_partial_order else {
-        return FileListingRole::OrdinaryFile;
-    };
-    if file.row_id_start_known {
-        return FileListingRole::OrdinaryFile;
-    }
-    if max_partial_order != file.validity.begin_order {
-        return FileListingRole::BackfilledCompactionReplacement;
-    }
-    FileListingRole::InlineMaterializationFile {
-        begin_order: file.validity.begin_order,
-    }
-}
-
-#[derive(Clone)]
-struct InlineSuppressionContext {
-    unmaterialized_inline_begin_orders: Arc<Vec<CatalogOrderId>>,
-}
-
-impl InlineSuppressionContext {
-    fn for_table_snapshot(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        table_id: TableId,
-        snapshot_order: CatalogOrderId,
-    ) -> CatalogResult<Self> {
-        #[cfg(not(test))]
-        {
-            let key = InlineSuppressionContextKey {
-                namespace: kv.catalog_cache_namespace(),
-                catalog,
-                table_id,
-                snapshot_order,
-            };
-            let cache = inline_suppression_context_cache();
-            if let Some(context) = cache.get(key) {
-                return Ok(context);
-            }
-            let context = Self::load(kv, catalog, table_id, snapshot_order)?;
-            cache.insert(key, context.clone());
-            Ok(context)
-        }
-        #[cfg(test)]
-        {
-            Self::load(kv, catalog, table_id, snapshot_order)
-        }
-    }
-
-    fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        table_id: TableId,
-        snapshot_order: CatalogOrderId,
-    ) -> CatalogResult<Self> {
-        let Some(table) = load_table_at(kv, catalog, table_id, snapshot_order)? else {
-            return Ok(Self {
-                unmaterialized_inline_begin_orders: Arc::default(),
-            });
-        };
-        let mut unmaterialized_inline_begin_orders = Vec::new();
-        for inlined_table in &table.inlined_data_tables {
-            let schema_id = SchemaId(inlined_table.schema_version);
-            let ended_begin_orders =
-                inline_table_all_end_orders(kv, catalog, table_id, schema_id, snapshot_order)?;
-            unmaterialized_inline_begin_orders.extend(
-                InlineGroupOrderRequest {
-                    catalog,
-                    table: table_id,
-                    schema: schema_id,
-                    snapshot: snapshot_order,
-                    end_orders: &ended_begin_orders,
-                }
-                .fetch(kv)?,
-            );
-        }
-        unmaterialized_inline_begin_orders.sort_unstable();
-        unmaterialized_inline_begin_orders.dedup();
-        Ok(Self {
-            unmaterialized_inline_begin_orders: Arc::new(unmaterialized_inline_begin_orders),
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.unmaterialized_inline_begin_orders.is_empty()
-    }
-
-    fn suppresses(&self, begin_order: CatalogOrderId) -> bool {
-        self.unmaterialized_inline_begin_orders
-            .binary_search(&begin_order)
-            .is_ok()
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct InlineSuppressionContextKey {
-    namespace: CatalogCacheNamespace,
-    catalog: CatalogId,
-    table_id: TableId,
-    snapshot_order: CatalogOrderId,
-}
-
-#[cfg(not(test))]
-static INLINE_SUPPRESSION_CONTEXT_CACHE: OnceLock<
-    BoundedCache<InlineSuppressionContextKey, InlineSuppressionContext>,
-> = OnceLock::new();
-
-#[cfg(not(test))]
-fn inline_suppression_context_cache()
--> &'static BoundedCache<InlineSuppressionContextKey, InlineSuppressionContext> {
-    static_bounded_cache(&INLINE_SUPPRESSION_CONTEXT_CACHE, 512)
 }
 
 fn push_files_payload(
@@ -1320,7 +369,7 @@ fn push_files_payload(
             Default::default()
         };
         out.push_str(&format!(
-            "file\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "file\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             file.data_file_id.0,
             file.table_id.0,
             file.path,
@@ -1344,7 +393,17 @@ fn push_files_payload(
             attached
                 .delete_file
                 .as_ref()
-                .map_or("", |delete_file| delete_file.encryption_key.as_str())
+                .map_or("", |delete_file| delete_file.encryption_key.as_str()),
+            file.partition_id
+                .map_or(String::new(), |id| id.to_string()),
+            attached
+                .delete_file
+                .as_ref()
+                .map_or(String::new(), |delete_file| delete_file.footer_size.to_string()),
+            attached
+                .delete_file
+                .as_ref()
+                .map_or("", |delete_file| delete_file.format.as_str()),
         ));
     }
     record_list_data_files_at_render_stage("FormatRows", started);
@@ -1400,15 +459,6 @@ fn file_payload_public_snapshot_orders(
 }
 
 #[cfg(feature = "runtime-metrics")]
-fn record_runtime_method_stage(operation: &str, started: RuntimeMetricStage) {
-    record_runtime_method_elapsed(operation, started.elapsed_micros());
-}
-
-#[cfg(not(feature = "runtime-metrics"))]
-#[inline]
-fn record_runtime_method_stage(_operation: &str, _started: RuntimeMetricStage) {}
-
-#[cfg(feature = "runtime-metrics")]
 fn record_list_data_files_at_render_stage(stage: &str, started: RuntimeMetricStage) {
     record_runtime_request_elapsed(
         RuntimeCatalogBackend::FoundationDb,
@@ -1421,6 +471,57 @@ fn record_list_data_files_at_render_stage(stage: &str, started: RuntimeMetricSta
 #[cfg(not(feature = "runtime-metrics"))]
 #[inline]
 fn record_list_data_files_at_render_stage(_stage: &str, _started: RuntimeMetricStage) {}
+
+/// The snapshot id and schema version of commits, which never change.
+type SnapshotIdentities = BTreeMap<CatalogOrderId, (u64, u64)>;
+
+type SnapshotKey = (CatalogCacheNamespace, CatalogId, CatalogOrderId);
+
+struct SnapshotIdentityCache(std::sync::Mutex<crate::lru_cache::LruCache<SnapshotKey, (u64, u64)>>);
+
+static SNAPSHOT_IDENTITIES: std::sync::LazyLock<SnapshotIdentityCache> =
+    std::sync::LazyLock::new(|| {
+        SnapshotIdentityCache(std::sync::Mutex::new(crate::lru_cache::LruCache::new(
+            MAX_CACHED_SNAPSHOT_IDENTITIES,
+        )))
+    });
+const MAX_CACHED_SNAPSHOT_IDENTITIES: usize = 64 * 1024;
+
+impl SnapshotIdentityCache {
+    fn find(
+        &self,
+        namespace: CatalogCacheNamespace,
+        catalog: CatalogId,
+        orders: &BTreeSet<CatalogOrderId>,
+    ) -> SnapshotIdentities {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        orders
+            .iter()
+            .filter_map(|order| Some((*order, cache.get(&(namespace, catalog, *order))?)))
+            .collect()
+    }
+
+    /// Only versionstamps are unique for all time.
+    fn remember(
+        &self,
+        namespace: CatalogCacheNamespace,
+        catalog: CatalogId,
+        identities: &SnapshotIdentities,
+    ) {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (order, ids) in identities {
+            if order.kind() == crate::CatalogOrderKind::FdbVersionstamp {
+                cache.insert((namespace, catalog, *order), *ids);
+            }
+        }
+    }
+}
 
 struct FilePayloadRenderContext {
     public_snapshot_by_order: BTreeMap<CatalogOrderId, u64>,
@@ -1435,16 +536,34 @@ impl FilePayloadRenderContext {
     ) -> CatalogResult<Self> {
         let stage =
             crate::runtime_trace::RuntimeSpan::enter("method.file_payload.ReadDependencies");
-        let keys = public_snapshot_orders
+        let namespace = kv.catalog_cache_namespace().without_read_context();
+        let mut known = SNAPSHOT_IDENTITIES.find(namespace, catalog, public_snapshot_orders);
+        let missing = public_snapshot_orders
             .iter()
-            .map(|order| snapshot_key(catalog, *order))
-            .collect::<Vec<_>>();
-        let ranges = schema_version_read_ranges(catalog, public_snapshot_orders);
-        let reads = kv.read_set(&keys, &ranges)?;
-        let public_snapshot_by_order =
-            resolve_public_snapshot_values(catalog, public_snapshot_orders, reads.values)?;
-        let schema_version_by_order =
-            resolve_schema_version_reads(catalog, public_snapshot_orders, reads.ranges)?;
+            .filter(|order| !known.contains_key(order))
+            .copied()
+            .collect::<BTreeSet<_>>();
+        if !missing.is_empty() {
+            let keys = missing
+                .iter()
+                .map(|order| snapshot_key(catalog, *order))
+                .collect::<Vec<_>>();
+            let ranges = schema_version_read_ranges(catalog, &missing);
+            let reads = kv.read_set(&keys, &ranges)?;
+            let snapshot_ids = resolve_public_snapshot_values(catalog, &missing, reads.values)?;
+            let schema_versions = resolve_schema_version_reads(catalog, &missing, reads.ranges)?;
+            let fetched = missing
+                .iter()
+                .map(|order| (*order, (snapshot_ids[order], schema_versions[order])))
+                .collect::<BTreeMap<_, _>>();
+            SNAPSHOT_IDENTITIES.remember(namespace, catalog, &fetched);
+            known.extend(fetched);
+        }
+        let public_snapshot_by_order = known.iter().map(|(order, ids)| (*order, ids.0)).collect();
+        let schema_version_by_order = known
+            .into_iter()
+            .map(|(order, ids)| (order, ids.1))
+            .collect();
         stage.finish(true);
         Ok(Self {
             public_snapshot_by_order,

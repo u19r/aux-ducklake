@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{CatalogError, CatalogResult};
 
 const INLINE_FIELD_CAPACITY: usize = 16;
@@ -115,6 +117,80 @@ impl<'a> TabularFields<'a> {
             None => &self.inline[..self.len],
         }
     }
+}
+
+/// Starts an escape in a text field. The C++ side of the format is
+/// `aux_catalog_tabular_payload.hpp`.
+const ESCAPE: char = '\x1a';
+
+/// Text for a field where an empty field means that there is no value.
+pub(crate) fn encode_text(value: &str) -> Cow<'_, str> {
+    if value.is_empty() {
+        return Cow::Borrowed("\x1ae");
+    }
+    if !value.contains(['\t', '\n', '\r', '\x1f', ESCAPE]) {
+        return Cow::Borrowed(value);
+    }
+    let mut encoded = String::with_capacity(value.len() + 2);
+    for character in value.chars() {
+        let escaped = match character {
+            '\t' => 't',
+            '\n' => 'n',
+            '\r' => 'r',
+            '\x1f' => 'u',
+            ESCAPE => ESCAPE,
+            _ => {
+                encoded.push(character);
+                continue;
+            }
+        };
+        encoded.push(ESCAPE);
+        encoded.push(escaped);
+    }
+    Cow::Owned(encoded)
+}
+
+pub(crate) fn encode_optional_text(value: Option<&str>) -> Cow<'_, str> {
+    value.map_or(Cow::Borrowed(""), encode_text)
+}
+
+pub(crate) fn decode_text(field: &str) -> Cow<'_, str> {
+    if !field.contains(ESCAPE) {
+        return Cow::Borrowed(field);
+    }
+    let mut decoded = String::with_capacity(field.len());
+    let mut characters = field.chars();
+    while let Some(character) = characters.next() {
+        if character != ESCAPE {
+            decoded.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('t') => decoded.push('\t'),
+            Some('n') => decoded.push('\n'),
+            Some('r') => decoded.push('\r'),
+            Some('u') => decoded.push('\x1f'),
+            Some('e') => {}
+            Some(other) => decoded.push(other),
+            None => decoded.push(ESCAPE),
+        }
+    }
+    Cow::Owned(decoded)
+}
+
+pub(crate) fn decode_optional_text(field: &str) -> Option<String> {
+    (!field.is_empty()).then(|| decode_text(field).into_owned())
+}
+
+pub(crate) fn optional_u64_field(
+    operation: &'static str,
+    value: &str,
+    field: &str,
+) -> CatalogResult<Option<u64>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parse_u64_field(operation, value, field)?))
 }
 
 pub(crate) fn parse_u64_field(

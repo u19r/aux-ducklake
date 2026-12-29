@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeSet, fmt::Display};
 
 use crate::{
-    CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, DataFileChangeKind, DataFileId,
-    DataFileRow, DeleteFileRow, DeleteScanFile, DuckLakeSnapshotId, OrderedCatalogKv,
-    RangeDirection, TableId,
-    keys::{data_file_begin_prefix, data_file_begin_scan_end, data_file_key},
-    list_data_file_changes, list_snapshots, list_table_deletion_scan_files,
+    CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult, DataFileChangeKind, DataFileRow,
+    DeleteFileRow, DeleteScanFile, DuckLakeSnapshotId, OrderedCatalogKv, RangeDirection, TableId,
+    delete_change_feed::delete_files_of_inserting_commits,
+    file_history::FileHistory,
+    keys::{data_file_begin_prefix, data_file_begin_scan_end},
+    list_data_file_changes, list_table_deletion_scan_files,
     runtime_snapshot_range::{ChangeFeedEndSnapshot, ChangeFeedStartSnapshot},
-    runtime_snapshots::{public_snapshot_order_span, public_snapshot_sequences_by_order_shared},
-    snapshot_operations::{SnapshotOperationKind, snapshot_operation_table_ids_at},
+    runtime_snapshots::snapshot_by_public_sequence,
+    snapshot_ids::{SnapshotIds, required_snapshot_id, snapshot_ids_at},
+    snapshot_operations::rewrite_orders_between,
 };
 
 #[derive(Clone, Copy)]
@@ -24,70 +26,48 @@ pub(crate) fn data_file_changes_payload(
     payload: ChangeFeedPayload,
 ) -> CatalogResult<Vec<u8>> {
     let (start_order, end_order) = snapshot_orders(kv, catalog, payload)?;
-    let snapshot_sequences = snapshot_ids_by_order(kv, catalog)?;
-    let start_snapshot_id = payload.start_snapshot.public_id().0;
-    let end_snapshot_id = payload.end_snapshot.public_id().0;
-    let mut rows = Vec::new();
-    for file in insertion_files(kv, catalog, payload.table_id, start_order, end_order)? {
-        let sequence = snapshot_sequences
-            .get(&file.validity.begin_order)
-            .copied()
-            .ok_or_else(|| missing_snapshot_order(file.validity.begin_order))?;
-        let max_partial_sequence = file
-            .max_partial_order
-            .map(|order| {
-                snapshot_sequences
-                    .get(&order)
-                    .copied()
-                    .ok_or_else(|| missing_snapshot_order(order))
-            })
-            .transpose()?;
-        let snapshot_filter_min = (sequence < start_snapshot_id).then_some(start_snapshot_id);
-        let snapshot_filter_max = max_partial_sequence
-            .and_then(|sequence| (sequence > end_snapshot_id).then_some(end_snapshot_id));
-        let mut row = format!(
-            "change_file\tadded\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            sequence,
-            file.data_file_id.0,
-            file.table_id.0,
-            file.path,
-            file.record_count,
-            file.file_size_bytes,
-            file.row_id_start
-        );
-        if let Some(mapping_id) = file.mapping_id {
-            row.push('\t');
-            row.push_str(&mapping_id.to_string());
-        }
-        if let Some(max_partial_sequence) = max_partial_sequence {
-            if file.mapping_id.is_none() {
-                row.push('\t');
-            }
-            row.push('\t');
-            row.push_str(&max_partial_sequence.to_string());
-        }
-        if snapshot_filter_min.is_some() || snapshot_filter_max.is_some() {
-            if file.mapping_id.is_none() && max_partial_sequence.is_none() {
-                row.push('\t');
-            }
-            if max_partial_sequence.is_none() {
-                row.push('\t');
-            }
-            row.push('\t');
-            if let Some(snapshot_filter_min) = snapshot_filter_min {
-                row.push_str(&snapshot_filter_min.to_string());
-            }
-            row.push('\t');
-            if let Some(snapshot_filter_max) = snapshot_filter_max {
-                row.push_str(&snapshot_filter_max.to_string());
-            }
-        }
-        row.push('\n');
-        rows.push(row);
+    let table_id = payload.table_id;
+    let files = insertion_files(kv, catalog, table_id, start_order, end_order)?;
+    let rewrites = rewrite_orders_between(kv, catalog, table_id, start_order, end_order)?;
+    let delete_files = delete_files_of_inserting_commits(
+        kv,
+        catalog,
+        table_id,
+        start_order,
+        FileHistory::load(kv, catalog, end_order)?,
+        &files,
+    )?;
+    let mut orders = rewrites.clone();
+    for file in &files {
+        orders.insert(file.validity.begin_order);
+        orders.extend(file.max_partial_order);
     }
-    let mut out = format!("change_count={}\n", rows.len());
-    for row in rows {
-        out.push_str(&row);
+    let snapshot_ids = snapshot_ids_at(kv, catalog, &orders)?;
+    let start_id = payload.start_snapshot.public_id().0;
+    let end_id = payload.end_snapshot.public_id().0;
+    let mut out = format!("change_count={}\n", files.len());
+    for file in &files {
+        let begin_order = file.validity.begin_order;
+        let begin_id = required_snapshot_id(&snapshot_ids, begin_order)?;
+        let mut filter_min = None;
+        let mut filter_max = None;
+        let mut excluded = Vec::new();
+        if let Some(max_partial_order) = file.max_partial_order {
+            filter_min = (begin_id < start_id).then_some(start_id);
+            filter_max = (required_snapshot_id(&snapshot_ids, max_partial_order)? > end_id)
+                .then_some(end_id);
+            for order in rewrites.range(begin_order..=max_partial_order) {
+                excluded.push(required_snapshot_id(&snapshot_ids, *order)?.to_string());
+            }
+        }
+        out.push_str("change_file");
+        push_field(&mut out, begin_id);
+        push_data_file(&mut out, file);
+        push_optional_field(&mut out, filter_min);
+        push_optional_field(&mut out, filter_max);
+        push_field(&mut out, excluded.join(","));
+        push_delete_file(&mut out, delete_files.get(&file.data_file_id));
+        out.push('\n');
     }
     Ok(out.into_bytes())
 }
@@ -104,66 +84,41 @@ pub fn insertion_files(
             "change-feed end order cannot precede start order".to_owned(),
         ));
     }
-    let mut rows = BTreeMap::new();
+    let mut rows = Vec::new();
     for item in kv.scan_range(
         &data_file_begin_prefix(catalog, table_id),
         &data_file_begin_scan_end(catalog, table_id, end_order),
         RangeDirection::Forward,
         usize::MAX,
     )? {
-        let row = data_file_from_begin_index_item(kv, catalog, table_id, &item.key, &item.value)?;
-        if row.max_partial_order.is_none()
-            && is_flushed_inline_file(kv, catalog, table_id, row.validity.begin_order)?
-        {
-            continue;
-        }
+        let row = data_file_from_begin_index_item(catalog, table_id, &item.key, &item.value)?;
         if insertion_file_overlaps_window(&row, start_order, end_order) {
-            rows.insert(row.data_file_id, row);
+            rows.push(row);
         }
     }
-    for item in kv.scan_prefix(
-        &data_file_begin_prefix(catalog, table_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let row = data_file_from_begin_index_item(kv, catalog, table_id, &item.key, &item.value)?;
-        if row.max_partial_order.is_none() {
-            continue;
-        }
-        if insertion_file_overlaps_window(&row, start_order, end_order) {
-            rows.insert(row.data_file_id, row);
-        }
-    }
-    let mut rows = rows.into_values().collect::<Vec<_>>();
+    let history = FileHistory::load(kv, catalog, end_order)?;
+    history.reject_reclaimed(kv, catalog, table_id, &rows)?;
+    crate::file_history::reject_removed_rows(kv, catalog, table_id, end_order)?;
+    crate::file_history::reject_rows_removed_since_pin(kv, catalog, table_id, start_order)?;
+    let rewrites = rewrite_orders_between(kv, catalog, table_id, start_order, end_order)?;
+    rows.retain(|row| {
+        history.stores_rows(row)
+            && (row.max_partial_order.is_some() || !rewrites.contains(&row.validity.begin_order))
+    });
     rows.sort_by_key(|file| (file.validity.begin_order, file.data_file_id));
-    Ok(without_compacted_sources(rows))
+    Ok(rows)
 }
 
 fn data_file_from_begin_index_item(
-    kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     table_id: TableId,
     key: &[u8],
     value: &[u8],
 ) -> CatalogResult<DataFileRow> {
-    match DataFileRow::decode(value) {
-        Ok(mut row) => {
-            row.validity.begin_order = data_file_begin_order_from_key(
-                catalog,
-                table_id,
-                key,
-                row.validity.begin_order.kind(),
-            )?;
-            Ok(row)
-        }
-        Err(_) => {
-            let data_file_id = decode_data_file_id(value)?;
-            let Some(value) = kv.get(&data_file_key(catalog, data_file_id))? else {
-                return Err(crate::CatalogError::NotFound("data file"));
-            };
-            DataFileRow::decode(&value)
-        }
-    }
+    let mut row = DataFileRow::decode(value)?;
+    row.validity.begin_order =
+        data_file_begin_order_from_key(catalog, table_id, key, row.validity.begin_order.kind())?;
+    Ok(row)
 }
 
 fn data_file_begin_order_from_key(
@@ -192,70 +147,13 @@ fn data_file_begin_order_from_key(
     Ok(CatalogOrderId::from_bytes(kind, bytes))
 }
 
-fn is_flushed_inline_file(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: TableId,
-    order: CatalogOrderId,
-) -> CatalogResult<bool> {
-    Ok(
-        snapshot_operation_table_ids_at(kv, catalog, order, SnapshotOperationKind::InlineFlush)?
-            .contains(&table_id),
-    )
-}
-
-fn decode_data_file_id(bytes: &[u8]) -> CatalogResult<DataFileId> {
-    if bytes.len() != 8 {
-        return Err(crate::CatalogError::Decode(format!(
-            "data file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(DataFileId(u64::from_be_bytes(bytes.try_into().map_err(
-        |_| crate::CatalogError::Decode("data file id pointer is truncated".to_owned()),
-    )?)))
-}
-
 fn insertion_file_overlaps_window(
     file: &DataFileRow,
     start_order: CatalogOrderId,
     end_order: CatalogOrderId,
 ) -> bool {
-    let span_start = file
-        .max_partial_order
-        .map_or(file.validity.begin_order, |max_partial_order| {
-            file.validity.begin_order.min(max_partial_order)
-        });
-    let span_end = file
-        .max_partial_order
-        .map_or(file.validity.begin_order, |max_partial_order| {
-            file.validity.begin_order.max(max_partial_order)
-        });
-    span_start <= end_order && span_end >= start_order
-}
-
-fn without_compacted_sources(rows: Vec<DataFileRow>) -> Vec<DataFileRow> {
-    let compacted_ranges = rows
-        .iter()
-        .filter_map(|file| {
-            if file.validity.end_order.is_some() {
-                return None;
-            }
-            file.max_partial_order
-                .map(|max_order| (file.data_file_id, file.validity.begin_order, max_order))
-        })
-        .collect::<Vec<_>>();
-    rows.into_iter()
-        .filter(|file| {
-            !compacted_ranges
-                .iter()
-                .any(|(replacement_id, begin_order, max_order)| {
-                    *replacement_id != file.data_file_id
-                        && *begin_order <= file.validity.begin_order
-                        && file.validity.begin_order <= *max_order
-                })
-        })
-        .collect()
+    let span_end = file.max_partial_order.unwrap_or(file.validity.begin_order);
+    file.validity.begin_order <= end_order && span_end >= start_order
 }
 
 pub fn user_visible_data_file_changes(
@@ -294,12 +192,18 @@ pub(crate) fn table_deletions_payload(
     payload: ChangeFeedPayload,
 ) -> CatalogResult<Vec<u8>> {
     let (start_order, end_order) = snapshot_orders(kv, catalog, payload)?;
-    let snapshot_sequences = snapshot_ids_by_order(kv, catalog)?;
     let scans =
         list_table_deletion_scan_files(kv, catalog, payload.table_id, start_order, end_order)?;
+    let mut orders = BTreeSet::new();
+    for scan in &scans {
+        orders.insert(scan.snapshot_order);
+        orders.insert(scan.data_file.validity.begin_order);
+        orders.extend(scan.inline_file_deletions.values());
+    }
+    let snapshot_ids = snapshot_ids_at(kv, catalog, &orders)?;
     let mut out = format!("deletion_scan_count={}\n", scans.len());
-    for scan in scans {
-        push_delete_scan(&mut out, &snapshot_sequences, scan)?;
+    for scan in &scans {
+        push_delete_scan(&mut out, &snapshot_ids, scan)?;
     }
     Ok(out.into_bytes())
 }
@@ -320,11 +224,8 @@ fn change_feed_start_order(
     snapshot: ChangeFeedStartSnapshot,
 ) -> CatalogResult<CatalogOrderId> {
     let snapshot_id = snapshot.public_id();
-    if let Some((start_order, _)) = ducklake_snapshot_order_span(kv, catalog, snapshot_id)? {
-        return Ok(start_order);
-    }
-    public_snapshot_order_span(kv, catalog, snapshot_id)?
-        .map(|(start, _)| start)
+    snapshot_by_public_sequence(kv, catalog, snapshot_id)?
+        .map(|snapshot| snapshot.order)
         .ok_or_else(|| missing_snapshot(snapshot_id))
 }
 
@@ -334,123 +235,87 @@ fn change_feed_end_order(
     snapshot: ChangeFeedEndSnapshot,
 ) -> CatalogResult<CatalogOrderId> {
     let snapshot_id = snapshot.public_id();
-    if let Some((_, end_order)) = ducklake_snapshot_order_span(kv, catalog, snapshot_id)? {
-        return Ok(end_order);
-    }
-    public_snapshot_order_span(kv, catalog, snapshot_id)?
-        .map(|(_, end)| end)
-        .ok_or_else(|| missing_snapshot(snapshot_id))
-}
-
-fn ducklake_snapshot_order_span(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Option<(CatalogOrderId, CatalogOrderId)>> {
-    let orders = list_snapshots(kv, catalog)?
-        .into_iter()
-        .filter(|snapshot| snapshot.sequence.0 == snapshot_id.0)
+    snapshot_by_public_sequence(kv, catalog, snapshot_id)?
         .map(|snapshot| snapshot.order)
-        .collect::<Vec<_>>();
-    let Some(start) = orders.iter().min().copied() else {
-        return Ok(None);
-    };
-    let end = orders.iter().max().copied().unwrap_or(start);
-    Ok(Some((start, end)))
+        .ok_or_else(|| missing_snapshot(snapshot_id))
 }
 
 fn push_delete_scan(
     out: &mut String,
-    snapshot_sequences: &BTreeMap<CatalogOrderId, u64>,
-    scan: DeleteScanFile,
+    snapshot_ids: &SnapshotIds,
+    scan: &DeleteScanFile,
 ) -> CatalogResult<()> {
-    let delete_file = display_delete_file(scan.delete_file.as_ref());
-    let previous_delete_file = display_delete_file(scan.previous_delete_file.as_ref());
-    let sequence = snapshot_sequences
-        .get(&scan.snapshot_order)
-        .copied()
-        .ok_or_else(|| missing_snapshot_order(scan.snapshot_order))?;
-    let inline_file_deletions =
-        display_inline_file_deletions(snapshot_sequences, &scan.inline_file_deletions)?;
-    out.push_str(&format!(
-        "delete_scan\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+    let data_file = &scan.data_file;
+    // The rows of a merged file carry the snapshots that inserted them.
+    let insert_id = match data_file.max_partial_order {
+        Some(_) => None,
+        None => Some(required_snapshot_id(
+            snapshot_ids,
+            data_file.validity.begin_order,
+        )?),
+    };
+    let inline_deletions = scan
+        .inline_file_deletions
+        .iter()
+        .map(|(row_id, order)| {
+            required_snapshot_id(snapshot_ids, *order).map(|id| format!("{row_id}:{id}"))
+        })
+        .collect::<CatalogResult<Vec<_>>>()?;
+    out.push_str("delete_scan");
+    push_field(
+        out,
         if scan.full_file_delete {
             "full"
         } else {
             "partial"
         },
-        sequence,
-        scan.data_file.data_file_id.0,
-        scan.data_file.table_id.0,
-        scan.data_file.path,
-        scan.data_file.record_count,
-        scan.data_file.file_size_bytes,
-        scan.data_file.row_id_start,
-        scan.data_file
-            .mapping_id
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
-        delete_file.0,
-        delete_file.1,
-        delete_file.2,
-        delete_file.3,
-        previous_delete_file.0,
-        previous_delete_file.1,
-        previous_delete_file.2,
-        previous_delete_file.3,
-        inline_file_deletions
-    ));
+    );
+    push_field(
+        out,
+        required_snapshot_id(snapshot_ids, scan.snapshot_order)?,
+    );
+    push_data_file(out, data_file);
+    push_field(out, data_file.record_count);
+    push_optional_field(out, insert_id);
+    push_delete_file(out, scan.delete_file.as_ref());
+    push_delete_file(out, scan.previous_delete_file.as_ref());
+    push_field(out, inline_deletions.join(","));
+    out.push('\n');
     Ok(())
 }
 
-fn display_inline_file_deletions(
-    snapshot_sequences: &BTreeMap<CatalogOrderId, u64>,
-    inline_file_deletions: &BTreeMap<u64, CatalogOrderId>,
-) -> CatalogResult<String> {
-    let mut parts = Vec::new();
-    for (row_id, order) in inline_file_deletions {
-        let sequence = snapshot_sequences
-            .get(order)
-            .copied()
-            .ok_or_else(|| missing_snapshot_order(*order))?;
-        parts.push(format!("{row_id}:{sequence}"));
-    }
-    Ok(parts.join(","))
+fn push_field(out: &mut String, value: impl Display) {
+    out.push_str(&format!("\t{value}"));
 }
 
-fn display_delete_file(row: Option<&DeleteFileRow>) -> (String, String, String, String) {
-    row.map_or_else(
-        || (String::new(), String::new(), String::new(), String::new()),
-        |row| {
-            (
-                row.delete_file_id.0.to_string(),
-                row.path.clone(),
-                row.record_count.to_string(),
-                row.file_size_bytes.to_string(),
-            )
-        },
-    )
+fn push_optional_field(out: &mut String, value: Option<u64>) {
+    push_field(
+        out,
+        value.map(|value| value.to_string()).unwrap_or_default(),
+    );
 }
 
-fn snapshot_ids_by_order(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-) -> CatalogResult<BTreeMap<CatalogOrderId, u64>> {
-    let mut ids = public_snapshot_sequences_by_order_shared(kv, catalog)?
-        .as_ref()
-        .clone();
-    for snapshot in list_snapshots(kv, catalog)? {
-        ids.insert(snapshot.order, snapshot.sequence.0);
-    }
-    Ok(ids)
+fn push_data_file(out: &mut String, file: &DataFileRow) {
+    push_field(out, file.data_file_id.0);
+    push_field(out, file.table_id.0);
+    push_field(out, &file.path);
+    push_field(out, file.file_size_bytes);
+    push_optional_field(out, file.footer_size);
+    push_field(out, &file.encryption_key);
+    push_optional_field(out, file.row_id_start_known.then_some(file.row_id_start));
+    push_optional_field(out, file.mapping_id);
+}
+
+fn push_delete_file(out: &mut String, file: Option<&DeleteFileRow>) {
+    push_field(out, file.map_or("", |file| &file.path));
+    push_optional_field(out, file.map(|file| file.file_size_bytes));
+    push_field(out, file.map_or("", |file| &file.encryption_key));
+    push_optional_field(out, file.map(|file| file.footer_size));
+    push_field(out, file.map_or("", |file| file.format.as_str()));
 }
 
 fn missing_snapshot(snapshot_id: DuckLakeSnapshotId) -> crate::CatalogError {
     crate::CatalogError::Decode(format!("snapshot {snapshot_id} does not exist"))
-}
-
-fn missing_snapshot_order(order: CatalogOrderId) -> crate::CatalogError {
-    crate::CatalogError::Decode(format!("snapshot order {order} does not exist"))
 }
 
 #[cfg(test)]

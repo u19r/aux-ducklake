@@ -1,10 +1,9 @@
 use crate::{
     CatalogError, CatalogId, CatalogOrderId, CatalogResult, ColumnId, OrderedCatalogKv,
-    RawSnapshotSequence, SchemaId, TableColumnRow, TableId, TableRow, latest_snapshot,
-    load_table_at,
-    runtime_foundationdb::{
-        runtime_foundationdb_create_tables, runtime_foundationdb_replace_tables,
-    },
+    RawSnapshotSequence, SchemaId, TableColumnRow, TableId, TableRow,
+    conflict_watermarks::last_reserved_column_id,
+    latest_snapshot, load_table_at,
+    runtime_foundationdb::runtime_foundationdb_create_tables,
     runtime_protocol::RuntimeCatalogBackend,
     runtime_tabular_payload::{
         TabularPayload, default_value_to_option, empty_to_none, parse_bool_field, parse_u64_field,
@@ -13,7 +12,6 @@ use crate::{
 };
 
 pub(crate) const CREATE_TABLES: &str = "CreateTables";
-pub(crate) const REPLACE_TABLES: &str = "ReplaceTables";
 
 pub(crate) fn get_next_column_id(
     _backend: RuntimeCatalogBackend,
@@ -43,21 +41,6 @@ pub(crate) fn create_tables(
         .map(|table| table.table_id)
         .collect::<Vec<_>>();
     let created = { runtime_foundationdb_create_tables(catalog, tables, commit_raw_snapshot)? };
-    Ok(create_tables_payload(&requested_table_ids, created))
-}
-
-pub(crate) fn replace_tables(
-    _backend: RuntimeCatalogBackend,
-    catalog: CatalogId,
-    payload: &[u8],
-) -> CatalogResult<Vec<u8>> {
-    let (commit_raw_snapshot, table_ids, tables) = replace_tables_payload_values(payload)?;
-    let requested_table_ids = tables
-        .iter()
-        .map(|table| table.table_id)
-        .collect::<Vec<_>>();
-    let created =
-        { runtime_foundationdb_replace_tables(catalog, table_ids, tables, commit_raw_snapshot)? };
     Ok(create_tables_payload(&requested_table_ids, created))
 }
 
@@ -127,80 +110,6 @@ pub(crate) fn create_tables_payload_values(
     Ok((commit_raw_snapshot, tables))
 }
 
-pub(crate) fn replace_tables_payload_values(
-    payload: &[u8],
-) -> CatalogResult<(Option<RawSnapshotSequence>, Vec<TableId>, Vec<TableRow>)> {
-    let mut commit_raw_snapshot = None;
-    let mut table_ids = Vec::new();
-    let mut tables = Vec::new();
-    let mut current: Option<TableRow> = None;
-    for row in TabularPayload::new(REPLACE_TABLES, payload)? {
-        let row = row?;
-        let fields = row.fields();
-        match fields.as_slice() {
-            ["commit_snapshot", snapshot_id] => {
-                commit_raw_snapshot = Some(RawSnapshotSequence(parse_u64_field(
-                    REPLACE_TABLES,
-                    snapshot_id,
-                    "commit snapshot id",
-                )?));
-            }
-            ["read_snapshot", _] => {}
-            ["drop_table", id] => {
-                table_ids.push(TableId(parse_u64_field(
-                    REPLACE_TABLES,
-                    id,
-                    "drop table id",
-                )?));
-            }
-            ["table", id, schema_id, uuid, name, path, comment] => {
-                push_current_table(&mut tables, &mut current);
-                current = Some(table_row(id, schema_id, uuid, name, path, comment)?);
-            }
-            [
-                "column",
-                table_id,
-                column_id,
-                name,
-                column_type,
-                nulls_allowed,
-                parent_id,
-                comment,
-                initial_default,
-                default_value,
-                default_value_type,
-            ] => {
-                let Some(table) = current.as_mut() else {
-                    return Err(CatalogError::Decode(
-                        "ReplaceTables payload has column before table".to_owned(),
-                    ));
-                };
-                let parsed_table_id = parse_u64_field(REPLACE_TABLES, table_id, "table id")?;
-                if parsed_table_id != table.table_id.0 {
-                    return Err(CatalogError::Decode(format!(
-                        "ReplaceTables payload has column table id {parsed_table_id} for table {}",
-                        table.table_id.0
-                    )));
-                }
-                table.columns.push(table_column_row(TableColumnInput {
-                    column_id,
-                    name,
-                    column_type,
-                    nulls_allowed,
-                    parent_id,
-                    comment,
-                    initial_default,
-                    default_value,
-                    default_value_type,
-                })?);
-            }
-            _ => return Err(row.invalid()),
-        }
-    }
-    push_current_table(&mut tables, &mut current);
-    Ok((commit_raw_snapshot, table_ids, tables))
-}
-
 #[cfg(feature = "foundationdb")]
 fn open_foundationdb_catalog() -> CatalogResult<crate::FdbOrderedCatalogKv> {
     crate::runtime_foundationdb::open_foundationdb_catalog()
@@ -229,6 +138,7 @@ fn next_column_id(
         load_table_at(kv, catalog, table_id, snapshot.order)?
             .ok_or(CatalogError::NotFound("table"))?;
     }
+    let max_column_id = max_column_id.max(last_reserved_column_id(kv, catalog, table_id)?);
     Ok(max_column_id.map_or(1, |max| max.saturating_add(1)))
 }
 
@@ -307,8 +217,8 @@ pub(crate) fn create_tables_payload(
     let mut payload = format!("created_table_count={}\n", created.len());
     for (requested_id, table) in requested_table_ids.iter().zip(created) {
         payload.push_str(&format!(
-            "created_table\t{}\t{}\t{}\t{}\n",
-            requested_id.0, table.table_id.0, table.schema_id.0, table.name
+            "created_table\t{}\t{}\n",
+            requested_id.0, table.table_id.0
         ));
     }
     payload.into_bytes()

@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(all(not(test), feature = "runtime-metrics"))]
-use std::panic::Location;
 #[cfg(not(test))]
 use std::sync::OnceLock;
 
@@ -17,20 +15,17 @@ use crate::{
     conflict_watermarks::stage_max_catalog_id_watermark,
     ids::{CatalogOrderId, CatalogOrderKind},
     keys::{
-        current_table_row_key, current_table_row_prefix, prefix_end, table_object_key,
-        table_object_prefix, table_object_scan_prefix, table_visibility_key,
+        current_table_name_key, current_table_row_key, current_table_row_prefix, prefix_end,
+        table_object_key, table_object_prefix, table_object_scan_prefix, table_visibility_key,
         table_visibility_prefix, table_visibility_scan_end,
     },
+    relation_names::encode_current_table_name_value,
     schema_version_state::stage_next_schema_version,
     store::{latest_snapshot, stage_snapshot},
 };
 
 #[cfg(not(test))]
 type TableRowsCache<Key> = OnceLock<BoundedCache<Key, Vec<TableRow>>>;
-
-#[cfg(not(test))]
-static TABLE_ROWS_CACHE: TableRowsCache<(CatalogCacheNamespace, CatalogId, CatalogOrderId)> =
-    OnceLock::new();
 
 #[cfg(not(test))]
 static TABLE_ID_ROWS_CACHE: TableRowsCache<(
@@ -41,29 +36,9 @@ static TABLE_ID_ROWS_CACHE: TableRowsCache<(
 )> = OnceLock::new();
 
 #[cfg(not(test))]
-static VISIBLE_TABLE_ROWS_CACHE: TableRowsCache<(
-    CatalogCacheNamespace,
-    CatalogId,
-    CatalogOrderId,
-)> = OnceLock::new();
-
-#[cfg(not(test))]
-static CURRENT_TABLE_ROWS_CACHE: TableRowsCache<(CatalogCacheNamespace, CatalogId)> =
-    OnceLock::new();
-
-#[cfg(not(test))]
 pub(crate) fn invalidate_runtime_table_read_context(catalog: CatalogId) {
-    if let Some(cache) = TABLE_ROWS_CACHE.get() {
-        cache.retain(|(_, cached_catalog, _), _| *cached_catalog != catalog);
-    }
     if let Some(cache) = TABLE_ID_ROWS_CACHE.get() {
         cache.retain(|(_, cached_catalog, _, _), _| *cached_catalog != catalog);
-    }
-    if let Some(cache) = VISIBLE_TABLE_ROWS_CACHE.get() {
-        cache.retain(|(_, cached_catalog, _), _| *cached_catalog != catalog);
-    }
-    if let Some(cache) = CURRENT_TABLE_ROWS_CACHE.get() {
-        cache.retain(|(_, cached_catalog), _| *cached_catalog != catalog);
     }
 }
 
@@ -454,22 +429,7 @@ pub fn list_tables_at(
     catalog: CatalogId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<Vec<TableRow>> {
-    #[cfg(not(test))]
-    {
-        let key = (kv.catalog_cache_namespace(), catalog, snapshot_order);
-        let cache = static_bounded_cache(&VISIBLE_TABLE_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows =
-            list_tables_at_with_latest(kv, catalog, snapshot_order, latest_snapshot(kv, catalog)?)?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
-    #[cfg(test)]
-    {
-        list_tables_at_with_latest(kv, catalog, snapshot_order, latest_snapshot(kv, catalog)?)
-    }
+    list_tables_at_with_latest(kv, catalog, snapshot_order, latest_snapshot(kv, catalog)?)
 }
 
 pub(crate) fn list_tables_at_with_latest(
@@ -534,17 +494,6 @@ pub(crate) fn list_current_table_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<TableRow>> {
-    #[cfg(not(test))]
-    if crate::store::runtime_read_context_enabled() {
-        let cache = static_bounded_cache(&CURRENT_TABLE_ROWS_CACHE, 64);
-        let key = (kv.catalog_cache_namespace(), catalog);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows = list_current_table_rows_uncached(kv, catalog)?;
-        cache.insert(key, rows.clone());
-        return Ok(rows);
-    }
     list_current_table_rows_uncached(kv, catalog)
 }
 
@@ -570,25 +519,7 @@ pub(crate) fn list_table_rows(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
 ) -> CatalogResult<Vec<TableRow>> {
-    #[cfg(test)]
-    {
-        list_table_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let Some(latest) = latest_snapshot(kv, catalog)? else {
-            return list_table_rows_uncached(kv, catalog);
-        };
-        let key = (kv.catalog_cache_namespace(), catalog, latest.order);
-        let cache = static_bounded_cache(&TABLE_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows =
-            list_table_rows_uncached_at_callsite(kv, catalog, std::panic::Location::caller())?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
+    list_table_rows_uncached(kv, catalog)
 }
 
 // Includes the latest dropped version because retained snapshots still
@@ -625,7 +556,7 @@ pub(crate) fn list_table_rows_for_table(
             table_id,
             latest.order,
         );
-        let cache = static_bounded_cache(&TABLE_ID_ROWS_CACHE, 1024);
+        let cache = static_bounded_cache(&TABLE_ID_ROWS_CACHE, 64);
         if let Some(rows) = cache.get(key) {
             return Ok(rows);
         }
@@ -654,59 +585,14 @@ fn list_table_rows_for_table_uncached(
     .collect()
 }
 
-#[cfg(all(not(test), feature = "runtime-metrics"))]
-fn list_table_rows_uncached_at_callsite(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    caller: &'static Location<'static>,
-) -> CatalogResult<Vec<TableRow>> {
-    let started = std::time::Instant::now();
-    let result = list_table_rows_uncached(kv, catalog);
-    record_runtime_method_elapsed(
-        &format!("list_table_rows:{}:{}", caller.file(), caller.line()),
-        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-    );
-    result
-}
-
-#[cfg(all(not(test), not(feature = "runtime-metrics")))]
-fn list_table_rows_uncached_at_callsite(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    _caller: &'static std::panic::Location<'static>,
-) -> CatalogResult<Vec<TableRow>> {
-    list_table_rows_uncached(kv, catalog)
-}
-
-#[track_caller]
-pub(crate) fn list_table_rows_with_snapshot_cache(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_order: CatalogOrderId,
-) -> CatalogResult<Vec<TableRow>> {
-    #[cfg(test)]
-    {
-        let _ = snapshot_order;
-        list_table_rows_uncached(kv, catalog)
-    }
-    #[cfg(not(test))]
-    {
-        let key = (kv.catalog_cache_namespace(), catalog, snapshot_order);
-        let cache = static_bounded_cache(&TABLE_ROWS_CACHE, 1024);
-        if let Some(rows) = cache.get(key) {
-            return Ok(rows);
-        }
-        let rows =
-            list_table_rows_uncached_at_callsite(kv, catalog, std::panic::Location::caller())?;
-        cache.insert(key, rows.clone());
-        Ok(rows)
-    }
-}
-
 pub(crate) fn stage_current_table_row(batch: &mut KvBatch, catalog: CatalogId, table: &TableRow) {
     batch.put(
         current_table_row_key(catalog, table.table_id),
         table.encode(),
+    );
+    batch.put(
+        current_table_name_key(catalog, table.schema_id, &table.name),
+        encode_current_table_name_value(table.table_id).to_vec(),
     );
 }
 
@@ -724,9 +610,14 @@ pub(crate) fn stage_table_visibility_row(
 pub(crate) fn stage_remove_current_table_row(
     batch: &mut KvBatch,
     catalog: CatalogId,
-    table_id: TableId,
+    table: &TableRow,
 ) {
-    batch.delete(current_table_row_key(catalog, table_id));
+    batch.delete(current_table_row_key(catalog, table.table_id));
+    batch.delete(current_table_name_key(
+        catalog,
+        table.schema_id,
+        &table.name,
+    ));
 }
 
 pub(crate) fn list_table_rows_uncached(

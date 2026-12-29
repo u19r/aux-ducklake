@@ -1,13 +1,12 @@
-use std::ops::Deref;
+use std::collections::{BTreeMap, BTreeSet};
 
 use foundationdb::options::MutationType;
 
 use crate::{
     CatalogError, CatalogOrderId, CatalogResult, DataFileChangeKind, DataFileId, DataFileRow,
     DeleteFileId, DeleteFileRow, FdbOrderedCatalogKv, FileColumnStatsRow, FilePartitionValueRow,
-    InlineFileDeletionRow, RangeDirection, RangeItem, SnapshotRow, TableId,
+    InlineFileDeletionRow, RangeDirection, SnapshotRow, TableId,
     conflict_watermarks::stage_fdb_max_file_id_watermark,
-    fdb_runtime::map_fdb_error,
     fdb_versionstamp::{
         data_file_begin_key_order_offset, data_file_end_key_order_offset,
         delete_file_timeline_key_order_offset, incomplete_order,
@@ -16,33 +15,23 @@ use crate::{
         snapshot_timestamp_key_order_offset, table_data_file_change_key_order_offset,
         table_delete_file_change_key_order_offset, versionstamped_value,
     },
-    file_partitions::encode_partition_lookup_value,
+    file_history::{last_removal_key, reclaimed_history_value},
+    inline_data::InlineFileDeletionEntry,
     keys::{
-        catalog_file_stats_version_key, current_data_file_key, current_delete_file_key,
-        data_file_begin_key, data_file_end_key, data_file_key, delete_file_end_key,
-        delete_file_key, delete_file_timeline_key, delete_file_timeline_prefix,
-        file_column_stats_key, file_column_stats_lookup_key, file_partition_value_key,
-        file_partition_value_prefix, inline_file_deletion_file_prefix, inline_file_deletion_key,
-        order_delete_file_change_key, partition_value_lookup_key,
-        scheduled_delete_file_cleanup_key, snapshot_data_file_change_key, snapshot_key,
+        current_data_file_key, current_delete_file_key, data_file_begin_key, data_file_end_key,
+        data_file_key, delete_file_end_key, delete_file_key, delete_file_timeline_key,
+        delete_file_timeline_prefix, file_column_stats_key, file_partition_value_key,
+        inline_file_deletion_file_prefix, maintenance_version_key, order_delete_file_change_key,
+        prefix_end, scheduled_delete_file_cleanup_key, snapshot_data_file_change_key, snapshot_key,
         snapshot_timestamp_key, table_data_file_change_key, table_delete_file_change_key,
-        table_file_stats_version_key,
+        table_file_stats_version_key, table_version_key,
     },
-    kv::OrderedCatalogKv,
+    kv::{CatalogReadRange, OrderedCatalogKv},
     maintenance::encode_scheduled_delete_cleanup_value,
-    rows::{STORED_ORDER_LEN, current_timestamp_micros},
+    rows::current_timestamp_micros,
     snapshot_operations::{SnapshotOperationKind, snapshot_operation_key},
     store::stage_fdb_snapshot_indexes,
 };
-
-const DELETE_FILE_END_ORDER_BYTES_OFFSET: usize =
-    DeleteFileRow::BEGIN_ORDER_BYTES_OFFSET + STORED_ORDER_LEN + 1;
-
-pub(crate) struct DeleteFileCommitOrders {
-    pub begin: crate::CatalogOrderId,
-    pub timeline: crate::CatalogOrderId,
-    pub table_change: crate::CatalogOrderId,
-}
 
 pub(crate) fn stage_snapshot(
     kv: &FdbOrderedCatalogKv,
@@ -113,8 +102,8 @@ pub(crate) fn stage_data_file_without_watermark(
     catalog: crate::CatalogId,
     row: &DataFileRow,
 ) -> CatalogResult<()> {
-    if row.max_partial_order.is_some() {
-        stage_compacted_data_file(kv, trx, catalog, row)?;
+    if row.published_order.is_some() {
+        stage_republished_data_file(kv, trx, catalog, row)?;
         return stage_data_file_change(kv, trx, catalog, row.table_id, row.data_file_id);
     }
     trx.atomic_op(
@@ -147,45 +136,42 @@ pub(crate) fn stage_data_file_without_watermark(
     stage_data_file_change(kv, trx, catalog, row.table_id, row.data_file_id)
 }
 
-fn stage_compacted_data_file(
+/// Stages a file that stores rows of earlier snapshots.
+fn stage_republished_data_file(
     kv: &FdbOrderedCatalogKv,
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
     row: &DataFileRow,
 ) -> CatalogResult<()> {
     if row.validity.begin_order == incomplete_order()
-        && row.max_partial_order == Some(incomplete_order())
+        || row.published_order != Some(incomplete_order())
     {
-        return Err(CatalogError::InvalidMutation(
-            "data file begin and max partial orders cannot both reference the current commit"
-                .to_owned(),
-        ));
+        return Err(CatalogError::InvalidMutation(format!(
+            "data file {} must begin at an earlier snapshot than the commit that publishes it",
+            row.data_file_id.0
+        )));
     }
-    let encoded = row.encode();
-    let keys = [
-        kv.namespaced_key(&current_data_file_key(
-            catalog,
-            row.table_id,
-            row.data_file_id,
-        )),
-        kv.namespaced_key(&data_file_key(catalog, row.data_file_id)),
-        kv.namespaced_key(&data_file_begin_key(
+    let order_offset = if row.max_partial_order == row.published_order {
+        row.max_partial_order_bytes_offset()
+    } else {
+        row.published_order_bytes_offset()
+    };
+    let value = versionstamped_value(&row.encode(), order_offset)?;
+    for key in [
+        current_data_file_key(catalog, row.table_id, row.data_file_id),
+        data_file_key(catalog, row.data_file_id),
+        data_file_begin_key(
             catalog,
             row.table_id,
             row.validity.begin_order,
             row.data_file_id,
-        )),
-    ];
-    if row.max_partial_order == Some(incomplete_order()) {
-        let versionstamped =
-            versionstamped_value(&encoded, DataFileRow::MAX_PARTIAL_ORDER_BYTES_OFFSET)?;
-        for key in keys {
-            trx.atomic_op(&key, &versionstamped, MutationType::SetVersionstampedValue);
-        }
-    } else {
-        for key in keys {
-            trx.set(&key, &encoded);
-        }
+        ),
+    ] {
+        trx.atomic_op(
+            &kv.namespaced_key(&key),
+            &value,
+            MutationType::SetVersionstampedValue,
+        );
     }
     Ok(())
 }
@@ -196,22 +182,17 @@ pub(crate) fn stage_delete_file_without_watermark(
     catalog: crate::CatalogId,
     data_file: &DataFileRow,
     row: &DeleteFileRow,
-    orders: DeleteFileCommitOrders,
+    current: Option<&CurrentDeleteFile>,
 ) -> CatalogResult<()> {
     let mut row = row.clone();
-    if let Some(inherited_begin_order) =
-        stage_close_current_delete_file(kv, trx, catalog, data_file.table_id, &row)?
-    {
-        row.validity.begin_order = inherited_begin_order;
+    if let Some(current) = current {
+        row.validity.begin_order =
+            stage_close_current_delete_file(kv, trx, catalog, data_file.table_id, current, &row)?;
         if row.max_partial_order.is_none() {
-            row.max_partial_order = Some(orders.timeline);
+            row.max_partial_order = Some(incomplete_order());
         }
     }
-    let delete_file_begin_order = if row.validity.begin_order == incomplete_order() {
-        orders.begin
-    } else {
-        row.validity.begin_order
-    };
+    let delete_file_begin_order = row.validity.begin_order;
     if delete_file_begin_order == incomplete_order()
         && row.max_partial_order == Some(incomplete_order())
     {
@@ -220,75 +201,71 @@ pub(crate) fn stage_delete_file_without_watermark(
                 .to_owned(),
         ));
     }
-    if delete_file_begin_order == incomplete_order() {
-        trx.atomic_op(
-            &kv.namespaced_key(&current_delete_file_key(catalog, row.data_file_id)),
-            &versionstamped_value(&row.encode(), DeleteFileRow::BEGIN_ORDER_BYTES_OFFSET)?,
-            MutationType::SetVersionstampedValue,
-        );
-    } else if row.max_partial_order == Some(incomplete_order()) {
-        trx.atomic_op(
-            &kv.namespaced_key(&current_delete_file_key(catalog, row.data_file_id)),
-            &versionstamped_value(&row.encode(), DeleteFileRow::MAX_PARTIAL_ORDER_BYTES_OFFSET)?,
-            MutationType::SetVersionstampedValue,
-        );
+    // Reads of earlier snapshots find the deletes that a file of earlier rows
+    // came with by the first of them.
+    let timeline_order = if data_file.published_order == Some(incomplete_order()) {
+        delete_file_begin_order
     } else {
-        trx.set(
-            &kv.namespaced_key(&current_delete_file_key(catalog, row.data_file_id)),
-            &row.encode(),
-        );
+        incomplete_order()
+    };
+    let timeline_key = delete_file_timeline_key(
+        catalog,
+        row.data_file_id,
+        timeline_order,
+        row.delete_file_id,
+    );
+    for key in [
+        current_delete_file_key(catalog, row.data_file_id),
+        delete_file_key(catalog, row.delete_file_id),
+    ] {
+        set_delete_file(kv, trx, &key, &row)?;
     }
-    if delete_file_begin_order == incomplete_order() {
-        trx.atomic_op(
-            &kv.namespaced_key(&delete_file_key(catalog, row.delete_file_id)),
-            &versionstamped_value(&row.encode(), DeleteFileRow::BEGIN_ORDER_BYTES_OFFSET)?,
-            MutationType::SetVersionstampedValue,
-        );
-    } else if row.max_partial_order == Some(incomplete_order()) {
-        trx.atomic_op(
-            &kv.namespaced_key(&delete_file_key(catalog, row.delete_file_id)),
-            &versionstamped_value(&row.encode(), DeleteFileRow::MAX_PARTIAL_ORDER_BYTES_OFFSET)?,
-            MutationType::SetVersionstampedValue,
-        );
-    } else {
-        trx.set(
-            &kv.namespaced_key(&delete_file_key(catalog, row.delete_file_id)),
-            &row.encode(),
-        );
-    }
-    if orders.timeline == incomplete_order() {
+    if timeline_order == incomplete_order() {
+        // One commit stamps a key or a value; readers take the order from the
+        // key.
         trx.atomic_op(
             &kv.versionstamped_key(
-                &delete_file_timeline_key(
-                    catalog,
-                    row.data_file_id,
-                    orders.timeline,
-                    row.delete_file_id,
-                ),
+                &timeline_key,
                 delete_file_timeline_key_order_offset(catalog, row.data_file_id),
             )?,
             &row.encode(),
             MutationType::SetVersionstampedKey,
         );
     } else {
-        trx.set(
-            &kv.namespaced_key(&delete_file_timeline_key(
-                catalog,
-                row.data_file_id,
-                orders.timeline,
-                row.delete_file_id,
-            )),
-            &row.encode(),
-        );
+        set_delete_file(kv, trx, &timeline_key, &row)?;
     }
     stage_table_delete_file_change(
         kv,
         trx,
         catalog,
         data_file.table_id,
-        orders.table_change,
+        incomplete_order(),
         row.delete_file_id,
     )?;
+    Ok(())
+}
+
+/// Stores the row with the order of this commit where the row refers to it.
+fn set_delete_file(
+    kv: &FdbOrderedCatalogKv,
+    trx: &foundationdb::Transaction,
+    key: &[u8],
+    row: &DeleteFileRow,
+) -> CatalogResult<()> {
+    let key = kv.namespaced_key(key);
+    let order_offset = if row.validity.begin_order == incomplete_order() {
+        DeleteFileRow::BEGIN_ORDER_BYTES_OFFSET
+    } else if row.max_partial_order == Some(incomplete_order()) {
+        row.max_partial_order_bytes_offset()
+    } else {
+        trx.set(&key, &row.encode());
+        return Ok(());
+    };
+    trx.atomic_op(
+        &key,
+        &versionstamped_value(&row.encode(), order_offset)?,
+        MutationType::SetVersionstampedValue,
+    );
     Ok(())
 }
 
@@ -345,7 +322,6 @@ pub(crate) fn stage_file_partition_value(
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
     row: &FilePartitionValueRow,
-    data_file: &DataFileRow,
 ) {
     trx.set(
         &kv.namespaced_key(&file_partition_value_key(
@@ -355,16 +331,6 @@ pub(crate) fn stage_file_partition_value(
         )),
         &row.encode(),
     );
-    trx.set(
-        &kv.namespaced_key(&partition_value_lookup_key(
-            catalog,
-            row.table_id,
-            row.partition_key_index,
-            &row.partition_value,
-            row.data_file_id,
-        )),
-        &encode_partition_lookup_value(row, data_file),
-    );
 }
 
 pub(crate) fn stage_file_column_stats(
@@ -373,24 +339,51 @@ pub(crate) fn stage_file_column_stats(
     catalog: crate::CatalogId,
     row: &FileColumnStatsRow,
 ) {
-    let encoded = row.encode();
     trx.set(
         &kv.namespaced_key(&file_column_stats_key(
             catalog,
             row.data_file_id,
             row.column_id,
         )),
-        &encoded,
+        &row.encode(),
     );
-    trx.set(
-        &kv.namespaced_key(&file_column_stats_lookup_key(
-            catalog,
-            row.table_id,
-            row.column_id,
-            row.data_file_id,
-        )),
-        &encoded,
+}
+
+/// Records that a cleanup removed rows of the table that ended by `end_order`.
+/// `newest_end_key` holds the newest such end.
+pub(crate) fn stage_rows_removed(
+    kv: &FdbOrderedCatalogKv,
+    trx: &foundationdb::Transaction,
+    catalog: crate::CatalogId,
+    table_id: TableId,
+    newest_end_key: &[u8],
+    end_order: crate::CatalogOrderId,
+) -> CatalogResult<()> {
+    trx.atomic_op(
+        &kv.namespaced_key(newest_end_key),
+        &reclaimed_history_value(end_order),
+        MutationType::ByteMax,
     );
+    trx.atomic_op(
+        &kv.namespaced_key(&last_removal_key(catalog, table_id)),
+        &versionstamped_value(&incomplete_order().as_bytes(), 0)?,
+        MutationType::SetVersionstampedValue,
+    );
+    Ok(())
+}
+
+/// Every transaction that changes the catalog without a new snapshot must stage
+/// this, or other readers keep what they read before.
+pub(crate) fn stage_maintenance_version(
+    kv: &FdbOrderedCatalogKv,
+    trx: &foundationdb::Transaction,
+) -> CatalogResult<()> {
+    trx.atomic_op(
+        &kv.namespaced_key(&maintenance_version_key()),
+        &versionstamped_value(&incomplete_order().as_bytes(), 0)?,
+        MutationType::SetVersionstampedValue,
+    );
+    Ok(())
 }
 
 pub(crate) fn stage_table_file_stats_version(
@@ -407,58 +400,41 @@ pub(crate) fn stage_table_file_stats_version(
     Ok(())
 }
 
-pub(crate) fn stage_catalog_file_stats_version(
+pub(crate) fn stage_inline_file_deletions(
     kv: &FdbOrderedCatalogKv,
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
+    rows: &[InlineFileDeletionRow],
+) -> CatalogResult<()> {
+    for entry in InlineFileDeletionEntry::from_rows(rows) {
+        trx.atomic_op(
+            &kv.versionstamped_key(
+                &entry.key(catalog),
+                inline_file_deletion_key_order_offset(catalog, entry.table_id, entry.data_file_id),
+            )?,
+            &entry.encode(),
+            MutationType::SetVersionstampedKey,
+        );
+    }
+    Ok(())
+}
+
+/// Tells readers that the commit changes the definition or rows of a table.
+pub(crate) fn stage_table_version(
+    kv: &FdbOrderedCatalogKv,
+    trx: &foundationdb::Transaction,
+    catalog: crate::CatalogId,
+    table_id: TableId,
 ) -> CatalogResult<()> {
     trx.atomic_op(
-        &kv.namespaced_key(&catalog_file_stats_version_key(catalog)),
-        &versionstamped_value(&incomplete_order().as_bytes(), 0)?,
+        &kv.namespaced_key(&table_version_key(catalog, table_id)),
+        &versionstamped_value(&[0; CatalogOrderId::FDB_VERSIONSTAMP_LEN], 0)?,
         MutationType::SetVersionstampedValue,
     );
     Ok(())
 }
 
-pub(crate) fn stage_inline_file_deletion(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    catalog: crate::CatalogId,
-    row: &InlineFileDeletionRow,
-) -> CatalogResult<()> {
-    trx.atomic_op(
-        &kv.versionstamped_key(
-            &inline_file_deletion_key(
-                catalog,
-                row.table_id,
-                row.data_file_id,
-                row.validity.begin_order,
-                row.row_id,
-            ),
-            inline_file_deletion_key_order_offset(catalog, row.table_id, row.data_file_id),
-        )?,
-        &row.encode(),
-        MutationType::SetVersionstampedKey,
-    );
-    Ok(())
-}
-
 pub(crate) fn stage_expired_data_file(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    catalog: crate::CatalogId,
-    row: &DataFileRow,
-) -> CatalogResult<()> {
-    let partition_values = kv.scan_prefix(
-        &file_partition_value_prefix(catalog, row.data_file_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )?;
-    stage_partition_value_lookup_clears(kv, trx, catalog, &partition_values)?;
-    stage_expired_data_file_after_partition_lookup_cleanup(kv, trx, catalog, row)
-}
-
-pub(crate) fn stage_expired_data_file_after_partition_lookup_cleanup(
     kv: &FdbOrderedCatalogKv,
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
@@ -496,43 +472,25 @@ pub(crate) fn stage_expired_data_file_after_partition_lookup_cleanup(
     stage_removed_data_file_change(kv, trx, catalog, row.table_id, row.data_file_id, end_order)
 }
 
-pub(crate) fn stage_partition_value_lookup_clears(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    catalog: crate::CatalogId,
-    partition_values: &[RangeItem],
-) -> CatalogResult<()> {
-    for item in partition_values {
-        let row = FilePartitionValueRow::decode(&item.value)?;
-        trx.clear(&kv.namespaced_key(&partition_value_lookup_key(
-            catalog,
-            row.table_id,
-            row.partition_key_index,
-            &row.partition_value,
-            row.data_file_id,
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) fn stage_expired_delete_file(
     kv: &FdbOrderedCatalogKv,
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
     table_id: TableId,
-    row: &DeleteFileRow,
+    expired: &CurrentDeleteFile,
 ) -> CatalogResult<()> {
+    let CurrentDeleteFile { row, timeline_key } = expired;
     let end_order = row.validity.end_order.unwrap_or_else(incomplete_order);
     trx.clear(&kv.namespaced_key(&current_delete_file_key(catalog, row.data_file_id)));
     trx.atomic_op(
         &kv.namespaced_key(&delete_file_key(catalog, row.delete_file_id)),
-        &versionstamped_value(&row.encode(), DELETE_FILE_END_ORDER_BYTES_OFFSET)?,
+        &versionstamped_value(&row.encode(), DeleteFileRow::END_ORDER_BYTES_OFFSET)?,
         MutationType::SetVersionstampedValue,
     );
-    if let Some(key) = delete_file_timeline_key_for_row(kv, catalog, row)? {
+    if let Some(key) = timeline_key {
         trx.atomic_op(
-            &kv.namespaced_key(&key),
-            &versionstamped_value(&row.encode(), DELETE_FILE_END_ORDER_BYTES_OFFSET)?,
+            &kv.namespaced_key(key),
+            &versionstamped_value(&row.encode(), DeleteFileRow::END_ORDER_BYTES_OFFSET)?,
             MutationType::SetVersionstampedValue,
         );
     }
@@ -630,26 +588,10 @@ fn stage_close_current_delete_file(
     trx: &foundationdb::Transaction,
     catalog: crate::CatalogId,
     table_id: TableId,
+    current: &CurrentDeleteFile,
     next_delete_file: &DeleteFileRow,
-) -> CatalogResult<Option<crate::CatalogOrderId>> {
-    let Some(pointer) = crate::fdb_runtime::wait_for_fdb(
-        "wait.fdb.get",
-        trx.get(
-            &kv.namespaced_key(&current_delete_file_key(
-                catalog,
-                next_delete_file.data_file_id,
-            )),
-            false,
-        ),
-    )
-    .map_err(map_fdb_error)?
-    else {
-        return Ok(None);
-    };
-    let mut row = match DeleteFileRow::decode(pointer.deref()) {
-        Ok(row) => row,
-        Err(_) => load_delete_file(kv, catalog, decode_delete_file_id(pointer.deref())?)?,
-    };
+) -> CatalogResult<crate::CatalogOrderId> {
+    let mut row = current.row.clone();
     if row.delete_file_id == next_delete_file.delete_file_id {
         return Err(CatalogError::InvalidMutation(format!(
             "delete file {} is already current",
@@ -660,13 +602,13 @@ fn stage_close_current_delete_file(
     row.validity.end_order = Some(incomplete_order());
     trx.atomic_op(
         &kv.namespaced_key(&delete_file_key(catalog, row.delete_file_id)),
-        &versionstamped_value(&row.encode(), DELETE_FILE_END_ORDER_BYTES_OFFSET)?,
+        &versionstamped_value(&row.encode(), DeleteFileRow::END_ORDER_BYTES_OFFSET)?,
         MutationType::SetVersionstampedValue,
     );
-    if let Some(key) = delete_file_timeline_key_for_row(kv, catalog, &row)? {
+    if let Some(key) = &current.timeline_key {
         trx.atomic_op(
-            &kv.namespaced_key(&key),
-            &versionstamped_value(&row.encode(), DELETE_FILE_END_ORDER_BYTES_OFFSET)?,
+            &kv.namespaced_key(key),
+            &versionstamped_value(&row.encode(), DeleteFileRow::END_ORDER_BYTES_OFFSET)?,
             MutationType::SetVersionstampedValue,
         );
     }
@@ -683,7 +625,7 @@ fn stage_close_current_delete_file(
         &scheduled_delete_file_cleanup_key(catalog, row.delete_file_id),
         &encode_scheduled_delete_cleanup_value(table_id, current_timestamp_micros()),
     )?;
-    Ok(Some(inherited_begin_order))
+    Ok(inherited_begin_order)
 }
 
 fn delete_file_end_key_order_offset(catalog: crate::CatalogId, table_id: TableId) -> usize {
@@ -700,46 +642,70 @@ fn inline_file_deletion_key_order_offset(
     inline_file_deletion_file_prefix(catalog, table_id, data_file_id).len()
 }
 
-fn load_delete_file(
-    kv: &FdbOrderedCatalogKv,
-    catalog: crate::CatalogId,
-    delete_file_id: DeleteFileId,
-) -> CatalogResult<DeleteFileRow> {
-    let Some(value) = kv.get(&delete_file_key(catalog, delete_file_id))? else {
-        return Err(CatalogError::NotFound("delete file"));
-    };
-    DeleteFileRow::decode(&value)
+/// A current delete file, and its key in the timeline of its data file.
+pub(crate) struct CurrentDeleteFile {
+    pub(crate) row: DeleteFileRow,
+    timeline_key: Option<Vec<u8>>,
 }
 
-fn delete_file_timeline_key_for_row(
-    kv: &impl OrderedCatalogKv,
-    catalog: crate::CatalogId,
-    row: &DeleteFileRow,
-) -> CatalogResult<Option<Vec<u8>>> {
-    for item in kv.scan_prefix(
-        &delete_file_timeline_prefix(catalog, row.data_file_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        let delete_file_id = match DeleteFileRow::decode(&item.value) {
-            Ok(existing) => existing.delete_file_id,
-            Err(_) => decode_delete_file_id(&item.value)?,
-        };
-        if delete_file_id == row.delete_file_id {
-            return Ok(Some(item.key));
+impl CurrentDeleteFile {
+    /// Reads the current delete files of `data_file_ids` in the transaction,
+    /// so that those which this commit already changed are found changed.
+    pub(crate) fn fetch(
+        kv: &FdbOrderedCatalogKv,
+        trx: &foundationdb::Transaction,
+        catalog: crate::CatalogId,
+        data_file_ids: &BTreeSet<DataFileId>,
+    ) -> CatalogResult<BTreeMap<DataFileId, Self>> {
+        let keys = data_file_ids
+            .iter()
+            .map(|id| current_delete_file_key(catalog, *id))
+            .collect::<Vec<_>>();
+        let rows = kv
+            .fetch_transaction_values(trx, &keys)?
+            .into_iter()
+            .flatten()
+            .map(|value| DeleteFileRow::decode(&value))
+            .collect::<CatalogResult<Vec<_>>>()?;
+        Ok(Self::with_timeline_keys(kv, catalog, rows)?
+            .into_iter()
+            .map(|file| (file.row.data_file_id, file))
+            .collect())
+    }
+
+    pub(crate) fn with_timeline_keys(
+        kv: &impl OrderedCatalogKv,
+        catalog: crate::CatalogId,
+        rows: Vec<DeleteFileRow>,
+    ) -> CatalogResult<Vec<Self>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
+        let ranges = rows
+            .iter()
+            .map(|row| {
+                let start = delete_file_timeline_prefix(catalog, row.data_file_id);
+                CatalogReadRange {
+                    end: prefix_end(&start),
+                    start,
+                    direction: RangeDirection::Forward,
+                    limit: usize::MAX,
+                }
+            })
+            .collect::<Vec<_>>();
+        rows.into_iter()
+            .zip(kv.read_set(&[], &ranges)?.ranges)
+            .map(|(row, timeline)| {
+                let mut timeline_key = None;
+                for item in timeline {
+                    let id = DeleteFileRow::decode(&item.value)?.delete_file_id;
+                    if id == row.delete_file_id {
+                        timeline_key = Some(item.key);
+                        break;
+                    }
+                }
+                Ok(Self { row, timeline_key })
+            })
+            .collect()
     }
-    Ok(None)
-}
-
-fn decode_delete_file_id(bytes: &[u8]) -> CatalogResult<DeleteFileId> {
-    if bytes.len() != 8 {
-        return Err(CatalogError::Decode(format!(
-            "delete file id pointer must be 8 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(DeleteFileId(u64::from_be_bytes(bytes.try_into().map_err(
-        |_| CatalogError::Decode("delete file id pointer is truncated".to_owned()),
-    )?)))
 }

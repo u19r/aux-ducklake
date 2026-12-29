@@ -98,12 +98,17 @@ fn mirrors_checkpoint_ducklake_test_checkpoint_compaction_keeps_current_files_an
     commit_data_mutation(
         &mut kv,
         catalog,
-        vec![data_file(1, t, 0, 5)],
+        vec![
+            data_file(1, t, 0, 5)
+                .with_begin_order(t_inline.order)
+                .with_max_partial_order(Some(t_inline.order)),
+        ],
         Vec::new(),
         &[InlineTableFlush::new(t, schema, t_inline.sequence)],
     )
     .unwrap();
 
+    commit_append_data_files(&mut kv, catalog, vec![data_file(5, t, 5, 2)]).unwrap();
     commit_append_data_files(&mut kv, catalog, vec![data_file(2, t2, 0, 100)]).unwrap();
     commit_data_mutation_with_file_partitions_and_inline_deletes(
         &mut kv,
@@ -120,7 +125,7 @@ fn mirrors_checkpoint_ducklake_test_checkpoint_compaction_keeps_current_files_an
         catalog,
         RewriteDeleteCompaction {
             source_file_ids: vec![DataFileId(2)],
-            new_files: vec![data_file(3, t2, 98, 2)],
+            new_files: vec![compacted_file(3, t2, 2)],
             partition_values: Vec::new(),
             file_column_stats: Vec::new(),
         },
@@ -130,8 +135,8 @@ fn mirrors_checkpoint_ducklake_test_checkpoint_compaction_keeps_current_files_an
         &mut kv,
         catalog,
         MergeAdjacentCompaction {
-            source_file_ids: vec![DataFileId(1), DataFileId(3)],
-            new_files: vec![data_file(4, t, 0, 7)],
+            source_file_ids: vec![DataFileId(1), DataFileId(5)],
+            new_files: vec![compacted_file(4, t, 7)],
             partition_values: Vec::new(),
             file_column_stats: Vec::new(),
         },
@@ -139,57 +144,60 @@ fn mirrors_checkpoint_ducklake_test_checkpoint_compaction_keeps_current_files_an
     .unwrap();
 
     let current_t = list_current_data_files_with_deletes(&kv, catalog, t).unwrap();
-    let old_data = list_old_data_files_for_cleanup(&kv, catalog).unwrap();
-    let old_deletes = list_old_delete_files_for_cleanup(&kv, catalog).unwrap();
+    assert_eq!(current_t.len(), 1);
     assert_eq!(current_t[0].data_file.data_file_id, DataFileId(4));
-    assert!(
-        old_data
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(1))
-    );
-    assert!(
-        old_data
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(2))
-    );
-    assert!(
-        old_data
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(3))
-    );
-    assert!(
-        old_deletes
-            .iter()
-            .any(|row| row.delete_file.delete_file_id.0 == 1)
-    );
+    let current_t2 = list_current_data_files_with_deletes(&kv, catalog, t2).unwrap();
+    assert_eq!(current_t2.len(), 1);
+    assert_eq!(current_t2[0].data_file.data_file_id, DataFileId(3));
+    // Earlier snapshots read the merged file, but still need the rewritten one.
+    assert_eq!(cleanup_ids(&kv, catalog), (vec![1, 5], Vec::new()));
 
-    let latest = latest_snapshot(&kv, catalog).unwrap().unwrap();
-    let expirable = list_snapshots(&kv, catalog)
+    expire_all_but_latest_snapshot(&mut kv, catalog);
+
+    assert_eq!(
+        cleanup_ids(&kv, catalog),
+        (vec![1, 2, 5], vec![1]),
+        "rewrite-delete should keep delete file metadata discoverable for cleanup"
+    );
+}
+
+/// The data files and delete files that a cleanup would remove.
+fn cleanup_ids(kv: &FakeOrderedCatalogKv, catalog: CatalogId) -> (Vec<u64>, Vec<u64>) {
+    let mut data_files = list_old_data_files_for_cleanup(kv, catalog)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.data_file_id.0)
+        .collect::<Vec<_>>();
+    data_files.sort_unstable();
+    let delete_files = list_old_delete_files_for_cleanup(kv, catalog)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.delete_file.delete_file_id.0)
+        .collect();
+    (data_files, delete_files)
+}
+
+fn expire_all_but_latest_snapshot(kv: &mut FakeOrderedCatalogKv, catalog: CatalogId) {
+    let latest = latest_snapshot(kv, catalog).unwrap().unwrap();
+    let expirable = list_snapshots(kv, catalog)
         .unwrap()
         .into_iter()
         .filter(|snapshot| snapshot.order < latest.order)
         .map(|snapshot| snapshot.sequence)
         .collect::<Vec<_>>();
-    expire_snapshots(&mut kv, catalog, &expirable).unwrap();
+    expire_snapshots(kv, catalog, &expirable).unwrap();
+}
 
-    let old_data = list_old_data_files_for_cleanup(&kv, catalog).unwrap();
-    let old_deletes = list_old_delete_files_for_cleanup(&kv, catalog).unwrap();
-    assert!(
-        old_data
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(1))
-    );
-    assert!(
-        old_data
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(2))
-    );
-    assert!(
-        old_deletes
-            .iter()
-            .any(|row| row.delete_file.delete_file_id.0 == 1),
-        "rewrite-delete should keep delete file metadata discoverable for cleanup"
-    );
+/// A compaction does not know the first row id of its output.
+fn compacted_file(id: u64, table: TableId, record_count: u64) -> DataFileRow {
+    DataFileRow::new(
+        DataFileId(id),
+        table,
+        format!("main/table-{}/file-{id}.parquet", table.0),
+        record_count,
+        1024,
+        CatalogOrderId::uuid_v7(0),
+    )
 }
 
 #[test]
@@ -344,7 +352,7 @@ fn mirrors_cleanup_old_files_test_compaction_cleanup_drains_scheduled_files() {
         catalog,
         RewriteDeleteCompaction {
             source_file_ids: vec![DataFileId(1)],
-            new_files: vec![data_file(4, table, 2, 1)],
+            new_files: vec![compacted_file(4, table, 1)],
             partition_values: Vec::new(),
             file_column_stats: Vec::new(),
         },
@@ -355,12 +363,15 @@ fn mirrors_cleanup_old_files_test_compaction_cleanup_drains_scheduled_files() {
         catalog,
         MergeAdjacentCompaction {
             source_file_ids: vec![DataFileId(2), DataFileId(3), DataFileId(4)],
-            new_files: vec![data_file(5, table, 2, 5)],
+            new_files: vec![compacted_file(5, table, 5)],
             partition_values: Vec::new(),
             file_column_stats: Vec::new(),
         },
     )
     .unwrap();
+
+    assert_eq!(cleanup_ids(&kv, catalog), (vec![2, 3, 4], Vec::new()));
+    expire_all_but_latest_snapshot(&mut kv, catalog);
 
     let old_data = list_old_data_files_for_cleanup(&kv, catalog).unwrap();
     let old_delete = list_old_delete_files_for_cleanup(&kv, catalog).unwrap();

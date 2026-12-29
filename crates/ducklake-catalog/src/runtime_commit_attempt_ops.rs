@@ -1,13 +1,16 @@
 use crate::{
     CatalogError, CatalogResult, CommitAttemptId, DuckLakeSnapshotId, SnapshotCommitMetadata,
-    runtime_object_ops::{CHANGE_VIEW_COMMENT, CREATE_VIEWS, DROP_VIEWS, RENAME_VIEWS},
+    runtime_object_ops::{
+        CHANGE_VIEW_COMMENT, CREATE_MACROS, CREATE_VIEWS, DROP_MACROS, DROP_TABLES, DROP_VIEWS,
+        RENAME_VIEWS,
+    },
     runtime_schema_change_payload::{
-        ADD_COLUMNS, CHANGE_COLUMN_DEFAULTS, CHANGE_COLUMN_TYPES, CHANGE_COMMENTS,
-        CHANGE_PARTITION_KEYS, CHANGE_SORT_KEYS, DROP_COLUMNS, RENAME_COLUMNS, RENAME_TABLES,
+        CHANGE_COMMENTS, CHANGE_PARTITION_KEYS, CHANGE_SORT_KEYS, DROP_COLUMNS, RENAME_TABLES,
+        WRITE_COLUMNS,
     },
     runtime_schema_ops::{CREATE_SCHEMAS, DROP_SCHEMAS},
     runtime_snapshot_range::ProposedCommitSnapshot,
-    runtime_table_ops::{CREATE_TABLES, REPLACE_TABLES},
+    runtime_table_ops::CREATE_TABLES,
     runtime_trace::RuntimeSpan,
 };
 
@@ -20,10 +23,17 @@ pub(crate) struct RuntimeCommitAttemptIntent {
     pub(crate) proposed_commit_snapshot: ProposedCommitSnapshot,
     pub(crate) recovery_attempt_id: Option<CommitAttemptId>,
     pub(crate) commit_metadata: SnapshotCommitMetadata,
+    /// DuckLake also counts changes that cancel out within a transaction.
+    pub(crate) schema_changed: bool,
     pub(crate) metadata_intents: Vec<RuntimeMetadataIntent>,
     pub(crate) compaction_intents: Vec<RuntimeCompactionIntent>,
     pub(crate) data_mutation_payload: Vec<u8>,
     pub(crate) inline_payloads: Vec<RuntimeInlineIntent>,
+    pub(crate) column_mapping_payload: Vec<u8>,
+    pub(crate) config_option_payload: Vec<u8>,
+    pub(crate) reserved_id_payload: Vec<u8>,
+    /// Snapshots that expire with this commit.
+    pub(crate) expired_snapshots: Vec<crate::snapshot_expiry::SnapshotRange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,15 +47,14 @@ pub(crate) enum RuntimeMetadataOperation {
     CreateSchemas,
     DropSchemas,
     CreateTables,
-    ReplaceTables,
+    DropTables,
     CreateViews,
     DropViews,
     RenameViews,
-    AddColumns,
-    RenameColumns,
+    CreateMacros,
+    DropMacros,
+    WriteColumns,
     RenameTables,
-    ChangeColumnDefaults,
-    ChangeColumnTypes,
     ChangeComments,
     ChangeViewComment,
     DropColumns,
@@ -59,15 +68,14 @@ impl RuntimeMetadataOperation {
             CREATE_SCHEMAS => Ok(Self::CreateSchemas),
             DROP_SCHEMAS => Ok(Self::DropSchemas),
             CREATE_TABLES => Ok(Self::CreateTables),
-            REPLACE_TABLES => Ok(Self::ReplaceTables),
+            DROP_TABLES => Ok(Self::DropTables),
+            CREATE_MACROS => Ok(Self::CreateMacros),
+            DROP_MACROS => Ok(Self::DropMacros),
             CREATE_VIEWS => Ok(Self::CreateViews),
             DROP_VIEWS => Ok(Self::DropViews),
             RENAME_VIEWS => Ok(Self::RenameViews),
-            ADD_COLUMNS => Ok(Self::AddColumns),
-            RENAME_COLUMNS => Ok(Self::RenameColumns),
+            WRITE_COLUMNS => Ok(Self::WriteColumns),
             RENAME_TABLES => Ok(Self::RenameTables),
-            CHANGE_COLUMN_DEFAULTS => Ok(Self::ChangeColumnDefaults),
-            CHANGE_COLUMN_TYPES => Ok(Self::ChangeColumnTypes),
             CHANGE_COMMENTS => Ok(Self::ChangeComments),
             CHANGE_VIEW_COMMENT => Ok(Self::ChangeViewComment),
             DROP_COLUMNS => Ok(Self::DropColumns),
@@ -84,15 +92,14 @@ impl RuntimeMetadataOperation {
             Self::CreateSchemas => CREATE_SCHEMAS,
             Self::DropSchemas => DROP_SCHEMAS,
             Self::CreateTables => CREATE_TABLES,
-            Self::ReplaceTables => REPLACE_TABLES,
+            Self::DropTables => DROP_TABLES,
+            Self::CreateMacros => CREATE_MACROS,
+            Self::DropMacros => DROP_MACROS,
             Self::CreateViews => CREATE_VIEWS,
             Self::DropViews => DROP_VIEWS,
             Self::RenameViews => RENAME_VIEWS,
-            Self::AddColumns => ADD_COLUMNS,
-            Self::RenameColumns => RENAME_COLUMNS,
+            Self::WriteColumns => WRITE_COLUMNS,
             Self::RenameTables => RENAME_TABLES,
-            Self::ChangeColumnDefaults => CHANGE_COLUMN_DEFAULTS,
-            Self::ChangeColumnTypes => CHANGE_COLUMN_TYPES,
             Self::ChangeComments => CHANGE_COMMENTS,
             Self::ChangeViewComment => CHANGE_VIEW_COMMENT,
             Self::DropColumns => DROP_COLUMNS,
@@ -167,19 +174,24 @@ impl RuntimeCompactionOperation {
     }
 }
 
-mod metadata_conflicts;
+pub(crate) mod metadata_conflicts;
 mod orchestration;
 mod parsing;
 mod payload_remap;
 mod table_assembly;
 pub(crate) mod table_commit;
 
+#[cfg(any(test, feature = "foundationdb"))]
 use metadata_conflicts::*;
 pub(crate) use orchestration::*;
 pub(crate) use parsing::*;
+#[cfg(feature = "foundationdb")]
+pub(crate) use payload_remap::ReservedIds;
 use payload_remap::*;
 use table_assembly::*;
 use table_commit::*;
+#[cfg(all(test, feature = "foundationdb"))]
+mod atomicity_tests;
 #[cfg(test)]
 #[path = "runtime_commit_attempt_ops_tests.rs"]
 mod runtime_commit_attempt_ops_tests;

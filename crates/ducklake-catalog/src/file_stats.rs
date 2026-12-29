@@ -10,11 +10,12 @@ use crate::{
     DataFileId, DataFileRow, KvBatch, MutableCatalogKv, OrderedCatalogKv, RangeDirection, TableId,
     immutable_file_metadata::immutable_data_file_metadata_batch,
     keys::{
-        KeyFamily, catalog_file_stats_version_key, family_prefix,
-        file_column_stats_data_file_prefix, file_column_stats_key, file_column_stats_lookup_key,
-        file_column_stats_lookup_prefix, prefix_end, table_file_stats_version_key,
+        KeyFamily, family_prefix, file_column_stats_data_file_prefix, file_column_stats_key,
+        prefix_end, table_file_stats_version_key,
     },
     lru_cache::LruCache,
+    retyped_file_bounds::restate_retyped_file_bounds,
+    row_codec::{RowReader, RowWriter},
     runtime_metrics::RuntimeMetricStage,
 };
 
@@ -45,15 +46,26 @@ pub struct FileColumnStatsRow {
     pub data_file_id: DataFileId,
     pub table_id: TableId,
     pub column_id: ColumnId,
+    /// Values that are not NULL. Without it, a zero `null_count` is unknown.
     pub value_count: Option<u64>,
     pub null_count: u64,
+    /// Bounds of the values that are not NaN.
     pub min_value: Option<String>,
     pub max_value: Option<String>,
     pub extra_stats: Option<String>,
+    pub contains_nan: Option<bool>,
+    pub exact_bounds: ExactBounds,
+}
+
+/// Which bounds are values of the file rather than limits around them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExactBounds {
+    pub min: bool,
+    pub max: bool,
 }
 
 impl FileColumnStatsRow {
-    const VERSION: u8 = 3;
+    const VERSION: u8 = 5;
 
     #[must_use]
     pub fn new(
@@ -73,6 +85,8 @@ impl FileColumnStatsRow {
             min_value,
             max_value,
             extra_stats: None,
+            contains_nan: None,
+            exact_bounds: ExactBounds::default(),
         }
     }
 
@@ -89,27 +103,44 @@ impl FileColumnStatsRow {
     }
 
     #[must_use]
+    pub fn with_contains_nan(mut self, contains_nan: Option<bool>) -> Self {
+        self.contains_nan = contains_nan;
+        self
+    }
+
+    #[must_use]
+    pub fn with_exact_bounds(mut self, exact_bounds: ExactBounds) -> Self {
+        self.exact_bounds = exact_bounds;
+        self
+    }
+
+    /// The number of NULLs, unless the writer did not count them.
+    #[must_use]
+    pub fn known_null_count(&self) -> Option<u64> {
+        known_null_count(self.value_count, self.null_count)
+    }
+
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(Self::VERSION);
-        out.extend_from_slice(&self.data_file_id.0.to_be_bytes());
-        out.extend_from_slice(&self.table_id.0.to_be_bytes());
-        out.extend_from_slice(&self.column_id.0.to_be_bytes());
-        match self.value_count {
-            Some(value_count) => {
-                out.push(1);
-                out.extend_from_slice(&value_count.to_be_bytes());
-            }
-            None => {
-                out.push(0);
-                out.extend_from_slice(&0_u64.to_be_bytes());
-            }
+        let values = [&self.min_value, &self.max_value, &self.extra_stats];
+        let text_len = values
+            .iter()
+            .filter_map(|value| value.as_ref())
+            .map(|value| 5 + value.len())
+            .sum::<usize>();
+        let mut out = RowWriter::new(Self::VERSION, 32 + text_len);
+        out.flags([encode_flags(self)]);
+        out.number(self.data_file_id.0);
+        out.number(self.table_id.0);
+        out.number(self.column_id.0);
+        if let Some(value_count) = self.value_count {
+            out.number(value_count);
         }
-        out.extend_from_slice(&self.null_count.to_be_bytes());
-        encode_optional_string(&mut out, self.min_value.as_deref());
-        encode_optional_string(&mut out, self.max_value.as_deref());
-        encode_optional_string(&mut out, self.extra_stats.as_deref());
-        out
+        out.number(self.null_count);
+        for value in values.into_iter().flatten() {
+            out.text(value);
+        }
+        out.finish()
     }
 
     pub fn decode(bytes: &[u8]) -> CatalogResult<Self> {
@@ -126,63 +157,66 @@ pub(crate) struct FileColumnStatsRef<'a> {
     pub min_value: Option<&'a str>,
     pub max_value: Option<&'a str>,
     pub extra_stats: Option<&'a str>,
+    pub contains_nan: Option<bool>,
+    pub exact_bounds: ExactBounds,
+}
+
+pub(crate) fn known_null_count(value_count: Option<u64>, null_count: u64) -> Option<u64> {
+    (value_count.is_some() || null_count > 0).then_some(null_count)
+}
+
+const HAS_CONTAINS_NAN: u8 = 1;
+const CONTAINS_NAN: u8 = 1 << 1;
+const EXACT_MIN: u8 = 1 << 2;
+const EXACT_MAX: u8 = 1 << 3;
+const HAS_VALUE_COUNT: u8 = 1 << 4;
+const HAS_MIN: u8 = 1 << 5;
+const HAS_MAX: u8 = 1 << 6;
+const HAS_EXTRA_STATS: u8 = 1 << 7;
+
+fn encode_flags(row: &FileColumnStatsRow) -> u8 {
+    [
+        (row.contains_nan.is_some(), HAS_CONTAINS_NAN),
+        (row.contains_nan == Some(true), CONTAINS_NAN),
+        (row.exact_bounds.min, EXACT_MIN),
+        (row.exact_bounds.max, EXACT_MAX),
+        (row.value_count.is_some(), HAS_VALUE_COUNT),
+        (row.min_value.is_some(), HAS_MIN),
+        (row.max_value.is_some(), HAS_MAX),
+        (row.extra_stats.is_some(), HAS_EXTRA_STATS),
+    ]
+    .into_iter()
+    .filter(|(is_set, _)| *is_set)
+    .fold(0, |flags, (_, flag)| flags | flag)
 }
 
 impl<'a> FileColumnStatsRef<'a> {
     pub(crate) fn decode(bytes: &'a [u8]) -> CatalogResult<Self> {
-        let (version, fixed_len) = validate_stats_row_layout(bytes)?;
-        let value_count = if version >= 2 {
-            decode_optional_u64(bytes, 25, "value count")?
-        } else {
-            None
+        let mut row = RowReader::new(bytes, FileColumnStatsRow::VERSION, "file column stats")?;
+        let [flags] = row.flags()?;
+        let has = |flag: u8| flags & flag != 0;
+        let stats = Self {
+            data_file_id: DataFileId(row.number("data file id")?),
+            table_id: TableId(row.number("table id")?),
+            column_id: ColumnId(row.number("column id")?),
+            value_count: has(HAS_VALUE_COUNT)
+                .then(|| row.number("value count"))
+                .transpose()?,
+            null_count: row.number("null count")?,
+            min_value: has(HAS_MIN).then(|| row.text("min value")).transpose()?,
+            max_value: has(HAS_MAX).then(|| row.text("max value")).transpose()?,
+            extra_stats: has(HAS_EXTRA_STATS)
+                .then(|| row.text("extra stats"))
+                .transpose()?,
+            contains_nan: has(HAS_CONTAINS_NAN).then(|| has(CONTAINS_NAN)),
+            exact_bounds: ExactBounds {
+                min: has(EXACT_MIN),
+                max: has(EXACT_MAX),
+            },
         };
-        let (min_value, offset) = decode_optional_string(bytes, fixed_len, "min value")?;
-        let (max_value, offset) = decode_optional_string(bytes, offset, "max value")?;
-        let (extra_stats, offset) = if version >= 3 {
-            decode_optional_string(bytes, offset, "extra stats")?
-        } else {
-            (None, offset)
-        };
-        if offset != bytes.len() {
-            return Err(CatalogError::Decode(format!(
-                "file column stats row has {} trailing bytes",
-                bytes.len() - offset
-            )));
-        }
-        Ok(Self {
-            data_file_id: DataFileId(decode_u64(&bytes[1..9], "data file id")?),
-            table_id: TableId(decode_u64(&bytes[9..17], "table id")?),
-            column_id: ColumnId(decode_u64(&bytes[17..25], "column id")?),
-            value_count,
-            null_count: decode_u64(&bytes[fixed_len - 8..fixed_len], "null count")?,
-            min_value,
-            max_value,
-            extra_stats,
-        })
+        row.finish()?;
+        Ok(stats)
     }
-}
-
-fn validate_stats_row_layout(bytes: &[u8]) -> CatalogResult<(u8, usize)> {
-    let version = bytes
-        .first()
-        .copied()
-        .ok_or_else(|| CatalogError::Decode("file column stats row is empty".to_owned()))?;
-    let fixed_len = match version {
-        1 => 1 + 8 + 8 + 8 + 8,
-        2 | 3 => 1 + 8 + 8 + 8 + 9 + 8,
-        other => {
-            return Err(CatalogError::Decode(format!(
-                "unsupported file column stats row version {other}"
-            )));
-        }
-    };
-    if bytes.len() < fixed_len {
-        return Err(CatalogError::Decode(format!(
-            "file column stats row is too short: {} bytes",
-            bytes.len()
-        )));
-    }
-    Ok((version, fixed_len))
 }
 
 impl From<FileColumnStatsRef<'_>> for FileColumnStatsRow {
@@ -196,6 +230,8 @@ impl From<FileColumnStatsRef<'_>> for FileColumnStatsRow {
             min_value: row.min_value.map(str::to_owned),
             max_value: row.max_value.map(str::to_owned),
             extra_stats: row.extra_stats.map(str::to_owned),
+            contains_nan: row.contains_nan,
+            exact_bounds: row.exact_bounds,
         }
     }
 }
@@ -211,6 +247,8 @@ impl<'a> From<&'a FileColumnStatsRow> for FileColumnStatsRef<'a> {
             min_value: row.min_value.as_deref(),
             max_value: row.max_value.as_deref(),
             extra_stats: row.extra_stats.as_deref(),
+            contains_nan: row.contains_nan,
+            exact_bounds: row.exact_bounds,
         }
     }
 }
@@ -282,14 +320,9 @@ pub(crate) fn stage_file_column_stats(
     catalog: CatalogId,
     row: &FileColumnStatsRow,
 ) {
-    let encoded = row.encode();
     batch.put(
         file_column_stats_key(catalog, row.data_file_id, row.column_id),
-        encoded.clone(),
-    );
-    batch.put(
-        file_column_stats_lookup_key(catalog, row.table_id, row.column_id, row.data_file_id),
-        encoded,
+        row.encode(),
     );
 }
 
@@ -302,7 +335,6 @@ pub(crate) fn stage_table_file_stats_versions_for_rows(
     if rows.is_empty() {
         return;
     }
-    stage_catalog_file_stats_version(batch, catalog, version);
     let mut table_ids = BTreeSet::new();
     for row in rows {
         table_ids.insert(row.table_id);
@@ -310,17 +342,6 @@ pub(crate) fn stage_table_file_stats_versions_for_rows(
     for table_id in table_ids {
         stage_table_file_stats_version(batch, catalog, table_id, version);
     }
-}
-
-pub(crate) fn stage_catalog_file_stats_version(
-    batch: &mut KvBatch,
-    catalog: CatalogId,
-    version: CatalogOrderId,
-) {
-    batch.put(
-        catalog_file_stats_version_key(catalog),
-        version.as_bytes().to_vec(),
-    );
 }
 
 pub(crate) fn stage_table_file_stats_version(
@@ -341,19 +362,8 @@ pub fn list_file_column_stats_for_table_column(
     table_id: TableId,
     column_id: ColumnId,
 ) -> CatalogResult<Vec<FileColumnStatsRow>> {
-    let started = RuntimeMetricStage::start();
-    let mut rows = Vec::new();
-    for item in kv.scan_prefix(
-        &file_column_stats_lookup_prefix(catalog, table_id, column_id),
-        RangeDirection::Forward,
-        usize::MAX,
-    )? {
-        rows.push(FileColumnStatsRow::decode(&item.value)?);
-    }
-    record_runtime_method_stage(
-        "method.file_stats.list_file_column_stats_for_table_column",
-        started,
-    );
+    let mut rows = list_file_column_stats(kv, catalog)?;
+    rows.retain(|row| row.table_id == table_id && row.column_id == column_id);
     Ok(rows)
 }
 
@@ -399,6 +409,7 @@ pub(crate) fn list_file_column_stats_for_data_file_ids(
     rows.extend(load_missing_file_column_stats_for_data_file_ids(
         kv, catalog, missing,
     )?);
+    restate_retyped_file_bounds(kv, catalog, &mut rows)?;
     rows.sort_by_key(|row| (row.table_id.0, row.data_file_id.0, row.column_id.0));
     record_runtime_method_stage(
         "method.file_stats.list_file_column_stats_for_data_file_ids",
@@ -430,6 +441,7 @@ pub(crate) fn list_file_column_stats_for_data_file_columns(
     rows.extend(load_missing_file_column_stats_for_data_file_columns(
         kv, catalog, missing,
     )?);
+    restate_retyped_file_bounds(kv, catalog, &mut rows)?;
     rows.sort_by_key(|row| (row.table_id.0, row.data_file_id.0, row.column_id.0));
     Ok(rows)
 }
@@ -605,6 +617,7 @@ pub(crate) fn list_file_column_stats_for_data_files(
             0,
         );
     }
+    restate_retyped_file_bounds(kv, catalog, &mut rows)?;
     rows.sort_by_key(|row| (row.table_id.0, row.data_file_id.0, row.column_id.0));
     record_runtime_method_stage(
         "method.file_stats.list_file_column_stats_for_data_files",
@@ -937,85 +950,6 @@ fn file_column_stats_data_file_id_from_key(
     Ok(DataFileId(u64::from_be_bytes(bytes)))
 }
 
-fn encode_optional_string(out: &mut Vec<u8>, value: Option<&str>) {
-    match value {
-        Some(value) => {
-            out.push(1);
-            let bytes = value.as_bytes();
-            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-            out.extend_from_slice(bytes);
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0_u32.to_be_bytes());
-        }
-    }
-}
-
-fn decode_optional_string<'a>(
-    bytes: &'a [u8],
-    offset: usize,
-    field: &str,
-) -> CatalogResult<(Option<&'a str>, usize)> {
-    if bytes.len() < offset + 5 {
-        return Err(CatalogError::Decode(format!("{field} is truncated")));
-    }
-    let present = bytes[offset];
-    let len_start = offset + 1;
-    let value_start = len_start + 4;
-    let len = u32::from_be_bytes(
-        bytes[len_start..value_start]
-            .try_into()
-            .map_err(|_| CatalogError::Decode(format!("{field} length is truncated")))?,
-    ) as usize;
-    let value_end = value_start + len;
-    if bytes.len() < value_end {
-        return Err(CatalogError::Decode(format!("{field} bytes are truncated")));
-    }
-    let value = match present {
-        0 if len == 0 => None,
-        0 => {
-            return Err(CatalogError::Decode(format!(
-                "{field} absent marker has nonzero length"
-            )));
-        }
-        1 => Some(
-            std::str::from_utf8(&bytes[value_start..value_end])
-                .map_err(|err| CatalogError::Decode(format!("{field} is not utf8: {err}")))?,
-        ),
-        other => {
-            return Err(CatalogError::Decode(format!(
-                "{field} marker is invalid: {other}"
-            )));
-        }
-    };
-    Ok((value, value_end))
-}
-
-fn decode_optional_u64(bytes: &[u8], offset: usize, field: &str) -> CatalogResult<Option<u64>> {
-    if bytes.len() < offset + 9 {
-        return Err(CatalogError::Decode(format!("{field} is truncated")));
-    }
-    let present = bytes[offset];
-    let value = decode_u64(&bytes[offset + 1..offset + 9], field)?;
-    match present {
-        0 if value == 0 => Ok(None),
-        0 => Err(CatalogError::Decode(format!(
-            "{field} absent marker has nonzero value"
-        ))),
-        1 => Ok(Some(value)),
-        other => Err(CatalogError::Decode(format!(
-            "{field} marker is invalid: {other}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 #[path = "file_stats_tests.rs"]
 mod file_stats_tests;
-
-fn decode_u64(bytes: &[u8], field: &str) -> CatalogResult<u64> {
-    Ok(u64::from_be_bytes(bytes.try_into().map_err(|_| {
-        CatalogError::Decode(format!("{field} is truncated"))
-    })?))
-}

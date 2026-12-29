@@ -5,31 +5,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::*;
 use crate::{
     CatalogId, CatalogOrderId, ColumnId, DataFileId, DataFileRow, DeleteFileId, DeleteFileRow,
-    FakeOrderedCatalogKv, FilePartitionValueRow, InlineTableFlush, InlinedTableRow, KvBatch,
-    MacroId, MetadataSettingRow, PartitionKeyIndex, RawSnapshotSequence, SchemaId, SnapshotRow,
-    TableColumnRow, TableId, TableRow, list_data_files_at, load_macro_at, load_schema_at,
-    load_table_at, load_view_at, register_file_partition_value,
+    FakeOrderedCatalogKv, InlineTableFlush, InlinedTableRow, KvBatch, MacroId, MetadataSettingRow,
+    RawSnapshotSequence, SchemaId, SnapshotRow, TableColumnRow, TableId, TableRow,
+    list_data_files_at, load_macro_at, load_schema_at, load_table_at, load_view_at,
     runtime_protocol::{RuntimeCatalogBackend, RuntimeRequest},
     set_metadata_setting,
     store::stage_snapshot,
 };
-
-#[test]
-fn mutating_runtime_operation_rejects_page_continuation_before_execution() {
-    let request = RuntimeRequest::new(
-        "ffi-mutation-page",
-        RuntimeCatalogBackend::FoundationDb,
-        "CommitAttempt",
-        Vec::new(),
-    )
-    .unwrap()
-    .with_page(1, "a".repeat(64))
-    .unwrap();
-
-    let error = runtime_response_from_request((&request).into()).unwrap_err();
-
-    assert!(error.to_string().contains("cannot be paginated"));
-}
 
 #[test]
 fn given_cached_read_context_when_mutation_fails_then_retry_reads_latest_snapshot() {
@@ -132,14 +114,14 @@ fn ffi_resolve_catalog_id_returns_namespaced_foundationdb_identity() {
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(99),
         "ResolveCatalogId",
-        "metadata_path=/tmp/a.duckdb\nmetadata_database=metadata_a\nmetadata_schema=\n".to_owned(),
+        "metadata_path=/tmp/a.duckdb\nmetadata_schema=\n".to_owned(),
     );
     let second = runtime_request_payload_for_catalog(
         "ffi-resolve-fdb-identity-b",
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(100),
         "ResolveCatalogId",
-        "metadata_path=/tmp/b.duckdb\nmetadata_database=metadata_b\nmetadata_schema=\n".to_owned(),
+        "metadata_path=/tmp/b.duckdb\nmetadata_schema=\n".to_owned(),
     );
 
     assert!(first.contains("operation=ResolveCatalogId"));
@@ -157,15 +139,14 @@ fn ffi_resolve_catalog_id_treats_omitted_aux_schema_as_main() {
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(99),
         "ResolveCatalogId",
-        "metadata_path=/tmp/a.duckdb\nmetadata_database=metadata_a\nmetadata_schema=\n".to_owned(),
+        "metadata_path=/tmp/a.duckdb\nmetadata_schema=\n".to_owned(),
     );
     let explicit = runtime_request_payload_for_catalog(
         "ffi-resolve-default-schema-explicit",
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(100),
         "ResolveCatalogId",
-        "metadata_path=/tmp/a.duckdb\nmetadata_database=metadata_a\nmetadata_schema=main\n"
-            .to_owned(),
+        "metadata_path=/tmp/a.duckdb\nmetadata_schema=main\n".to_owned(),
     );
 
     assert_eq!(
@@ -181,7 +162,7 @@ fn ffi_resolve_catalog_id_uses_explicit_runtime_catalog_identity() {
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(99),
         "ResolveCatalogId",
-        "metadata_path=/tmp/a.duckdb\nmetadata_database=metadata_a\nmetadata_schema=\ncatalog_identity=benchmark-shared\n"
+        "metadata_path=/tmp/a.duckdb\nmetadata_schema=\ncatalog_identity=benchmark-shared\n"
             .to_owned(),
     );
     let same = runtime_request_payload_for_catalog(
@@ -189,7 +170,7 @@ fn ffi_resolve_catalog_id_uses_explicit_runtime_catalog_identity() {
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(100),
         "ResolveCatalogId",
-        "metadata_path=/tmp/b.duckdb\nmetadata_database=metadata_b\nmetadata_schema=other\ncatalog_identity=benchmark-shared\n"
+        "metadata_path=/tmp/b.duckdb\nmetadata_schema=other\ncatalog_identity=benchmark-shared\n"
             .to_owned(),
     );
     let different = runtime_request_payload_for_catalog(
@@ -197,7 +178,7 @@ fn ffi_resolve_catalog_id_uses_explicit_runtime_catalog_identity() {
         RuntimeCatalogBackend::FoundationDb,
         CatalogId(101),
         "ResolveCatalogId",
-        "metadata_path=/tmp/a.duckdb\nmetadata_database=metadata_a\nmetadata_schema=\ncatalog_identity=benchmark-other\n"
+        "metadata_path=/tmp/a.duckdb\nmetadata_schema=\ncatalog_identity=benchmark-other\n"
             .to_owned(),
     );
 
@@ -209,205 +190,13 @@ fn ffi_resolve_catalog_id_uses_explicit_runtime_catalog_identity() {
 
 #[cfg(feature = "foundationdb")]
 #[test]
-fn ffi_partition_file_scans_read_live_foundationdb_catalog_when_enabled() {
-    if live_fdb_disabled() {
-        return;
-    }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
-    let prefix = unique_fdb_prefix("runtime-partition-files");
-    let table = TableId(47);
-    let partition_key = PartitionKeyIndex(0);
-    let mut kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
-    kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
-        .unwrap();
-    kv.create_table_versionstamped(
-        CatalogId(1),
-        inline_test_table(table, "runtime_fdb_partition_files", SchemaId(0)),
-        None,
-    )
-    .unwrap();
-    let initial = crate::latest_snapshot(&kv, CatalogId(1)).unwrap().unwrap();
-    let committed = kv
-        .append_data_files_versionstamped(
-            CatalogId(1),
-            vec![
-                DataFileRow::new(
-                    DataFileId(30),
-                    table,
-                    "main/runtime/fdb-partition-eu.parquet",
-                    17,
-                    4096,
-                    initial.order,
-                ),
-                DataFileRow::new(
-                    DataFileId(31),
-                    table,
-                    "main/runtime/fdb-partition-us.parquet",
-                    19,
-                    8192,
-                    initial.order,
-                ),
-            ],
-        )
-        .unwrap();
-    register_file_partition_value(
-        &mut kv,
-        CatalogId(1),
-        FilePartitionValueRow::new(committed[0].data_file_id, table, partition_key, "eu"),
-    )
-    .unwrap();
-    register_file_partition_value(
-        &mut kv,
-        CatalogId(1),
-        FilePartitionValueRow::new(committed[1].data_file_id, table, partition_key, "us"),
-    )
-    .unwrap();
-    let latest = crate::latest_snapshot(&kv, CatalogId(1)).unwrap().unwrap();
-    drop(kv);
-    set_env("AUX_DUCKLAKE_FDB_PREFIX", &prefix);
-    remove_env("AUX_DUCKLAKE_FDB_CLUSTER_FILE");
-
-    let current = runtime_request_payload(
-        "ffi-fdb-current-partition-files",
-        RuntimeCatalogBackend::FoundationDb,
-        "ListCurrentDataFilesForPartitionScan",
-        format!(
-            "table_id={}\npartition_key_index={}\npartition_value=eu\n",
-            table.0, partition_key.0
-        ),
-    );
-    let at = runtime_request_payload(
-        "ffi-fdb-partition-files-at",
-        RuntimeCatalogBackend::FoundationDb,
-        "ListDataFilesForPartitionScanAt",
-        format!(
-            "snapshot_id={}\ntable_id={}\npartition_key_index={}\npartition_value=eu\n",
-            latest.sequence, table.0, partition_key.0
-        ),
-    );
-
-    remove_env("AUX_DUCKLAKE_FDB_PREFIX");
-    for payload in [current, at] {
-        assert!(payload.contains("partition_value=eu"));
-        assert!(payload.contains("file_count=1"));
-        assert!(payload.contains(&format!(
-            "file\t{}\t{}\tmain/runtime/fdb-partition-eu.parquet\t17\t4096",
-            committed[0].data_file_id.0, table.0
-        )));
-        assert!(!payload.contains("fdb-partition-us.parquet"));
-    }
-}
-
-#[cfg(feature = "foundationdb")]
-#[test]
-fn ffi_partition_prune_file_scans_read_live_foundationdb_catalog_when_enabled() {
-    if live_fdb_disabled() {
-        return;
-    }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
-    let prefix = unique_fdb_prefix("runtime-partition-prune-files");
-    let table = TableId(48);
-    let mut kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
-    kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
-        .unwrap();
-    kv.create_table_versionstamped(
-        CatalogId(1),
-        inline_test_table(table, "runtime_fdb_partition_prune_files", SchemaId(0)),
-        None,
-    )
-    .unwrap();
-    let initial = crate::latest_snapshot(&kv, CatalogId(1)).unwrap().unwrap();
-    let committed = kv
-        .append_data_files_versionstamped(
-            CatalogId(1),
-            vec![
-                DataFileRow::new(
-                    DataFileId(40),
-                    table,
-                    "main/runtime/fdb-partition-apac.parquet",
-                    11,
-                    4096,
-                    initial.order,
-                ),
-                DataFileRow::new(
-                    DataFileId(41),
-                    table,
-                    "main/runtime/fdb-partition-eu.parquet",
-                    17,
-                    4096,
-                    initial.order,
-                ),
-                DataFileRow::new(
-                    DataFileId(42),
-                    table,
-                    "main/runtime/fdb-partition-us.parquet",
-                    19,
-                    8192,
-                    initial.order,
-                ),
-            ],
-        )
-        .unwrap();
-    for (row, region, bucket) in [
-        (&committed[0], "apac", "1"),
-        (&committed[1], "eu", "2"),
-        (&committed[2], "us", "10"),
-    ] {
-        register_file_partition_value(
-            &mut kv,
-            CatalogId(1),
-            FilePartitionValueRow::new(row.data_file_id, table, PartitionKeyIndex(0), region),
-        )
-        .unwrap();
-        register_file_partition_value(
-            &mut kv,
-            CatalogId(1),
-            FilePartitionValueRow::new(row.data_file_id, table, PartitionKeyIndex(1), bucket),
-        )
-        .unwrap();
-    }
-    let latest = crate::latest_snapshot(&kv, CatalogId(1)).unwrap().unwrap();
-    drop(kv);
-    set_env("AUX_DUCKLAKE_FDB_PREFIX", &prefix);
-    remove_env("AUX_DUCKLAKE_FDB_CLUSTER_FILE");
-
-    let current = runtime_request_payload(
-        "ffi-fdb-current-partition-prune-files",
-        RuntimeCatalogBackend::FoundationDb,
-        "ListCurrentDataFilesForPartitionPrune",
-        format!(
-            "table_id={}\npartition_key_index=0\npartition_column_type=VARCHAR\ncomparison=greater_than_or_equal\npartition_value=eu\n",
-            table.0
-        ),
-    );
-    let at = runtime_request_payload(
-        "ffi-fdb-partition-prune-files-at",
-        RuntimeCatalogBackend::FoundationDb,
-        "ListDataFilesForPartitionPruneAt",
-        format!(
-            "snapshot_id={}\ntable_id={}\npartition_key_index=1\npartition_column_type=INTEGER\ncomparison=greater_than_or_equal\npartition_value=2\n",
-            latest.sequence, table.0
-        ),
-    );
-
-    remove_env("AUX_DUCKLAKE_FDB_PREFIX");
-    assert_eq!(current.matches("file\t").count(), 2, "{current}");
-    assert!(current.contains("fdb-partition-eu.parquet"), "{current}");
-    assert!(current.contains("fdb-partition-us.parquet"), "{current}");
-    assert!(!current.contains("fdb-partition-apac.parquet"), "{current}");
-    assert_eq!(at.matches("file\t").count(), 2, "{at}");
-    assert!(at.contains("fdb-partition-eu.parquet"), "{at}");
-    assert!(at.contains("fdb-partition-us.parquet"), "{at}");
-    assert!(!at.contains("fdb-partition-apac.parquet"), "{at}");
-}
-
-#[cfg(feature = "foundationdb")]
-#[test]
 fn ffi_inline_reads_and_change_feeds_read_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-inline-rows");
     let table_id = TableId(49);
     let schema_id = SchemaId(0);
@@ -517,7 +306,9 @@ fn ffi_change_feed_reads_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-change-feed");
     let table = TableId(51);
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
@@ -606,13 +397,13 @@ fn ffi_change_feed_reads_live_foundationdb_catalog_when_enabled() {
     remove_env("AUX_DUCKLAKE_FDB_PREFIX");
     assert!(changes.contains("change_count=1"), "{changes}");
     assert!(changes.contains(&format!(
-        "change_file\tadded\t{}\t{}\t{}\tmain/runtime/fdb-change-feed.parquet\t29\t8192\t200",
+        "change_file\t{}\t{}\t{}\tmain/runtime/fdb-change-feed.parquet\t8192\t\t\t200\t",
         appended_public, committed.data_file_id.0, table.0
     )));
     assert!(deletions.contains("deletion_scan_count=1"));
     assert!(deletions.contains(&format!(
-        "delete_scan\tfull\t{}\t{}\t{}\tmain/runtime/fdb-change-feed.parquet\t29\t8192\t200",
-        expired_public, committed.data_file_id.0, table.0
+        "delete_scan\tfull\t{}\t{}\t{}\tmain/runtime/fdb-change-feed.parquet\t8192\t\t\t200\t\t29\t{}\t",
+        expired_public, committed.data_file_id.0, table.0, appended_public
     )));
 }
 
@@ -622,7 +413,9 @@ fn ffi_get_catalog_for_snapshot_reads_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-catalog-snapshot");
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
     let initialized = kv
@@ -665,7 +458,9 @@ fn ffi_metadata_attach_and_initialization_use_live_foundationdb_catalog_when_ena
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-metadata-init");
     set_env("AUX_DUCKLAKE_FDB_PREFIX", &prefix);
     remove_env("AUX_DUCKLAKE_FDB_CLUSTER_FILE");
@@ -711,7 +506,9 @@ fn ffi_create_schemas_mutates_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-create-schemas");
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
     kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
@@ -747,7 +544,9 @@ fn ffi_create_tables_mutates_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-create-tables");
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
     kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
@@ -782,7 +581,9 @@ fn ffi_create_table_commit_snapshot_keeps_public_snapshot_id_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-create-table-public-snapshot");
     set_env("AUX_DUCKLAKE_FDB_PREFIX", &prefix);
     remove_env("AUX_DUCKLAKE_FDB_CLUSTER_FILE");
@@ -794,38 +595,23 @@ fn ffi_create_table_commit_snapshot_keeps_public_snapshot_id_when_enabled() {
         initialization_payload(),
     );
     let created = runtime_request_payload(
-        "ffi-fdb-public-create-schema",
+        "ffi-fdb-public-create",
         RuntimeCatalogBackend::FoundationDb,
-        "CreateSchemas",
-        "commit_snapshot\t1\nschema\t0\truntime-fdb-public-main-uuid\tmain\tmain/\t\n".to_owned(),
-    );
-    let created_table = runtime_request_payload(
-        "ffi-fdb-public-create-table",
-        RuntimeCatalogBackend::FoundationDb,
-        "CreateTables",
+        "CommitAttempt",
         format!(
-            "commit_snapshot\t1\n{}",
-            create_tables_runtime_payload(TableId(14), "runtime_fdb_public_snapshot")
+            "commit_snapshot\t1\nread_snapshot\t0\nmetadata\tCreateSchemas\nschema\t0\t\
+             runtime-fdb-public-main-uuid\tmain\tmain/\t\nmetadata\tCreateTables\n{}\ninline\t\
+             RegisterInlineTables\ntable\t14\t1\tducklake_inlined_data_14_1\ninline\t\
+             RegisterInlineRows\ntable\t14\t1\tducklake_inlined_data_14_1\nrow\t1\ti:7\t\
+             s:736576656e\n",
+            create_tables_runtime_payload(TableId(14), "runtime_fdb_public_snapshot").trim_end()
         ),
-    );
-    let inline_table = runtime_request_payload(
-        "ffi-fdb-public-register-inline-table",
-        RuntimeCatalogBackend::FoundationDb,
-        "RegisterInlineTables",
-        "commit_snapshot\t1\ntable\t14\t1\tducklake_inlined_data_14_1\n".to_owned(),
     );
     let catalog_after_inline_table = runtime_request_payload(
         "ffi-fdb-public-catalog-after-inline-table",
         RuntimeCatalogBackend::FoundationDb,
         "GetCatalogForSnapshot",
         "snapshot_id=1\n".to_owned(),
-    );
-    let inline_rows = runtime_request_payload(
-        "ffi-fdb-public-register-inline-rows",
-        RuntimeCatalogBackend::FoundationDb,
-        "RegisterInlineRows",
-        "commit_snapshot\t1\ntable\t14\t1\tducklake_inlined_data_14_1\nrow\t1\ti:7\ts:736576656e\n"
-            .to_owned(),
     );
     let read_rows = runtime_request_payload(
         "ffi-fdb-public-read-inline-rows",
@@ -842,14 +628,11 @@ fn ffi_create_table_commit_snapshot_keeps_public_snapshot_id_when_enabled() {
 
     remove_env("AUX_DUCKLAKE_FDB_PREFIX");
     assert!(initial.contains("operation=InitializeDuckLake"));
-    assert!(created.contains("created_schema_count=1"));
-    assert!(created_table.contains("created_table_count=1"));
-    assert!(inline_table.contains("inline_table_count=1"));
+    assert!(created.contains("metadata_intent_count=2"), "{created}");
     assert!(
         catalog_after_inline_table.contains("inlined_table\t14\tducklake_inlined_data_14_1\t1"),
         "{catalog_after_inline_table}"
     );
-    assert!(inline_rows.contains("inline_chunk_count=1"));
     assert!(
         read_rows.contains("row_change\t1\t\t1\ti:7\ts:736576656e"),
         "{read_rows}"
@@ -864,7 +647,9 @@ fn ffi_standalone_inline_insert_then_flush_moves_snapshot_insert_feed_to_file_wh
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-inline-flush-insert-feed");
     set_env("AUX_DUCKLAKE_FDB_PREFIX", &prefix);
     remove_env("AUX_DUCKLAKE_FDB_CLUSTER_FILE");
@@ -930,7 +715,7 @@ fn ffi_standalone_inline_insert_then_flush_moves_snapshot_insert_feed_to_file_wh
         RuntimeCatalogBackend::FoundationDb,
         "CommitDataMutation",
         format!(
-            "commit_snapshot\t{flush_snapshot}\nfile\t30\t15\tmain/runtime/inline-flush.parquet\t2\t565\t3\t\t438\t{inline_insert_snapshot}\t{inline_insert_snapshot}\nfile_column_stats\t30\t15\t1\t2\t0\t10\t110\t\ninline_table\tducklake_inlined_data_15_1\t{inline_insert_snapshot}\n"
+            "commit_snapshot\t{flush_snapshot}\nfile\t30\t15\tmain/runtime/inline-flush.parquet\t2\t565\t3\t\t438\t{inline_insert_snapshot}\t{inline_insert_snapshot}\nfile_column_stats\t30\t15\t1\t2\t0\t10\t110\t\t\t\t\ninline_table\tducklake_inlined_data_15_1\t{inline_insert_snapshot}\n"
         ),
     );
     let insertions_after_flush = runtime_request_payload(
@@ -974,7 +759,7 @@ fn ffi_standalone_inline_insert_then_flush_moves_snapshot_insert_feed_to_file_wh
     );
     assert!(
         files_after_flush.contains(&format!(
-            "change_file\tadded\t{public_inline_insert}\t{}\t15\t",
+            "change_file\t{public_inline_insert}\t{}\t15\t",
             flushed_file.data_file_id.0
         )),
         "after flush: {files_after_flush}"
@@ -991,7 +776,9 @@ fn ffi_two_connections_keep_inline_rows_at_file_list_snapshot_during_flush_when_
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = format!(
         "{}/",
         unique_fdb_prefix("runtime-inline-flush-read-snapshot")
@@ -1051,7 +838,7 @@ fn ffi_two_connections_keep_inline_rows_at_file_list_snapshot_during_flush_when_
     let scan_reader = reader.with_read_version().unwrap();
     let started = std::time::Instant::now();
     for _ in 0..80 {
-        let files = futures::executor::block_on(scan_reader.list_data_files_at_async(
+        let files = futures::executor::block_on(scan_reader.list_data_files_begun_by_async(
             catalog,
             table,
             query_snapshot.order,
@@ -1091,14 +878,17 @@ fn ffi_two_connections_keep_inline_rows_at_file_list_snapshot_during_flush_when_
             catalog,
             None,
             crate::FdbDataMutation::new(
-                vec![DataFileRow::new(
-                    DataFileId(1_699),
-                    table,
-                    "main/runtime/inline-read-flushed.parquet",
-                    100,
-                    12_800,
-                    query_snapshot.order,
-                )],
+                vec![
+                    DataFileRow::new(
+                        DataFileId(1_699),
+                        table,
+                        "main/runtime/inline-read-flushed.parquet",
+                        100,
+                        12_800,
+                        initial.order,
+                    )
+                    .with_max_partial_order(Some(initial.order)),
+                ],
                 Vec::new(),
                 vec![InlineTableFlush::new(
                     table,
@@ -1173,6 +963,17 @@ fn ffi_two_connections_keep_inline_rows_at_file_list_snapshot_during_flush_when_
                 query_snapshot.sequence
             ),
         );
+    let files_after_flush_new_context = runtime_request_payload_for_catalog_with_context(
+        "ffi-fdb-inline-read-snapshot-files-new-context",
+        RuntimeCatalogBackend::FoundationDb,
+        catalog,
+        "ListDataFilesAt",
+        read_context_id + 1,
+        format!(
+            "snapshot_id={}\ntable_id={}\n",
+            query_snapshot.sequence, table.0
+        ),
+    );
     let historical_context_ended = runtime_request_payload_for_catalog_with_context(
         "ffi-fdb-inline-read-snapshot-historical-end-context",
         RuntimeCatalogBackend::FoundationDb,
@@ -1242,8 +1043,17 @@ fn ffi_two_connections_keep_inline_rows_at_file_list_snapshot_during_flush_when_
         inline_historical_after_flush_new_context
             .matches("row_change\t")
             .count(),
-        100,
+        0,
         "{inline_historical_after_flush_new_context}"
+    );
+    assert_eq!(
+        files_after_flush_new_context.matches("file\t").count(),
+        100,
+        "{files_after_flush_new_context}"
+    );
+    assert!(
+        files_after_flush_new_context.contains("main/runtime/inline-read-flushed.parquet"),
+        "{files_after_flush_new_context}"
     );
     assert!(
         historical_context_ended.contains("runtime_read_context_ended=16002"),
@@ -1255,7 +1065,7 @@ fn ffi_two_connections_keep_inline_rows_at_file_list_snapshot_during_flush_when_
     );
     assert_eq!(
         inline_after_end.matches("row_change\t").count(),
-        100,
+        0,
         "{inline_after_end}"
     );
     assert_eq!(
@@ -1293,7 +1103,9 @@ fn ffi_commit_data_mutation_mutates_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-data-mutation");
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
     kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
@@ -1344,7 +1156,9 @@ fn ffi_object_mutations_mutate_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-object-mutations");
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
     kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
@@ -1452,7 +1266,9 @@ fn ffi_schema_changes_mutate_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-schema-changes");
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
     kv.initialize_catalog_if_absent_versionstamped(CatalogId(1))
@@ -1487,7 +1303,9 @@ fn ffi_list_snapshots_reads_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-list-snapshots");
     let table = TableId(52);
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
@@ -1565,7 +1383,9 @@ fn ffi_list_data_files_at_reads_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-list-files");
     let table = TableId(45);
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
@@ -1638,7 +1458,9 @@ fn ffi_cleanup_listing_reads_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-cleanup-listing");
     let table = TableId(54);
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
@@ -1692,8 +1514,8 @@ fn ffi_cleanup_listing_reads_live_foundationdb_catalog_when_enabled() {
     let expired = runtime_request_payload(
         "ffi-fdb-expire-snapshots",
         RuntimeCatalogBackend::FoundationDb,
-        "ExpireSnapshots",
-        format!("snapshot_ids={}\n", append_snapshot.sequence),
+        "CommitWithoutSnapshot",
+        format!("expired_snapshots\t{}\n", append_snapshot.sequence),
     );
 
     let known = runtime_request_payload(
@@ -1723,12 +1545,8 @@ fn ffi_cleanup_listing_reads_live_foundationdb_catalog_when_enabled() {
 
     remove_env("AUX_DUCKLAKE_FDB_PREFIX");
     assert!(expired.contains("expired_snapshot_count=1"));
-    assert!(expired.contains(&format!("expired_snapshot\t{}", append_snapshot.sequence)));
     assert!(known.contains("known_file_count=1"));
-    assert!(known.contains(&format!(
-        "known_file\tdata\t{}\t{}\tmain/runtime/fdb-cleanup-known.parquet",
-        known_file.data_file_id.0, table.0
-    )));
+    assert!(known.contains("known_file\tmain/runtime/fdb-cleanup-known.parquet\n"));
     assert!(old.contains("cleanup_file_count=1"));
     assert!(old.contains(&format!(
         "cleanup_file\tdata\t{}\t{}\tmain/runtime/fdb-cleanup-known.parquet",
@@ -1748,7 +1566,9 @@ fn ffi_fdb_cleanup_preserves_reachable_delete_file_for_time_travel() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-delete-cleanup-time-travel");
     let catalog = CatalogId(1);
     let table = TableId(154);
@@ -1885,7 +1705,9 @@ fn ffi_compaction_mutations_update_live_foundationdb_catalog_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-compaction");
     let table = TableId(57);
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
@@ -1941,7 +1763,7 @@ fn ffi_compaction_mutations_update_live_foundationdb_catalog_when_enabled() {
         "MergeAdjacentFiles",
         format!(
             "source_file\t{}\t{}\nsource_file\t{}\t{}\nfile\t{}\t{}\tmain/runtime/fdb-merged.\
-             parquet\t22\t1024\t0\n",
+             parquet\t22\t1024\t0\t\t\t\t\t\n",
             table.0, left.data_file_id.0, table.0, right.data_file_id.0, 92, table.0
         ),
     );
@@ -1953,7 +1775,7 @@ fn ffi_compaction_mutations_update_live_foundationdb_catalog_when_enabled() {
     let latest = crate::latest_snapshot(&kv, CatalogId(1)).unwrap().unwrap();
     let current = list_data_files_at(&kv, CatalogId(1), table, latest.order).unwrap();
     assert_eq!(current.len(), 1);
-    assert_eq!(current[0].data_file_id, DataFileId(2));
+    assert_eq!(current[0].data_file_id, DataFileId(92));
     assert_eq!(current[0].path, "main/runtime/fdb-merged.parquet");
     assert_eq!(current[0].record_count, 22);
 }
@@ -1964,7 +1786,9 @@ fn ffi_rewrite_delete_mutation_updates_live_foundationdb_catalog_when_enabled() 
     if live_fdb_disabled() {
         return;
     }
-    let _guard = crate::FDB_ENV_LOCK.lock().unwrap();
+    let _guard = crate::FDB_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prefix = unique_fdb_prefix("runtime-rewrite-delete");
     let table = TableId(58);
     let kv = crate::FdbOrderedCatalogKv::open_default_with_prefix(prefix.as_bytes()).unwrap();
@@ -2029,7 +1853,7 @@ fn ffi_rewrite_delete_mutation_updates_live_foundationdb_catalog_when_enabled() 
         RuntimeCatalogBackend::FoundationDb,
         "RewriteDeleteFiles",
         format!(
-            "source_file\t{}\t{}\nfile\t{}\t{}\tmain/runtime/fdb-rewrite-replacement.parquet\t15\t1536\t0\n",
+            "source_file\t{}\t{}\nfile\t{}\t{}\tmain/runtime/fdb-rewrite-replacement.parquet\t15\t1536\t0\t\t\t\t\t\n",
             table.0, source.data_file_id.0, 102, table.0
         ),
     );
@@ -2041,7 +1865,7 @@ fn ffi_rewrite_delete_mutation_updates_live_foundationdb_catalog_when_enabled() 
     let latest = crate::latest_snapshot(&kv, CatalogId(1)).unwrap().unwrap();
     let current = list_data_files_at(&kv, CatalogId(1), table, latest.order).unwrap();
     assert_eq!(current.len(), 1);
-    assert_eq!(current[0].data_file_id, DataFileId(2));
+    assert_eq!(current[0].data_file_id, DataFileId(102));
     assert_eq!(
         current[0].path,
         "main/runtime/fdb-rewrite-replacement.parquet"

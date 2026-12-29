@@ -5,30 +5,23 @@ use std::{
 };
 
 use foundationdb::options::TransactionOption;
-use futures::{
-    StreamExt, TryStreamExt,
-    future::{try_join, try_join_all},
-    lock::Mutex,
-    stream,
-};
+use futures::{StreamExt, TryStreamExt, future::try_join_all, lock::Mutex, stream};
 
 use crate::{
     AttachedDataFile, CatalogError, CatalogId, CatalogOrderId, CatalogOrderKind, CatalogResult,
-    DataFileId, DataFileRow, DeleteFileId, DeleteFileRow, FdbOrderedCatalogKv, RangeDirection,
-    RangeItem, TableId,
+    DataFileId, DataFileRow, DeleteFileRow, FdbOrderedCatalogKv, RangeDirection, RangeItem,
+    TableId,
     data_file_store::{
-        attach_data_files_without_deletes, cache_delete_file_changed_tables_at,
-        cache_table_delete_file_changes_exist_at, cached_delete_file_changed_tables_at,
-        cached_table_delete_file_changes_exist_at, data_file_visible_at,
-        delete_file_can_answer_snapshot,
+        attach_data_files_without_deletes, delete_file_can_answer_snapshot,
+        materialized_partial_file_requires_delete_lookup,
     },
     fdb_async::{MAX_FDB_READ_RETRIES, is_retryable_fdb_read_error},
     fdb_runtime::map_fdb_error,
     fdb_versionstamp::incomplete_order,
     keys::{
         current_data_file_prefix, current_delete_file_key, data_file_begin_prefix,
-        data_file_begin_scan_end, data_file_key, decode_order_delete_file_change_table_id,
-        delete_file_key, delete_file_timeline_prefix, delete_file_timeline_scan_end,
+        data_file_begin_scan_end, decode_order_delete_file_change_table_id,
+        delete_file_timeline_prefix, delete_file_timeline_scan_end,
         order_delete_file_change_prefix, order_delete_file_change_scan_end, prefix_end,
         table_delete_file_change_prefix, table_delete_file_change_scan_end,
     },
@@ -111,57 +104,24 @@ impl FdbOrderedCatalogKv {
             .collect())
     }
 
-    pub async fn list_data_files_at_async(
+    /// Lists the files that begin by `snapshot_order`. The caller decides which
+    /// of them store the rows of that snapshot.
+    pub(crate) async fn list_data_files_begun_by_async(
         &self,
         catalog: CatalogId,
         table: TableId,
         snapshot_order: CatalogOrderId,
     ) -> CatalogResult<Vec<DataFileRow>> {
-        let trx = self.create_transaction()?;
-        let historical_start = data_file_begin_prefix(catalog, table);
-        let historical_end = data_file_begin_scan_end(catalog, table, snapshot_order);
-        let current_start = current_data_file_prefix(catalog, table);
-        let current_end = prefix_end(&current_start);
-        let budget = Mutex::new(ScanBudget::new());
-        let (historical_scan, current_scan) = try_join(
-            self.scan_range_with_budget(
-                &historical_start,
-                &historical_end,
-                RangeDirection::Forward,
-                ScanLimit::All,
-                DEFAULT_ASYNC_SCAN_PAGE_SIZE,
-                &budget,
-            ),
-            self.scan_range_with_budget(
-                &current_start,
-                &current_end,
-                RangeDirection::Forward,
-                ScanLimit::All,
-                DEFAULT_ASYNC_SCAN_PAGE_SIZE,
-                &budget,
-            ),
+        self.scan_range_async(
+            &data_file_begin_prefix(catalog, table),
+            &data_file_begin_scan_end(catalog, table, snapshot_order),
+            RangeDirection::Forward,
+            usize::MAX,
         )
-        .await?;
-
-        let mut seen = BTreeSet::new();
-        let mut rows = Vec::new();
-        let (historical_rows, current_rows) = try_join(
-            fetch_historical_data_file_rows(self, &trx, catalog, table, historical_scan.items),
-            fetch_current_data_file_rows(self, &trx, catalog, current_scan.items),
-        )
-        .await?;
-        for row in historical_rows {
-            if data_file_visible_at(&row, snapshot_order) {
-                seen.insert(row.data_file_id);
-                rows.push(row);
-            }
-        }
-        for row in current_rows {
-            if !seen.contains(&row.data_file_id) && data_file_visible_at(&row, snapshot_order) {
-                rows.push(row);
-            }
-        }
-        Ok(rows)
+        .await?
+        .iter()
+        .map(|item| data_file_from_begin_index_item(catalog, table, item))
+        .collect()
     }
 
     pub async fn list_current_data_files_bounded_async(
@@ -173,9 +133,9 @@ impl FdbOrderedCatalogKv {
         let scan = self
             .scan_prefix_bounded_async(&current_data_file_prefix(catalog, table), scan_chunk_size)
             .await?;
-        let trx = self.create_transaction()?;
         let mut rows = Vec::new();
-        for row in fetch_current_data_file_rows(self, &trx, catalog, scan.items).await? {
+        for item in scan.items {
+            let row = DataFileRow::decode(&item.value)?;
             if row.validity.end_order.is_none() {
                 rows.push(row);
             }
@@ -336,6 +296,17 @@ impl FdbOrderedCatalogKv {
         page_size: usize,
         budget: &Mutex<ScanBudget>,
     ) -> CatalogResult<BoundedScan> {
+        if matches!(limit, ScanLimit::All)
+            && let Some(items) = self
+                .read_ahead
+                .as_ref()
+                .and_then(|reads| reads.find_range(start, end, direction, usize::MAX))
+        {
+            return Ok(BoundedScan {
+                items,
+                transaction_count: 0,
+            });
+        }
         let mut cursor =
             ScanCursor::new(start.to_vec(), end.to_vec(), direction, page_size, limit)?;
         let mut transaction_count: usize = 0;
@@ -350,6 +321,7 @@ impl FdbOrderedCatalogKv {
                 )
                 .await?;
             transaction_count = transaction_count.saturating_add(1);
+            budget.lock().await.record_page();
             cursor.accept_page(page)?;
         }
         Ok(BoundedScan {
@@ -446,13 +418,6 @@ async fn delete_file_changes_exist_for_files_at(
     {
         return Ok(true);
     }
-    if let Some(changed_tables) =
-        cached_delete_file_changed_tables_at(kv.catalog_cache_namespace(), catalog, snapshot_order)
-    {
-        return Ok(table_ids
-            .iter()
-            .any(|table_id| changed_tables.contains(table_id)));
-    }
     if table_ids.len() > MAX_TABLE_SCOPED_DELETE_CHANGE_PROBES {
         let changed_tables = delete_file_changed_tables_at(kv, catalog, snapshot_order).await?;
         return Ok(table_ids
@@ -467,23 +432,11 @@ async fn delete_file_changes_exist_for_files_at(
     Ok(false)
 }
 
-fn materialized_partial_file_requires_delete_lookup(
-    file: &DataFileRow,
-    snapshot_order: CatalogOrderId,
-) -> bool {
-    file.max_partial_order.is_some() && file.validity.begin_order <= snapshot_order
-}
-
 async fn delete_file_changed_tables_at(
     kv: &FdbOrderedCatalogKv,
     catalog: CatalogId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<BTreeSet<TableId>> {
-    if let Some(tables) =
-        cached_delete_file_changed_tables_at(kv.catalog_cache_namespace(), catalog, snapshot_order)
-    {
-        return Ok(tables);
-    }
     let prefix = order_delete_file_change_prefix(catalog);
     let items = kv
         .scan_all_range_async(
@@ -498,12 +451,6 @@ async fn delete_file_changed_tables_at(
             &prefix, &item.key,
         )?);
     }
-    cache_delete_file_changed_tables_at(
-        kv.catalog_cache_namespace(),
-        catalog,
-        snapshot_order,
-        tables.clone(),
-    );
     Ok(tables)
 }
 
@@ -514,14 +461,6 @@ async fn table_delete_file_changes_exist_at(
     table_id: TableId,
     snapshot_order: CatalogOrderId,
 ) -> CatalogResult<bool> {
-    if let Some(exists) = cached_table_delete_file_changes_exist_at(
-        kv.catalog_cache_namespace(),
-        catalog,
-        table_id,
-        snapshot_order,
-    ) {
-        return Ok(exists);
-    }
     let prefix = table_delete_file_change_prefix(catalog, table_id);
     let items = scan_range_in_transaction(
         kv,
@@ -532,15 +471,7 @@ async fn table_delete_file_changes_exist_at(
         1,
     )
     .await?;
-    let exists = !items.is_empty();
-    cache_table_delete_file_changes_exist_at(
-        kv.catalog_cache_namespace(),
-        catalog,
-        table_id,
-        snapshot_order,
-        exists,
-    );
-    Ok(exists)
+    Ok(!items.is_empty())
 }
 
 async fn scan_range_in_transaction(
@@ -553,6 +484,13 @@ async fn scan_range_in_transaction(
 ) -> CatalogResult<Vec<RangeItem>> {
     if limit == 0 {
         return Ok(Vec::new());
+    }
+    if let Some(items) = kv
+        .read_ahead
+        .as_ref()
+        .and_then(|reads| reads.find_range(start, end, direction, limit))
+    {
+        return Ok(items);
     }
     let options = kv.create_scan_options(start, end, direction, limit);
     let values = trx
@@ -570,97 +508,15 @@ async fn scan_range_in_transaction(
         .collect()
 }
 
-async fn fetch_current_data_file_rows(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    catalog: CatalogId,
-    index_items: Vec<RangeItem>,
-) -> CatalogResult<Vec<DataFileRow>> {
-    fetch_data_file_rows_from_index_values(
-        kv,
-        trx,
-        catalog,
-        index_items.into_iter().map(|item| item.value),
-    )
-    .await
-}
-
-async fn fetch_historical_data_file_rows(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
+fn data_file_from_begin_index_item(
     catalog: CatalogId,
     table: TableId,
-    index_items: Vec<RangeItem>,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let mut decoded = Vec::with_capacity(index_items.len());
-    let mut fallback_keys = Vec::new();
-    for item in index_items {
-        match DataFileRow::decode(&item.value) {
-            Ok(mut row) => {
-                row.validity.begin_order = data_file_begin_order_from_key(
-                    catalog,
-                    table,
-                    &item.key,
-                    row.validity.begin_order.kind(),
-                )?;
-                decoded.push(DataFileIndexValue::Row(row));
-            }
-            Err(_) => {
-                let data_file_id = decode_data_file_id(&item.value)?;
-                fallback_keys.push(data_file_key(catalog, data_file_id));
-                decoded.push(DataFileIndexValue::Fallback(fallback_keys.len() - 1));
-            }
-        }
-    }
-    rows_from_decoded_data_file_index(kv, trx, decoded, fallback_keys).await
-}
-
-async fn fetch_data_file_rows_from_index_values(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    catalog: CatalogId,
-    values: impl Iterator<Item = Vec<u8>>,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let mut decoded = Vec::new();
-    let mut fallback_keys = Vec::new();
-    for value in values {
-        match DataFileRow::decode(&value) {
-            Ok(row) => decoded.push(DataFileIndexValue::Row(row)),
-            Err(_) => {
-                let data_file_id = decode_data_file_id(&value)?;
-                fallback_keys.push(data_file_key(catalog, data_file_id));
-                decoded.push(DataFileIndexValue::Fallback(fallback_keys.len() - 1));
-            }
-        }
-    }
-    rows_from_decoded_data_file_index(kv, trx, decoded, fallback_keys).await
-}
-
-async fn rows_from_decoded_data_file_index(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    decoded: Vec<DataFileIndexValue>,
-    fallback_keys: Vec<Vec<u8>>,
-) -> CatalogResult<Vec<DataFileRow>> {
-    let fallback_values = get_many_in_transaction(kv, trx, &fallback_keys).await?;
-    let mut rows = Vec::with_capacity(decoded.len());
-    for value in decoded {
-        match value {
-            DataFileIndexValue::Row(row) => rows.push(row),
-            DataFileIndexValue::Fallback(index) => {
-                let Some(bytes) = fallback_values.get(index).and_then(Option::as_ref) else {
-                    return Err(CatalogError::NotFound("data file"));
-                };
-                rows.push(DataFileRow::decode(bytes)?);
-            }
-        }
-    }
-    Ok(rows)
-}
-
-enum DataFileIndexValue {
-    Row(DataFileRow),
-    Fallback(usize),
+    item: &RangeItem,
+) -> CatalogResult<DataFileRow> {
+    let mut row = DataFileRow::decode(&item.value)?;
+    row.validity.begin_order =
+        data_file_begin_order_from_key(catalog, table, &item.key, row.validity.begin_order.kind())?;
+    Ok(row)
 }
 
 async fn delete_file_rows_at_snapshot(
@@ -681,7 +537,7 @@ async fn delete_file_rows_at_snapshot(
         )
         .await?;
         for item in &items {
-            let row = delete_file_from_timeline_item(kv, trx, catalog, data_file_id, item).await?;
+            let row = delete_file_from_timeline_item(catalog, data_file_id, item)?;
             let timeline_order = delete_file_timeline_order_from_key(
                 catalog,
                 data_file_id,
@@ -715,90 +571,32 @@ async fn current_delete_file_rows(
         else {
             return Ok(None);
         };
-        current_delete_file_from_index_value(kv, trx, catalog, value.deref()).await
+        let row = DeleteFileRow::decode(value.deref())?;
+        Ok(row.validity.end_order.is_none().then_some(row))
     }))
     .await?;
     Ok(reads)
 }
 
-async fn get_many_in_transaction(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    keys: &[Vec<u8>],
-) -> CatalogResult<Vec<Option<Vec<u8>>>> {
-    try_join_all(keys.iter().map(|key| async move {
-        trx.get(&kv.namespaced_key(key), false)
-            .await
-            .map_err(map_fdb_error)
-            .map(|value| value.map(|bytes| bytes.deref().to_vec()))
-    }))
-    .await
-}
-
-async fn delete_file_from_timeline_item(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
+fn delete_file_from_timeline_item(
     catalog: CatalogId,
     data_file_id: DataFileId,
     item: &RangeItem,
 ) -> CatalogResult<DeleteFileRow> {
-    match DeleteFileRow::decode(&item.value) {
-        Ok(mut row) => {
-            let timeline_order = delete_file_timeline_order_from_key(
-                catalog,
-                data_file_id,
-                &item.key,
-                row.validity.begin_order.kind(),
-            )?;
-            if row.validity.begin_order == incomplete_order() {
-                row.validity.begin_order = timeline_order;
-            }
-            if row.max_partial_order == Some(incomplete_order()) {
-                row.max_partial_order = Some(timeline_order);
-            }
-            Ok(row)
-        }
-        Err(_) => {
-            let delete_file_id = decode_delete_file_id(&item.value)?;
-            let Some(value) = trx
-                .get(
-                    &kv.namespaced_key(&delete_file_key(catalog, delete_file_id)),
-                    false,
-                )
-                .await
-                .map_err(map_fdb_error)?
-            else {
-                return Err(CatalogError::NotFound("delete file"));
-            };
-            DeleteFileRow::decode(value.deref())
-        }
+    let mut row = DeleteFileRow::decode(&item.value)?;
+    let timeline_order = delete_file_timeline_order_from_key(
+        catalog,
+        data_file_id,
+        &item.key,
+        row.validity.begin_order.kind(),
+    )?;
+    if row.validity.begin_order == incomplete_order() {
+        row.validity.begin_order = timeline_order;
     }
-}
-
-async fn current_delete_file_from_index_value(
-    kv: &FdbOrderedCatalogKv,
-    trx: &foundationdb::Transaction,
-    catalog: CatalogId,
-    value: &[u8],
-) -> CatalogResult<Option<DeleteFileRow>> {
-    match DeleteFileRow::decode(value) {
-        Ok(row) => Ok(row.validity.end_order.is_none().then_some(row)),
-        Err(_) => {
-            let delete_file_id = decode_delete_file_id(value)?;
-            let Some(value) = trx
-                .get(
-                    &kv.namespaced_key(&delete_file_key(catalog, delete_file_id)),
-                    false,
-                )
-                .await
-                .map_err(map_fdb_error)?
-            else {
-                return Ok(None);
-            };
-            let row = DeleteFileRow::decode(value.deref())?;
-            Ok(row.validity.end_order.is_none().then_some(row))
-        }
+    if row.max_partial_order == Some(incomplete_order()) {
+        row.max_partial_order = Some(timeline_order);
     }
+    Ok(row)
 }
 
 fn delete_file_timeline_order_from_key(
@@ -1021,6 +819,11 @@ impl ScanBudget {
         Ok(i32::try_from(timeout_ms).unwrap_or(i32::MAX))
     }
 
+    /// A large scan may take longer, as long as it makes progress.
+    fn record_page(&mut self) {
+        self.deadline = Instant::now() + ASYNC_SCAN_DEADLINE;
+    }
+
     fn record_retryable_failure(&mut self, error: CatalogError) -> CatalogResult<()> {
         crate::runtime_metrics::record_runtime_measurement("fdb.range.retry", 1, 0);
         self.last_retry_error = Some(error);
@@ -1033,11 +836,12 @@ impl ScanBudget {
 
     fn exhausted_error(&self) -> CatalogError {
         self.last_retry_error.as_ref().map_or_else(
-            || {
-                CatalogError::InvalidMutation(format!(
-                    "foundationdb async range scan deadline exhausted after {} attempt(s)",
-                    self.attempts
-                ))
+            || CatalogError::FoundationDbRetryExhausted {
+                operation: "scan_range",
+                attempts: self.attempts,
+                code: crate::fdb_runtime::TRANSACTION_TIMED_OUT,
+                message: "foundationdb async range scan stopped making progress".to_owned(),
+                class: crate::error::FoundationDbErrorClass::RetryableNotCommitted,
             },
             |error| scan_retry_exhausted(self.attempts, error.clone()),
         )
@@ -1059,26 +863,6 @@ fn scan_retry_exhausted(attempts: usize, error: CatalogError) -> CatalogError {
         },
         other => other,
     }
-}
-
-fn decode_data_file_id(bytes: &[u8]) -> CatalogResult<DataFileId> {
-    let bytes = bytes.try_into().map_err(|_| {
-        CatalogError::Decode(format!(
-            "data file id value must be 8 bytes, got {}",
-            bytes.len()
-        ))
-    })?;
-    Ok(DataFileId(u64::from_be_bytes(bytes)))
-}
-
-fn decode_delete_file_id(bytes: &[u8]) -> CatalogResult<DeleteFileId> {
-    let bytes = bytes.try_into().map_err(|_| {
-        CatalogError::Decode(format!(
-            "delete file id value must be 8 bytes, got {}",
-            bytes.len()
-        ))
-    })?;
-    Ok(DeleteFileId(u64::from_be_bytes(bytes)))
 }
 
 fn key_after(key: &[u8]) -> Vec<u8> {

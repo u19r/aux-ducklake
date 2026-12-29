@@ -161,6 +161,17 @@ pub fn order_delete_file_change_scan_end(catalog: CatalogId, end_order: CatalogO
     key
 }
 
+pub fn decode_order_delete_file_change_id(
+    prefix: &[u8],
+    key: &[u8],
+) -> CatalogResult<DeleteFileId> {
+    decode_order_delete_file_change_table_id(prefix, key)?;
+    let (_, id) = key.split_at(key.len() - 8);
+    Ok(DeleteFileId(u64::from_be_bytes(id.try_into().map_err(
+        |_| CatalogError::InvalidKey("delete-file change id is truncated".to_owned()),
+    )?)))
+}
+
 pub fn decode_order_delete_file_change_table_id(
     prefix: &[u8],
     key: &[u8],
@@ -192,38 +203,28 @@ pub fn decode_order_delete_file_change_table_id(
 }
 
 #[must_use]
-pub fn table_inline_row_change_key(
-    catalog: CatalogId,
-    table_id: TableId,
-    order: CatalogOrderId,
-    kind: InlineRowChangeKind,
-    schema_id: SchemaId,
-    row_id: u64,
-) -> Vec<u8> {
-    let mut key = table_inline_row_change_prefix(catalog, table_id);
-    key.extend_from_slice(&order.as_bytes());
-    key.push(b'/');
-    key.push(kind.code());
-    key.push(b'/');
-    key.extend_from_slice(&schema_id.0.to_be_bytes());
-    key.push(b'/');
-    key.extend_from_slice(&row_id.to_be_bytes());
-    key
-}
-
-#[must_use]
 pub fn inline_table_change_key(
     catalog: CatalogId,
     order: CatalogOrderId,
     kind: InlineRowChangeKind,
     table_id: TableId,
 ) -> Vec<u8> {
+    let mut key = inline_table_change_order_prefix(catalog, order, kind);
+    key.extend_from_slice(&table_id.0.to_be_bytes());
+    key
+}
+
+#[must_use]
+pub fn inline_table_change_order_prefix(
+    catalog: CatalogId,
+    order: CatalogOrderId,
+    kind: InlineRowChangeKind,
+) -> Vec<u8> {
     let mut key = inline_table_change_prefix(catalog);
     key.extend_from_slice(&order.as_bytes());
     key.push(b'/');
     key.push(kind.code());
     key.push(b'/');
-    key.extend_from_slice(&table_id.0.to_be_bytes());
     key
 }
 
@@ -232,93 +233,57 @@ pub fn inline_table_change_prefix(catalog: CatalogId) -> Vec<u8> {
     family_prefix(catalog, KeyFamily::InlineTableChange)
 }
 
+/// Inline rows that one snapshot deleted, from `first_row_id` on. The value is
+/// their number, so that deleting consecutive rows costs one entry.
 #[must_use]
-pub fn table_schema_kind_inline_row_change_key(
+pub fn inline_row_deletion_key(
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
-    kind: InlineRowChangeKind,
     order: CatalogOrderId,
-    row_id: u64,
+    first_row_id: u64,
 ) -> Vec<u8> {
-    let mut key = table_schema_kind_inline_row_change_prefix(catalog, table_id, schema_id, kind);
+    let mut key = inline_row_deletion_prefix(catalog, table_id, schema_id);
     key.extend_from_slice(&order.as_bytes());
     key.push(b'/');
-    key.extend_from_slice(&row_id.to_be_bytes());
+    key.extend_from_slice(&first_row_id.to_be_bytes());
     key
 }
 
 #[must_use]
-pub fn table_schema_kind_inline_row_change_prefix(
+pub fn inline_row_deletion_prefix(
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
-    kind: InlineRowChangeKind,
 ) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::InlineRowChangeBySchemaKind);
+    let mut key = family_prefix(catalog, KeyFamily::InlineRowDeletion);
     key.extend_from_slice(&table_id.0.to_be_bytes());
     key.push(b'/');
     key.extend_from_slice(&schema_id.0.to_be_bytes());
     key.push(b'/');
-    key.push(kind.code());
-    key.push(b'/');
     key
 }
 
 #[must_use]
-pub fn table_schema_kind_inline_row_change_scan_start(
+pub fn inline_row_deletion_scan_start(
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
-    kind: InlineRowChangeKind,
     start_order: CatalogOrderId,
 ) -> Vec<u8> {
-    let mut key = table_schema_kind_inline_row_change_prefix(catalog, table_id, schema_id, kind);
+    let mut key = inline_row_deletion_prefix(catalog, table_id, schema_id);
     key.extend_from_slice(&start_order.as_bytes());
     key
 }
 
 #[must_use]
-pub fn table_schema_kind_inline_row_change_scan_end(
+pub fn inline_row_deletion_scan_end(
     catalog: CatalogId,
     table_id: TableId,
     schema_id: SchemaId,
-    kind: InlineRowChangeKind,
     end_order: CatalogOrderId,
 ) -> Vec<u8> {
-    let mut key = table_schema_kind_inline_row_change_prefix(catalog, table_id, schema_id, kind);
-    key.extend_from_slice(&end_order.as_bytes());
-    key.push(0xff);
-    key
-}
-
-#[must_use]
-pub fn table_inline_row_change_prefix(catalog: CatalogId, table_id: TableId) -> Vec<u8> {
-    let mut key = family_prefix(catalog, KeyFamily::InlineRowChange);
-    key.extend_from_slice(&table_id.0.to_be_bytes());
-    key.push(b'/');
-    key
-}
-
-#[must_use]
-pub fn table_inline_row_change_scan_start(
-    catalog: CatalogId,
-    table_id: TableId,
-    start_order: CatalogOrderId,
-) -> Vec<u8> {
-    let mut key = table_inline_row_change_prefix(catalog, table_id);
-    key.extend_from_slice(&start_order.as_bytes());
-    key
-}
-
-#[must_use]
-pub fn table_inline_row_change_scan_end(
-    catalog: CatalogId,
-    table_id: TableId,
-    end_order: CatalogOrderId,
-) -> Vec<u8> {
-    let mut key = table_inline_row_change_prefix(catalog, table_id);
-    key.extend_from_slice(&end_order.as_bytes());
+    let mut key = inline_row_deletion_scan_start(catalog, table_id, schema_id, end_order);
     key.push(0xff);
     key
 }

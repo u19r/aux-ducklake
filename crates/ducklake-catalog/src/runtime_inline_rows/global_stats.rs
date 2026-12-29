@@ -4,9 +4,7 @@ pub(super) struct GlobalInlineStatsInput<'a> {
     pub(super) payload: &'a [u8],
     pub(super) begin_order: CatalogOrderId,
     pub(super) include_deleted: bool,
-    pub(super) include_materialized: bool,
     pub(super) stats_mode: InlineStatsMode,
-    pub(super) materialized_files: &'a InlineMaterializedFiles,
     pub(super) deleted_rows: Option<&'a RawInlineDeletionIndex>,
 }
 
@@ -23,13 +21,6 @@ pub(super) fn accumulate_global_inline_stats(
             crate::CatalogError::Decode(format!("inline row id {} is invalid: {error}", fields[1]))
         })?;
         catalog_stats.observe_row_id(row_id);
-        if !input.include_materialized
-            && input
-                .materialized_files
-                .materializes(row_id, input.begin_order)
-        {
-            continue;
-        }
         if matches!(input.stats_mode, InlineStatsMode::ExactVisible)
             && !input.include_deleted
             && input

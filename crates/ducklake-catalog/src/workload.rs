@@ -231,7 +231,7 @@ pub const fn operation_inventory() -> &'static [OperationInventory] {
         },
         OperationInventory {
             operation: CatalogOperation::ConfigOptions,
-            typed_call: "commit(SetConfigOption)",
+            typed_call: "commit(CommitWithoutSnapshot)",
             reads: &["metadata setting scope"],
             writes: &[
                 "metadata setting row",

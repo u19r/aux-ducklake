@@ -1,21 +1,15 @@
 use std::collections::BTreeSet;
 
 use crate::{
-    AttachedDataFile, CatalogId, CatalogOrderId, CatalogResult, DuckLakeSnapshotId,
-    InlineRowChangeKind, OrderedCatalogKv,
-    inline_change_feed::data_file_covers_inline_begin,
+    CatalogId, CatalogOrderId, CatalogResult, InlineRowChangeKind, OrderedCatalogKv,
     inline_column_types::inline_columns_payload,
     inline_data::InlineTablePayloadRow,
     inline_read_schema::table_row_for_inline_schema,
-    latest_snapshot, list_current_data_files_with_deletes, list_data_files_with_deletes_at,
-    list_inline_row_payload_changes, list_snapshots, public_snapshot_sequence_for_order,
+    list_inline_row_payload_changes, public_snapshot_sequence_for_order,
     runtime_inline_rows::*,
     runtime_snapshot_range::{ChangeFeedEndSnapshot, ChangeFeedStartSnapshot},
-    runtime_snapshots::{
-        ducklake_snapshot_order_span as cached_ducklake_snapshot_order_span,
-        public_snapshot_order_span,
-    },
     snapshot_by_public_sequence,
+    snapshot_ids::{required_snapshot_id, snapshot_ids_at},
 };
 
 pub(crate) fn inline_row_changes_payload(
@@ -24,26 +18,34 @@ pub(crate) fn inline_row_changes_payload(
     payload: InlineRowChangesPayload,
     kind: InlineRowChangeKind,
 ) -> CatalogResult<Vec<u8>> {
-    let start_order = change_feed_start_order(kv, catalog, payload.start_snapshot)?;
     let end_order = change_feed_end_order(kv, catalog, payload.end_snapshot)?;
     let start_snapshot_id = payload.start_snapshot.public_id().0;
     let end_snapshot_id = payload.end_snapshot.public_id().0;
     let inline_table = InlineTableName::parse(&payload.table_name);
     let (table, schema_id) = load_inlined_table(kv, catalog, end_order, inline_table)?;
     let schema_table = table_row_for_inline_schema(kv, catalog, table.table_id, schema_id.0)?;
-    let changes = list_inline_row_payload_changes(
+    let changes = if start_snapshot_id > end_snapshot_id {
+        // Such a range is empty, and it can start after the newest snapshot.
+        Vec::new()
+    } else {
+        list_inline_row_payload_changes(
+            kv,
+            catalog,
+            table.table_id,
+            schema_id,
+            change_feed_start_order(kv, catalog, payload.start_snapshot)?,
+            end_order,
+            kind,
+        )?
+    };
+    let snapshot_ids = snapshot_ids_at(
         kv,
         catalog,
-        table.table_id,
-        schema_id,
-        start_order,
-        end_order,
-        kind,
+        &changes.iter().map(|change| change.change.order).collect(),
     )?;
     let mut rendered_changes = Vec::new();
     for change in changes {
-        let sequence = change_feed_snapshot_id_for_order(kv, catalog, change.change.order)?
-            .ok_or_else(|| missing_snapshot_order(change.change.order))?;
+        let sequence = required_snapshot_id(&snapshot_ids, change.change.order)?;
         if sequence < start_snapshot_id || sequence > end_snapshot_id {
             continue;
         }
@@ -78,63 +80,8 @@ pub(crate) fn inline_row_changes_payload(
 }
 
 #[derive(Clone)]
-pub(super) struct InlineMaterializedFiles {
-    visible_files: Vec<AttachedDataFile>,
-}
-
-impl InlineMaterializedFiles {
-    pub(super) fn load(
-        kv: &impl OrderedCatalogKv,
-        catalog: CatalogId,
-        table_id: crate::TableId,
-        snapshot_order: CatalogOrderId,
-    ) -> CatalogResult<Self> {
-        let visible_files = materialized_visible_files(kv, catalog, table_id, snapshot_order)?;
-        Ok(Self { visible_files })
-    }
-
-    pub(super) fn materializes(&self, row_id: u64, inline_begin_order: CatalogOrderId) -> bool {
-        for attached in &self.visible_files {
-            if attached
-                .delete_file
-                .as_ref()
-                .is_some_and(|delete| delete.record_count >= attached.data_file.record_count)
-            {
-                continue;
-            }
-            let file = &attached.data_file;
-            let Some(max_partial_order) = file.max_partial_order else {
-                continue;
-            };
-            let row_id_end = file.row_id_start.saturating_add(file.record_count);
-            if file.row_id_start <= row_id
-                && row_id < row_id_end
-                && file.validity.begin_order <= inline_begin_order
-                && inline_begin_order <= max_partial_order
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub(super) fn materialized_visible_files(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    table_id: crate::TableId,
-    snapshot_order: CatalogOrderId,
-) -> CatalogResult<Vec<AttachedDataFile>> {
-    if latest_snapshot(kv, catalog)?.is_some_and(|latest| latest.order == snapshot_order) {
-        return list_current_data_files_with_deletes(kv, catalog, table_id);
-    }
-    list_data_files_with_deletes_at(kv, catalog, table_id, snapshot_order)
-}
-
-#[derive(Clone)]
 pub(super) struct InlineReadRenderContext {
     snapshot_sequences: std::collections::BTreeMap<CatalogOrderId, u64>,
-    pub(super) materialized_files: InlineMaterializedFiles,
     pub(super) deleted_rows: InlineDeletionIndex,
 }
 
@@ -157,22 +104,12 @@ impl InlineReadRenderContext {
             .map(|row| row.begin_order)
             .collect::<BTreeSet<_>>();
         orders.extend(deleted_rows.orders());
-        let snapshot_sequences =
-            crate::inline_data_snapshot_sequences::active_data_snapshot_sequences(
-                kv, catalog, &orders,
-            )?;
+        let snapshot_sequences = snapshot_ids_at(kv, catalog, &orders)?;
         let read_snapshot =
             resolve_inline_read_sequence(kv, catalog, request.snapshot.order, &snapshot_sequences)?;
         let deleted_rows = deleted_rows.resolve_sequences(&snapshot_sequences, read_snapshot)?;
-        let materialized_files = InlineMaterializedFiles::load(
-            kv,
-            catalog,
-            request.table.table_id,
-            request.snapshot.order,
-        )?;
         Ok(Self {
             snapshot_sequences,
-            materialized_files,
             deleted_rows,
         })
     }
@@ -196,32 +133,14 @@ fn resolve_inline_read_sequence(
     }
 }
 
-pub(super) fn retain_unmaterialized_inline_payloads(
-    materialized_files: &InlineMaterializedFiles,
-    payloads: &mut Vec<InlineTablePayloadRow>,
-) {
-    if payloads.is_empty() {
-        return;
-    }
-    payloads.retain(|payload| {
-        !materialized_files
-            .visible_files
-            .iter()
-            .any(|attached| data_file_covers_inline_begin(&attached.data_file, payload.begin_order))
-    });
-}
-
 pub(super) fn change_feed_start_order(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
     snapshot: ChangeFeedStartSnapshot,
 ) -> CatalogResult<CatalogOrderId> {
     let snapshot_id = snapshot.public_id();
-    if let Some((start_order, _)) = ducklake_snapshot_order_span(kv, catalog, snapshot_id)? {
-        return Ok(start_order);
-    }
-    public_snapshot_order_span(kv, catalog, snapshot_id)?
-        .map(|(start, _)| start)
+    snapshot_by_public_sequence(kv, catalog, snapshot_id)?
+        .map(|snapshot| snapshot.order)
         .ok_or_else(|| missing_snapshot(snapshot_id))
 }
 
@@ -231,34 +150,9 @@ pub(super) fn change_feed_end_order(
     snapshot: ChangeFeedEndSnapshot,
 ) -> CatalogResult<CatalogOrderId> {
     let snapshot_id = snapshot.public_id();
-    if let Some((_, end_order)) = ducklake_snapshot_order_span(kv, catalog, snapshot_id)? {
-        return Ok(end_order);
-    }
     snapshot_by_public_sequence(kv, catalog, snapshot_id)?
         .map(|snapshot| snapshot.order)
         .ok_or_else(|| missing_snapshot(snapshot_id))
-}
-
-pub(super) fn ducklake_snapshot_order_span(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: DuckLakeSnapshotId,
-) -> CatalogResult<Option<(CatalogOrderId, CatalogOrderId)>> {
-    cached_ducklake_snapshot_order_span(kv, catalog, snapshot_id)
-}
-
-pub(super) fn change_feed_snapshot_id_for_order(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    order: CatalogOrderId,
-) -> CatalogResult<Option<u64>> {
-    if let Some(snapshot) = list_snapshots(kv, catalog)?
-        .into_iter()
-        .find(|snapshot| snapshot.order == order)
-    {
-        return Ok(Some(snapshot.sequence.0));
-    }
-    Ok(public_snapshot_sequence_for_order(kv, catalog, order)?.map(|snapshot| snapshot.0))
 }
 
 pub(super) fn inline_row_fields(line: &str) -> CatalogResult<Vec<&str>> {
@@ -306,13 +200,6 @@ pub(super) fn append_snapshot_aware_rows(
                 .render_context
                 .deleted_rows
                 .hides_row_version(row_id, begin_snapshot)
-        {
-            continue;
-        }
-        if input
-            .render_context
-            .materialized_files
-            .materializes(row_id, input.begin_order)
         {
             continue;
         }

@@ -135,7 +135,11 @@ fn mirrors_add_files_compaction_test_time_travel_cleanup_and_insertions() {
     commit_data_mutation_with_file_partitions(
         &mut kv,
         catalog,
-        vec![data_file(1, test, 0, 1)],
+        vec![
+            data_file(1, test, 0, 1)
+                .with_begin_order(s1.order)
+                .with_max_partial_order(Some(s1.order)),
+        ],
         Vec::new(),
         &[InlineTableFlush::new(test, schema, s1.sequence)],
         Vec::new(),
@@ -199,20 +203,20 @@ fn mirrors_add_files_compaction_test_time_travel_cleanup_and_insertions() {
         let resolved = snapshot_by_public_sequence(&kv, catalog, public_id)
             .unwrap()
             .unwrap();
-        assert!(
-            list_data_files_at(&kv, catalog, test, resolved.order)
-                .unwrap()
-                .is_empty(),
-            "snapshot {public_id:?} is before flush and should not expose a data file"
-        );
         assert_eq!(
             load_inline_table_payload_at(&kv, catalog, test, schema, resolved.order).unwrap(),
-            Some(b"row\t0\ti:1\n".to_vec()),
-            "snapshot {public_id:?} should still return the original inline row"
+            None,
+            "snapshot {public_id:?} should read the inline row from the compacted file"
         );
     }
 
-    for snapshot_order in [s2.order, s3.order, s_last_before_compaction.order] {
+    for snapshot_order in [
+        s1.order,
+        s_test2.order,
+        s2.order,
+        s3.order,
+        s_last_before_compaction.order,
+    ] {
         let public_id = public_snapshot_sequence_for_order(&kv, catalog, snapshot_order)
             .unwrap()
             .unwrap();

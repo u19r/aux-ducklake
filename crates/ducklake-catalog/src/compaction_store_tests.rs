@@ -54,7 +54,7 @@ mod tests {
     }
 
     #[test]
-    fn given_rewrite_replacement_without_row_id_when_source_has_deleted_prefix_then_storage_derives_upper_range()
+    fn given_rewrite_replacement_without_row_id_when_source_has_deleted_prefix_then_row_id_start_stays_unknown()
      {
         let catalog = CatalogId(0);
         let table = TableId(10);
@@ -108,10 +108,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(rewritten.new_files[0].row_id_start_known);
-        assert_eq!(rewritten.new_files[0].row_id_start, 951);
+        assert!(!rewritten.new_files[0].row_id_start_known);
         let live_files = list_current_data_files(&kv, catalog, table).unwrap();
-        assert_eq!(live_files[0].row_id_start, 951);
+        assert_eq!(live_files, rewritten.new_files);
         let stats = list_file_column_stats_for_table_column(&kv, catalog, table, ColumnId(1))
             .unwrap()
             .into_iter()

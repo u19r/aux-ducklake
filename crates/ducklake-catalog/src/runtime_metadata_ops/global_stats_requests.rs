@@ -6,27 +6,20 @@ use super::file_stats_aggregate::{
     FileStatsAggregateInput, FileStatsReadStamp, StatsTableInputs, fetch_file_stats_aggregate,
 };
 #[cfg(feature = "foundationdb")]
-use crate::file_stats::list_file_column_stats_for_data_file_ids;
-#[cfg(feature = "foundationdb")]
-use crate::runtime_file_listing::{
-    ListDataFilesAtPayload, foundationdb_attached_data_files_at_order,
-    foundationdb_data_files_at_payload,
-};
+use crate::runtime_file_listing::foundationdb_attached_data_files_at_order;
 #[cfg(feature = "foundationdb")]
 use crate::runtime_metadata_ops::*;
-use crate::{CatalogId, CatalogResult, OrderedCatalogKv, SnapshotRow};
+use crate::{CatalogId, CatalogResult, OrderedCatalogKv, RawSnapshotSequence, SnapshotRow};
 #[cfg(feature = "foundationdb")]
 use crate::{
     DuckLakeSnapshotId, FdbOrderedCatalogKv, TableId,
     inline_data::list_inline_file_deletions_for_data_files_at,
-    list_tables_at,
     runtime_inline_rows::{
         ReadInlineRowsPayload, read_foundationdb_inline_rows_aggregate_stats_payload,
         read_foundationdb_inline_rows_global_stats_payload,
     },
     runtime_snapshot_range::ReadSnapshot,
     snapshot_operations::{SnapshotOperationKind, snapshot_operation_table_ids_at},
-    table_store::load_current_table_rows,
 };
 
 #[cfg(feature = "foundationdb")]
@@ -44,26 +37,39 @@ pub(super) fn global_stats_for_snapshot_payload(
     // and inline stats cannot straddle a concurrent flush.
     let read_kv = kv.with_read_version()?;
     let snapshot = stats_snapshot_for_request(&read_kv, catalog, snapshot_id)?;
-    let StatsTableInputs {
-        tables,
-        stamps: mut read_stamps,
-    } = StatsTableInputs::fetch(&read_kv, catalog, snapshot.order, requested_table_ids)?;
+    let mut inputs =
+        StatsTableInputs::fetch(&read_kv, catalog, snapshot.order, requested_table_ids)?;
+    let is_current = |table: &crate::TableRow| table.validity.begin_order <= snapshot.order;
+    if inputs.tables.len() < requested_table_ids.len() || !inputs.tables.iter().all(is_current) {
+        inputs.tables = crate::list_tables_at(&read_kv, catalog, snapshot.order)?;
+        inputs
+            .tables
+            .retain(|table| requested_table_ids.contains(&table.table_id));
+    }
     let mut stats_by_table = BTreeMap::new();
-    let rewrite_tables = snapshot_operation_table_ids_at(
-        &read_kv,
-        catalog,
-        snapshot.order,
-        SnapshotOperationKind::RewriteDelete,
-    )?;
+    let mut unstored = Vec::new();
+    for table in &inputs.tables {
+        match inputs.stored_stats(table, Some(snapshot.order))? {
+            Some(stats) => {
+                stats_by_table.insert(table.table_id, stats);
+            }
+            None => unstored.push(table),
+        }
+    }
+    let rewrite_tables = if unstored.is_empty() {
+        BTreeSet::new()
+    } else {
+        rewritten_tables_at(&read_kv, catalog, snapshot.order)?
+    };
     let read_context_id = crate::store::active_runtime_read_context_id();
     let trace_parent = crate::runtime_trace::RuntimeTraceParent::capture();
-    for chunk in tables.chunks(MAX_GLOBAL_STATS_WORKERS) {
+    for chunk in unstored.chunks(MAX_GLOBAL_STATS_WORKERS) {
         let results = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
             for table in chunk {
                 let kv = &read_kv;
                 let rewrite = rewrite_tables.contains(&table.table_id);
-                let source = read_stamps.remove(&table.table_id).unwrap_or_default();
+                let source = inputs.stamps.remove(&table.table_id).unwrap_or_default();
                 let request = TableStatsRequest {
                     snapshot: &snapshot,
                     table,
@@ -94,13 +100,39 @@ pub(super) fn global_stats_for_snapshot_payload(
         }
     }
 
-    let mut out = format!("global_stats_snapshot={snapshot_id}\n");
-    for table in &tables {
+    let mut out = String::new();
+    for table in &inputs.tables {
         if let Some(stats) = stats_by_table.remove(&table.table_id) {
             stats.append_to(&mut out)?;
         }
     }
     Ok(out.into_bytes())
+}
+
+#[cfg(feature = "foundationdb")]
+fn rewritten_tables_at(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    order: crate::CatalogOrderId,
+) -> CatalogResult<BTreeSet<TableId>> {
+    snapshot_operation_table_ids_at(kv, catalog, order, SnapshotOperationKind::RewriteDelete)
+}
+
+/// Computes the statistics of one table from its files and inline rows.
+#[cfg(feature = "foundationdb")]
+pub(super) fn compute_current_table_stats(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    latest: &SnapshotRow,
+    table: &crate::TableRow,
+) -> CatalogResult<GlobalTableStats> {
+    let request = TableStatsRequest {
+        snapshot: latest,
+        table,
+        is_rewrite: rewritten_tables_at(kv, catalog, latest.order)?.contains(&table.table_id),
+        source: FileStatsReadStamp::default(),
+    };
+    Ok(fetch_global_table_stats(kv, catalog, request)?.1)
 }
 
 #[cfg(feature = "foundationdb")]
@@ -140,7 +172,6 @@ fn fetch_global_table_stats(
         let payload = ReadInlineRowsPayload {
             table_name: inlined_table.table_name.clone(),
             snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(resolved_snapshot_id))),
-            include_flushed: false,
             include_deleted: false,
         };
         let inline_stats = if exact_inline_stats {
@@ -181,93 +212,18 @@ fn fetch_stats_file_rows(
                 data_file_id: file.data_file_id,
                 record_count: file.record_count,
                 file_size_bytes: file.file_size_bytes,
-                row_id_start: file.row_id_start_known.then_some(file.row_id_start),
+                // A flushed file stores rows whose ids inline tables allocated.
+                row_id_start: (file.row_id_start_known && file.published_order.is_none())
+                    .then_some(file.row_id_start),
                 has_deletions: attached.delete_file.is_some()
                     || inline_deletions.contains_key(&file.data_file_id),
+                written_at: file.newest_rows_order(),
             }
         })
         .collect::<Vec<_>>())
 }
 
-#[cfg(feature = "foundationdb")]
-pub(super) fn global_stats_inputs_for_snapshot_payload(
-    kv: &FdbOrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_id: u64,
-    include_inline_stats: bool,
-    include_file_column_stats: bool,
-    requested_table_ids: &BTreeSet<TableId>,
-) -> CatalogResult<Vec<u8>> {
-    // Keep file inputs, inline stats, and optional file-column stats at one
-    // read version. This is also the first-owner path for callers that ask for
-    // stats without listing files separately.
-    let read_kv = crate::runtime_file_listing::runtime_read_snapshot_kv(kv)?;
-    let snapshot = stats_snapshot_for_request(&read_kv, catalog, snapshot_id)?;
-    let resolved_snapshot_id = snapshot.sequence.0;
-    let tables = tables_for_global_stats(&read_kv, catalog, snapshot.order, requested_table_ids)?;
-    let mut out = format!("global_stats_input_snapshot={snapshot_id}\n");
-    let mut data_file_ids = BTreeSet::new();
-    for table in &tables {
-        let table_files = foundationdb_data_files_at_payload(
-            &read_kv,
-            catalog,
-            ListDataFilesAtPayload {
-                snapshot_id: resolved_snapshot_id,
-                table_id: table.table_id,
-            },
-        )?;
-        collect_data_file_ids_from_payload(&table_files, &mut data_file_ids)?;
-        out.push_str(std::str::from_utf8(&table_files).map_err(|error| {
-            crate::CatalogError::Decode(format!("global stats file payload is not utf-8: {error}"))
-        })?);
-
-        if include_inline_stats {
-            for inlined_table in &table.inlined_data_tables {
-                let inline_stats = read_foundationdb_inline_rows_global_stats_payload(
-                    &read_kv,
-                    catalog,
-                    ReadInlineRowsPayload {
-                        table_name: inlined_table.table_name.clone(),
-                        snapshot: Some(ReadSnapshot::new(DuckLakeSnapshotId(resolved_snapshot_id))),
-                        include_flushed: false,
-                        include_deleted: false,
-                    },
-                )?;
-                append_table_inline_stats(&mut out, table.table_id, &inline_stats)?;
-            }
-        }
-    }
-
-    if include_file_column_stats {
-        let file_stats = list_file_column_stats_for_data_file_ids(
-            &read_kv,
-            catalog,
-            &data_file_ids.into_iter().collect::<Vec<_>>(),
-        )?;
-        out.push_str(
-            std::str::from_utf8(&file_column_stats_payload(&file_stats)?).map_err(|error| {
-                crate::CatalogError::Decode(format!(
-                    "global stats file-column payload is not utf-8: {error}"
-                ))
-            })?,
-        );
-    }
-    Ok(out.into_bytes())
-}
-
-#[cfg(feature = "foundationdb")]
-fn tables_for_global_stats(
-    kv: &impl OrderedCatalogKv,
-    catalog: CatalogId,
-    snapshot_order: crate::CatalogOrderId,
-    requested_table_ids: &BTreeSet<TableId>,
-) -> CatalogResult<Vec<crate::TableRow>> {
-    if requested_table_ids.is_empty() {
-        return list_tables_at(kv, catalog, snapshot_order);
-    }
-    load_current_table_rows(kv, catalog, requested_table_ids)
-}
-
+/// The requested snapshot, or the latest one when it no longer exists.
 pub(super) fn stats_snapshot_for_request(
     kv: &impl OrderedCatalogKv,
     catalog: CatalogId,
@@ -278,8 +234,10 @@ pub(super) fn stats_snapshot_for_request(
             "snapshot {snapshot_id} does not exist"
         )));
     };
-    if snapshot_id <= latest.sequence.0 {
+    if snapshot_id >= latest.sequence.0 {
         return Ok(latest);
     }
-    Ok(latest)
+    let requested =
+        crate::store::snapshot_by_raw_sequence(kv, catalog, RawSnapshotSequence(snapshot_id))?;
+    Ok(requested.unwrap_or(latest))
 }

@@ -136,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn given_inline_flush_read_snapshot_is_stale_when_committing_then_conflict_is_returned() {
+    fn given_inline_row_deleted_after_flush_read_when_committing_then_conflict_is_returned() {
         let mut kv = FakeOrderedCatalogKv::new();
         let catalog = CatalogId(1);
         initialize_catalog_if_absent(&mut kv, catalog).unwrap();
@@ -146,6 +146,17 @@ mod tests {
             TableRow::new(TableId(1), "events", CatalogOrderId::uuid_v7(0)),
         )
         .unwrap();
+        let deleted_after_read = latest_snapshot(&kv, catalog).unwrap().unwrap().order;
+        let mut batch = crate::KvBatch::new();
+        crate::inline_change_feed::stage_inline_row_deletions(
+            &mut batch,
+            catalog,
+            TableId(1),
+            SchemaId(1),
+            deleted_after_read,
+            &std::collections::BTreeSet::from([1]),
+        );
+        kv.commit(batch).unwrap();
         let mut mutation = RuntimeDataMutation::default();
         mutation.inline_flushes.push(InlineTableFlush::new(
             TableId(1),
@@ -245,12 +256,14 @@ mod tests {
             &data_files,
             &partition_values,
             &partition_sets,
+            &std::collections::BTreeSet::new(),
+            &std::collections::BTreeSet::new(),
         )
         .try_into()
         .unwrap();
 
-        assert!(expectation.matches_current_table(&id_partitioned));
-        assert!(!expectation.matches_current_table(&source_partitioned));
+        assert!(expectation.is_valid_for(&id_partitioned, None));
+        assert!(!expectation.is_valid_for(&source_partitioned, None));
     }
 
     struct DataFileBatchRecordingKv {

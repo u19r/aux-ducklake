@@ -175,17 +175,16 @@ fn fdb_current_inline_stats_track_delete_reinsert_flush_and_high_watermark() {
     );
     let flushed_rows = rows(&kv, catalog, table_name, None);
     assert!(!flushed_rows.contains("row_change\t"), "{flushed_rows}");
-    assert!(
-        kv.register_inline_table_payload_with_table_versionstamped(
-            catalog,
-            attached.clone(),
-            schema_id,
-            b"row\t1\ti:500\n".to_vec(),
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("inline row id 1 is already live")
-    );
+    // An update of a flushed row keeps its row id, so the id is free again.
+    kv.register_inline_table_payload_with_table_versionstamped(
+        catalog,
+        attached.clone(),
+        schema_id,
+        b"row\t1\ti:500\n".to_vec(),
+    )
+    .unwrap();
+    kv.commit_delete_inline_table_rows_versionstamped(catalog, table_id, schema_id, &[1], None)
+        .unwrap();
     kv.register_inline_table_payload_with_table_versionstamped(
         catalog,
         attached,
@@ -254,7 +253,6 @@ fn rows(
                 ReadInlineRowsPayload {
                     table_name: table_name.to_owned(),
                     snapshot: snapshot.map(|id| ReadSnapshot::new(DuckLakeSnapshotId(id))),
-                    include_flushed: false,
                     include_deleted: false,
                 },
             )
@@ -297,7 +295,6 @@ fn stats(
                 ReadInlineRowsPayload {
                     table_name: table_name.to_owned(),
                     snapshot: snapshot.map(|id| ReadSnapshot::new(DuckLakeSnapshotId(id))),
-                    include_flushed: false,
                     include_deleted: false,
                 },
             )

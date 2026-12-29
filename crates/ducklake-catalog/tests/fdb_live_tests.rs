@@ -22,7 +22,7 @@ use ducklake_catalog::{
     keys::{
         conflict_fence_key, conflict_max_catalog_id_key, conflict_max_file_id_key,
         conflict_watermarks_initialized_key, current_delete_file_key, current_schema_version_key,
-        delete_file_key, inline_live_row_key,
+        delete_file_key, inline_live_rows_prefix,
     },
     latest_snapshot, list_all_snapshots, list_current_data_files,
     list_current_data_files_for_partition_scan_with_deletes, list_current_data_files_with_deletes,
@@ -330,7 +330,7 @@ fn given_staged_mutation_exceeds_fdb_limit_when_committed_then_preflight_rejects
         matches!(
             error,
             CatalogError::InvalidMutation(ref message)
-                if message.contains("staged foundationdb data mutation")
+                if message.contains("staged foundationdb commit")
                     && message.contains("over 8000000 byte limit")
         ),
         "unexpected error: {error}"
@@ -532,7 +532,7 @@ fn given_commit_results_are_ambiguous_when_later_table_commits_then_reopen_lists
     drop(kv);
 
     let reopened = FdbOrderedCatalogKv::open_default_with_prefix(prefix.into_bytes()).unwrap();
-    assert_eq!(first_commit.data_files.len(), 0);
+    assert_eq!(first_commit.data_files.len(), 1);
     assert_eq!(first_retry.data_files.len(), 0);
     assert_eq!(second_commit.data_files.len(), 1);
     let first_files = list_current_data_files(&reopened, catalog, first_table).unwrap();
@@ -566,23 +566,17 @@ fn given_commit_results_are_ambiguous_when_later_table_commits_then_reopen_lists
     unsafe {
         std::env::set_var("AUX_DUCKLAKE_TEST_FDB_COMMIT_UNKNOWN_ONCE", "before:110");
     }
-    let first_error = retry_kv
+    let retried_commit = retry_kv
         .commit_data_mutation_versionstamped(
             retry_catalog,
             Some(CommitAttemptId(110)),
             retry_first_mutation.clone(),
         )
-        .unwrap_err();
+        .unwrap();
     unsafe {
         std::env::remove_var("AUX_DUCKLAKE_TEST_FDB_COMMIT_UNKNOWN_ONCE");
     }
-    assert!(matches!(
-        first_error,
-        CatalogError::FoundationDb {
-            class: ducklake_catalog::FoundationDbErrorClass::MaybeCommitted,
-            ..
-        }
-    ));
+    assert_eq!(retried_commit.data_files.len(), 1);
     retry_kv
         .commit_data_mutation_versionstamped(
             retry_catalog,
@@ -1005,7 +999,7 @@ fn fdb_live_table_scans_stay_bounded_to_requested_table_when_enabled() {
 }
 
 #[test]
-fn fdb_live_implicit_main_schema_and_first_table_share_public_snapshot_when_enabled() {
+fn fdb_live_main_schema_and_first_table_commits_have_their_own_public_snapshots_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
@@ -1056,7 +1050,7 @@ fn fdb_live_implicit_main_schema_and_first_table_share_public_snapshot_when_enab
     );
     assert_eq!(
         public_snapshot_sequence_for_order(&kv, catalog, created.validity.begin_order).unwrap(),
-        Some(DuckLakeSnapshotId(1))
+        Some(DuckLakeSnapshotId(2))
     );
 }
 
@@ -1137,9 +1131,9 @@ fn given_fresh_fdb_catalog_when_main_and_runtime_objects_are_reopened_then_schem
         None,
     )
     .unwrap();
-    kv.create_view_versionstamped(
+    kv.create_views_versionstamped(
         catalog,
-        ViewRow::new(
+        vec![ViewRow::new(
             runtime_view,
             runtime_schema_id,
             ducklake_catalog::ViewDefinition::new(
@@ -1150,7 +1144,7 @@ fn given_fresh_fdb_catalog_when_main_and_runtime_objects_are_reopened_then_schem
                 vec!["id".to_owned()],
             ),
             initial.order,
-        ),
+        )],
     )
     .unwrap();
 
@@ -1521,13 +1515,13 @@ fn fdb_live_file_cleanup_removes_only_expired_unreachable_metadata_when_enabled(
     )));
     assert!(known.iter().any(|row| matches!(
         row,
-        ducklake_catalog::KnownCleanupFileRow::Delete { delete_file, table_id }
-            if delete_file.path == "cleanup-delete-current.parquet" && *table_id == table
+        ducklake_catalog::KnownCleanupFileRow::Delete(delete_file)
+            if delete_file.path == "cleanup-delete-current.parquet"
     )));
     assert!(known.iter().any(|row| matches!(
         row,
-        ducklake_catalog::KnownCleanupFileRow::Delete { delete_file, table_id }
-            if delete_file.path == first_delete.path && *table_id == table
+        ducklake_catalog::KnownCleanupFileRow::Delete(delete_file)
+            if delete_file.path == first_delete.path
     )));
 }
 
@@ -1801,7 +1795,7 @@ fn fdb_live_delete_file_cleanup_rechecks_stale_candidate_before_removing_when_en
     );
     batch.put(
         current_delete_file_key(catalog, replacement.data_file_id),
-        replacement.delete_file_id.0.to_be_bytes().to_vec(),
+        replacement.encode(),
     );
     kv.commit(batch).unwrap();
     let removed = kv
@@ -1970,11 +1964,7 @@ fn fdb_live_inline_rows_attach_read_and_emit_insert_cdf_when_enabled() {
     assert_eq!(changes.len(), 2);
     assert_eq!(changes[0].payload, b"row\t1\tone\n");
     assert_eq!(changes[1].payload, b"row\t2\ttwo\n");
-    assert_eq!(
-        kv.get(&inline_live_row_key(catalog, table_id, schema_id, 1))
-            .unwrap(),
-        Some(inline_snapshot.sequence.0.to_be_bytes().to_vec())
-    );
+    assert!(is_inline_row_live(&kv, catalog, table_id, schema_id, 1));
     let duplicate = kv
         .register_inline_table_payload_with_table_versionstamped(
             catalog,
@@ -1994,22 +1984,15 @@ fn fdb_live_inline_rows_attach_read_and_emit_insert_cdf_when_enabled() {
         .unwrap();
     assert_eq!(delete.deleted_row_count, 1);
     assert_eq!(delete.rewritten_payload_count, 0);
-    assert_eq!(
-        kv.get(&inline_live_row_key(catalog, table_id, schema_id, 1))
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        kv.commit_delete_inline_table_rows_versionstamped(
-            catalog,
-            table_id,
-            schema_id,
-            &[1],
-            None,
-        )
-        .unwrap()
-        .deleted_row_count,
-        0
+    assert!(!is_inline_row_live(&kv, catalog, table_id, schema_id, 1));
+    let repeated_delete = kv
+        .commit_delete_inline_table_rows_versionstamped(catalog, table_id, schema_id, &[1], None)
+        .unwrap_err();
+    assert!(
+        repeated_delete
+            .to_string()
+            .contains("conflict deleting inline row 1"),
+        "{repeated_delete}"
     );
     let delete_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
     let historical_after_delete =
@@ -2046,14 +2029,17 @@ fn fdb_live_inline_rows_attach_read_and_emit_insert_cdf_when_enabled() {
             catalog,
             None,
             ducklake_catalog::FdbDataMutation::new(
-                vec![DataFileRow::new(
-                    DataFileId(820),
-                    table_id,
-                    "inline-flush.parquet",
-                    1,
-                    10,
-                    delete_snapshot.order,
-                )],
+                vec![
+                    DataFileRow::new(
+                        DataFileId(820),
+                        table_id,
+                        "inline-flush.parquet",
+                        2,
+                        10,
+                        inline_snapshot.order,
+                    )
+                    .with_max_partial_order(Some(inline_snapshot.order)),
+                ],
                 Vec::new(),
                 vec![ducklake_catalog::InlineTableFlush::new(
                     table_id,
@@ -2067,18 +2053,20 @@ fn fdb_live_inline_rows_attach_read_and_emit_insert_cdf_when_enabled() {
         .unwrap();
     assert_eq!(flush.flushed_inline_count, 1);
     let flush_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
-    assert_eq!(
-        list_inline_table_payloads_at(&kv, catalog, table_id, schema_id, delete_snapshot.order)
-            .unwrap()[0]
-            .payload,
-        b"row\t1\tone\nrow\t2\ttwo\n"
-    );
-    assert!(
-        list_inline_table_payloads_at(&kv, catalog, table_id, schema_id, flush_snapshot.order)
-            .unwrap()
-            .is_empty()
-    );
     let flushed_file_id = flush.data_files.first().unwrap().data_file_id;
+    for order in [
+        inline_snapshot.order,
+        delete_snapshot.order,
+        flush_snapshot.order,
+    ] {
+        assert_eq!(
+            list_inline_table_payloads_at(&kv, catalog, table_id, schema_id, order).unwrap(),
+            Vec::new()
+        );
+        let files = list_data_files_at(&kv, catalog, table_id, order).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].data_file_id, flushed_file_id);
+    }
     assert_eq!(
         list_current_data_files(&kv, catalog, table_id)
             .unwrap()
@@ -2224,11 +2212,13 @@ fn fdb_live_given_inline_rows_already_flushed_when_stale_flush_replays_then_no_d
                 Vec::new(),
             ),
         )
-        .unwrap();
+        .unwrap_err();
 
-    assert_eq!(
-        stale_replay,
-        ducklake_catalog::DataMutationCommit::default()
+    assert!(
+        stale_replay
+            .to_string()
+            .contains("the inline rows were already flushed"),
+        "{stale_replay}"
     );
     let first_flush_file_id = first_flush.data_files.first().unwrap().data_file_id;
     assert_eq!(
@@ -2272,7 +2262,7 @@ fn fdb_live_given_inline_file_deletions_without_inline_rows_when_flushing_then_f
         .unwrap()
         .try_into()
         .unwrap();
-    kv.commit_data_mutation_versionstamped_with_inline_file_deletions(
+    kv.commit_data_mutation_versionstamped(
         catalog,
         None,
         ducklake_catalog::FdbDataMutation {
@@ -2561,28 +2551,31 @@ fn fdb_live_views_and_macros_use_versionstamped_object_history_when_enabled() {
         .unwrap();
 
     let created_view = kv
-        .create_view_versionstamped(
+        .create_views_versionstamped(
             catalog,
-            ViewRow::new(
-                view,
-                SchemaId(0),
-                ducklake_catalog::ViewDefinition::new(
-                    "view-ddl-uuid",
-                    "orders_view",
-                    "duckdb",
-                    "SELECT 1 AS id",
-                    vec!["id".to_owned()],
-                ),
-                CatalogOrderId::uuid_v7(0),
-            )
-            .with_comment(Some("initial view")),
+            vec![
+                ViewRow::new(
+                    view,
+                    SchemaId(0),
+                    ducklake_catalog::ViewDefinition::new(
+                        "view-ddl-uuid",
+                        "orders_view",
+                        "duckdb",
+                        "SELECT 1 AS id",
+                        vec!["id".to_owned()],
+                    ),
+                    CatalogOrderId::uuid_v7(0),
+                )
+                .with_comment(Some("initial view")),
+            ],
         )
         .unwrap();
     let create_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
-    assert_eq!(created_view.validity.begin_order, create_snapshot.order);
+    assert_eq!(created_view[0].validity.begin_order, create_snapshot.order);
 
     kv.change_view_comment_versionstamped(
         catalog,
+        None,
         &ducklake_catalog::ViewCommentChange::new(view, Some("renamed view")),
     )
     .unwrap();
@@ -3001,7 +2994,7 @@ fn fdb_live_inline_delete_replaced_by_delete_file_keeps_next_public_snapshot_whe
         .unwrap()
         .0;
 
-    kv.commit_data_mutation_versionstamped_with_inline_file_deletions(
+    kv.commit_data_mutation_versionstamped(
         catalog,
         None,
         ducklake_catalog::FdbDataMutation {
@@ -3515,7 +3508,7 @@ fn fdb_live_merge_adjacent_compaction_replaces_source_files_when_enabled() {
             .iter()
             .map(|file| file.data_file_id)
             .collect::<Vec<_>>(),
-        vec![DataFileId(100), DataFileId(101)]
+        vec![DataFileId(102)]
     );
 }
 
@@ -4106,8 +4099,7 @@ fn fdb_live_rewrite_delete_compaction_replaces_source_and_delete_file_when_enabl
 }
 
 #[test]
-fn fdb_live_rewrite_delete_compaction_after_concurrent_append_conflicts_without_publishing_when_enabled()
- {
+fn given_append_after_read_when_rewriting_deletes_then_both_are_published_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
@@ -4168,63 +4160,32 @@ fn fdb_live_rewrite_delete_compaction_after_concurrent_append_conflicts_without_
         )],
     )
     .unwrap();
-    let concurrent_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
+    kv.commit_rewrite_delete_data_files_versionstamped_with_conflict_check(
+        catalog,
+        base_snapshot.order,
+        RewriteDeleteCompaction {
+            source_file_ids: vec![source.data_file_id],
+            new_files: vec![DataFileRow::new(
+                DataFileId(133),
+                table,
+                "rewrite-replacement.parquet",
+                9,
+                900,
+                base_snapshot.order,
+            )],
+            partition_values: Vec::new(),
+            file_column_stats: Vec::new(),
+        },
+    )
+    .unwrap();
 
-    let error = kv
-        .commit_rewrite_delete_data_files_versionstamped_with_conflict_check(
-            catalog,
-            base_snapshot.order,
-            concurrent_snapshot.order,
-            RewriteDeleteCompaction {
-                source_file_ids: vec![source.data_file_id],
-                new_files: vec![DataFileRow::new(
-                    DataFileId(133),
-                    table,
-                    "rewrite-conflict-should-not-publish.parquet",
-                    9,
-                    900,
-                    base_snapshot.order,
-                )],
-                partition_values: Vec::new(),
-                file_column_stats: Vec::new(),
-            },
-        )
-        .unwrap_err();
-
-    let CatalogError::LogicalConflict {
-        table_id,
-        conflicting_changes,
-    } = error
-    else {
-        panic!("expected logical conflict");
-    };
-    assert_eq!(table_id, table);
-    assert_eq!(
-        conflicting_changes,
-        vec![DataFileChange::new(
-            table,
-            concurrent_snapshot.order,
-            DataFileChangeKind::Added,
-            DataFileId(132),
-        )]
-    );
-    let current = list_current_data_files(&kv, catalog, table).unwrap();
-    assert_eq!(current.len(), 2);
-    assert!(
-        current
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(130))
-    );
-    assert!(
-        current
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(132))
-    );
-    assert!(
-        !current
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(133))
-    );
+    let mut current = list_current_data_files(&kv, catalog, table)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.data_file_id.0)
+        .collect::<Vec<_>>();
+    current.sort_unstable();
+    assert_eq!(current, vec![132, 133]);
 }
 
 #[test]
@@ -4259,7 +4220,7 @@ fn fdb_live_data_mutation_registers_inline_file_deletions_when_enabled() {
         .unwrap();
 
     let mutation = kv
-        .commit_data_mutation_versionstamped_with_inline_file_deletions(
+        .commit_data_mutation_versionstamped(
             catalog,
             None,
             ducklake_catalog::FdbDataMutation {
@@ -4324,7 +4285,7 @@ fn fdb_live_rewrite_delete_compaction_uses_inline_file_deletions_when_enabled() 
         .unwrap()
         .try_into()
         .unwrap();
-    kv.commit_data_mutation_versionstamped_with_inline_file_deletions(
+    kv.commit_data_mutation_versionstamped(
         catalog,
         None,
         ducklake_catalog::FdbDataMutation {
@@ -4456,7 +4417,7 @@ fn fdb_live_rewrite_delete_compaction_without_physical_delete_file_fails_closed_
 }
 
 #[test]
-fn fdb_live_merge_compaction_after_concurrent_append_conflicts_without_publishing_when_enabled() {
+fn given_append_after_read_when_merging_other_files_then_both_are_published_when_enabled() {
     if live_fdb_disabled() {
         return;
     }
@@ -4470,6 +4431,7 @@ fn fdb_live_merge_compaction_after_concurrent_append_conflicts_without_publishin
     let initial = kv
         .initialize_catalog_if_absent_versionstamped(catalog)
         .unwrap();
+    create_current_table(&kv, catalog, table, "merge_other_files").unwrap();
     kv.append_data_files_versionstamped(
         catalog,
         vec![DataFileRow::new(
@@ -4495,63 +4457,32 @@ fn fdb_live_merge_compaction_after_concurrent_append_conflicts_without_publishin
         )],
     )
     .unwrap();
-    let concurrent_snapshot = latest_snapshot(&kv, catalog).unwrap().unwrap();
+    kv.commit_merge_adjacent_data_files_versionstamped_with_conflict_check(
+        catalog,
+        base_snapshot.order,
+        MergeAdjacentCompaction {
+            source_file_ids: vec![DataFileId(110)],
+            new_files: vec![DataFileRow::new(
+                DataFileId(112),
+                table,
+                "merge-replacement.parquet",
+                12,
+                1_280,
+                initial.order,
+            )],
+            partition_values: Vec::new(),
+            file_column_stats: Vec::new(),
+        },
+    )
+    .unwrap();
 
-    let error = kv
-        .commit_merge_adjacent_data_files_versionstamped_with_conflict_check(
-            catalog,
-            base_snapshot.order,
-            concurrent_snapshot.order,
-            MergeAdjacentCompaction {
-                source_file_ids: vec![DataFileId(110)],
-                new_files: vec![DataFileRow::new(
-                    DataFileId(112),
-                    table,
-                    "merge-conflict-should-not-publish.parquet",
-                    12,
-                    1_280,
-                    initial.order,
-                )],
-                partition_values: Vec::new(),
-                file_column_stats: Vec::new(),
-            },
-        )
-        .unwrap_err();
-
-    let CatalogError::LogicalConflict {
-        table_id,
-        conflicting_changes,
-    } = error
-    else {
-        panic!("expected logical conflict");
-    };
-    assert_eq!(table_id, table);
-    assert_eq!(
-        conflicting_changes,
-        vec![DataFileChange::new(
-            table,
-            concurrent_snapshot.order,
-            DataFileChangeKind::Added,
-            DataFileId(111),
-        )]
-    );
-    let current = list_current_data_files(&kv, catalog, table).unwrap();
-    assert_eq!(current.len(), 2);
-    assert!(
-        current
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(110))
-    );
-    assert!(
-        current
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(111))
-    );
-    assert!(
-        !current
-            .iter()
-            .any(|file| file.data_file_id == DataFileId(112))
-    );
+    let mut current = list_current_data_files(&kv, catalog, table)
+        .unwrap()
+        .into_iter()
+        .map(|file| file.data_file_id.0)
+        .collect::<Vec<_>>();
+    current.sort_unstable();
+    assert_eq!(current, vec![111, 112]);
 }
 
 #[test]
@@ -4678,4 +4609,19 @@ fn assert_public_snapshot_order(
         .unwrap()
         .unwrap_or_else(|| panic!("missing public snapshot {public_sequence}"));
     assert_eq!(snapshot.order, expected_order);
+}
+
+/// Whether the catalog counts an inline row as live.
+fn is_inline_row_live(
+    kv: &FdbOrderedCatalogKv,
+    catalog: CatalogId,
+    table: TableId,
+    schema: SchemaId,
+    row_id: usize,
+) -> bool {
+    let mut key = inline_live_rows_prefix(catalog, table, schema);
+    key.extend_from_slice(&(row_id as u64 / 1024).to_be_bytes());
+    kv.get(&key)
+        .unwrap()
+        .is_some_and(|block| block[row_id % 1024 / 8] & (1 << (row_id % 8)) != 0)
 }

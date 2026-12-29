@@ -1,18 +1,13 @@
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 
 use crate::{
-    CatalogId, CatalogOrderId, DataFileChangeKind, DataFileId, DataFileRow, FakeOrderedCatalogKv,
-    KvBatch, OrderedCatalogKv, RangeDirection, RangeItem, SchemaId, TableId,
-    conflict::write_data_file_change,
-    data_file_store::stage_append_data_file_without_change,
+    CatalogId, CatalogOrderId, FakeOrderedCatalogKv, KvBatch, OrderedCatalogKv, RangeDirection,
+    RangeItem, SchemaId, TableId,
     inline_change_feed::{
-        InlineRowChangeKind, insertion_data_files_through,
-        list_inline_deleted_row_changes_for_schema, stage_inline_row_change,
+        InlineRowChangeKind, list_inline_row_deletions, stage_inline_insertion,
+        stage_inline_row_deletions,
     },
-    keys::{
-        KeyFamily, family_prefix, inline_table_change_key, table_schema_kind_inline_row_change_key,
-        table_schema_kind_inline_row_change_scan_start,
-    },
+    keys::{inline_row_deletion_scan_start, inline_table_change_key},
 };
 
 struct ScanRecordingKv {
@@ -28,10 +23,6 @@ impl ScanRecordingKv {
             scanned_prefixes: RefCell::new(Vec::new()),
             scanned_ranges: RefCell::new(Vec::new()),
         }
-    }
-
-    fn scanned_prefixes(&self) -> Vec<Vec<u8>> {
-        self.scanned_prefixes.borrow().clone()
     }
 
     fn scanned_ranges(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -73,75 +64,7 @@ impl OrderedCatalogKv for ScanRecordingKv {
 }
 
 #[test]
-fn given_partial_files_when_listing_insertions_then_scan_is_table_bounded() {
-    let catalog = CatalogId(42);
-    let wanted_table = TableId(7);
-    let other_table = TableId(8);
-    let snapshot_order = CatalogOrderId::uuid_v7(7);
-    let mut kv = FakeOrderedCatalogKv::new();
-    let mut batch = KvBatch::new();
-
-    stage_append_data_file_without_change(
-        &kv,
-        &mut batch,
-        catalog,
-        &partial_file(1, wanted_table, 10, 5),
-    )
-    .unwrap();
-    stage_append_data_file_without_change(
-        &kv,
-        &mut batch,
-        catalog,
-        &partial_file(2, other_table, 10, 5),
-    )
-    .unwrap();
-    stage_append_data_file_without_change(&kv, &mut batch, catalog, &data_file(3, wanted_table, 8))
-        .unwrap();
-    write_data_file_change(
-        &mut batch,
-        catalog,
-        wanted_table,
-        CatalogOrderId::uuid_v7(6),
-        DataFileChangeKind::Added,
-        DataFileId(1),
-    );
-    write_data_file_change(
-        &mut batch,
-        catalog,
-        other_table,
-        CatalogOrderId::uuid_v7(6),
-        DataFileChangeKind::Added,
-        DataFileId(2),
-    );
-    write_data_file_change(
-        &mut batch,
-        catalog,
-        wanted_table,
-        CatalogOrderId::uuid_v7(8),
-        DataFileChangeKind::Added,
-        DataFileId(3),
-    );
-    kv.commit(batch).unwrap();
-
-    let recording = ScanRecordingKv::new(kv);
-    let rows =
-        insertion_data_files_through(&recording, catalog, wanted_table, snapshot_order).unwrap();
-
-    assert_eq!(
-        rows.iter().map(|row| row.data_file_id).collect::<Vec<_>>(),
-        vec![DataFileId(1)]
-    );
-    assert!(
-        !recording
-            .scanned_prefixes()
-            .contains(&family_prefix(catalog, KeyFamily::DataFile)),
-        "insertion data-file lookup must not scan every data file in the catalog"
-    );
-}
-
-#[test]
-fn given_schema_kind_inline_row_changes_when_listing_deleted_rows_then_scan_is_schema_kind_bounded()
-{
+fn given_deletions_of_several_schemas_when_listing_one_then_scan_covers_only_its_range() {
     let catalog = CatalogId(42);
     let table = TableId(7);
     let wanted_schema = SchemaId(11);
@@ -153,41 +76,30 @@ fn given_schema_kind_inline_row_changes_when_listing_deleted_rows_then_scan_is_s
     let mut kv = FakeOrderedCatalogKv::new();
     let mut batch = KvBatch::new();
 
-    stage_inline_row_change(
-        &mut batch,
-        catalog,
-        table,
-        wanted_schema,
-        wanted_order,
-        InlineRowChangeKind::Inserted,
-        1,
-    );
-    stage_inline_row_change(
+    stage_inline_insertion(&mut batch, catalog, table, wanted_order, b"row\t1\tvalue\n").unwrap();
+    stage_inline_row_deletions(
         &mut batch,
         catalog,
         table,
         other_schema,
         wanted_order,
-        InlineRowChangeKind::Deleted,
-        2,
+        &BTreeSet::from([2]),
     );
-    stage_inline_row_change(
+    stage_inline_row_deletions(
         &mut batch,
         catalog,
         table,
         wanted_schema,
         wanted_order,
-        InlineRowChangeKind::Deleted,
-        3,
+        &BTreeSet::from([3]),
     );
-    stage_inline_row_change(
+    stage_inline_row_deletions(
         &mut batch,
         catalog,
         table,
         wanted_schema,
         later_order,
-        InlineRowChangeKind::Deleted,
-        4,
+        &BTreeSet::from([4]),
     );
     kv.commit(batch).unwrap();
     assert_eq!(
@@ -200,21 +112,9 @@ fn given_schema_kind_inline_row_changes_when_listing_deleted_rows_then_scan_is_s
         Some(Vec::new()),
         "insert changes must write the compact table-level change index"
     );
-    assert_eq!(
-        kv.get(&table_schema_kind_inline_row_change_key(
-            catalog,
-            table,
-            wanted_schema,
-            InlineRowChangeKind::Inserted,
-            wanted_order,
-            1,
-        )),
-        None,
-        "insert changes must not write the deleted-row visibility index"
-    );
 
     let recording = ScanRecordingKv::new(kv);
-    let rows = list_inline_deleted_row_changes_for_schema(
+    let rows = list_inline_row_deletions(
         &recording,
         catalog,
         table,
@@ -230,44 +130,61 @@ fn given_schema_kind_inline_row_changes_when_listing_deleted_rows_then_scan_is_s
     );
     assert_eq!(recording.scanned_ranges().len(), 1);
     assert!(
-        recording.scanned_ranges()[0].0.starts_with(
-            &table_schema_kind_inline_row_change_scan_start(
+        recording.scanned_ranges()[0]
+            .0
+            .starts_with(&inline_row_deletion_scan_start(
                 catalog,
                 table,
                 wanted_schema,
-                InlineRowChangeKind::Deleted,
                 start_order,
-            )
-        ),
-        "deleted inline row lookup must use the schema/kind bounded index"
+            )),
+        "deleted inline row lookup must scan only the wanted schema and orders"
     );
 }
 
-fn partial_file(
-    id: u64,
-    table_id: TableId,
-    begin_order: u128,
-    max_partial_order: u128,
-) -> DataFileRow {
-    let mut row = DataFileRow::new(
-        DataFileId(id),
-        table_id,
-        format!("table-{}/file-{id}.parquet", table_id.0),
-        10,
-        128,
-        CatalogOrderId::uuid_v7(begin_order),
+#[test]
+fn given_scattered_deleted_rows_when_staging_then_one_entry_covers_them() {
+    let (catalog, table, schema) = (CatalogId(42), TableId(7), SchemaId(11));
+    let order = CatalogOrderId::uuid_v7(20);
+    let deleted = BTreeSet::from([1, 2, 3, 7]);
+    let mut kv = FakeOrderedCatalogKv::new();
+    let mut batch = KvBatch::new();
+    stage_inline_row_deletions(&mut batch, catalog, table, schema, order, &deleted);
+    assert_eq!(
+        batch.writes().len(),
+        2,
+        "the deletion entry and the table-level entry"
     );
-    row.max_partial_order = Some(CatalogOrderId::uuid_v7(max_partial_order));
-    row
+    kv.commit(batch).unwrap();
+
+    let listed = list_inline_row_deletions(&kv, catalog, table, schema, order, order)
+        .unwrap()
+        .into_iter()
+        .map(|change| change.row_id)
+        .collect::<BTreeSet<_>>();
+
+    assert_eq!(listed, deleted);
 }
 
-fn data_file(id: u64, table_id: TableId, begin_order: u128) -> DataFileRow {
-    DataFileRow::new(
-        DataFileId(id),
-        table_id,
-        format!("table-{}/file-{id}.parquet", table_id.0),
-        10,
-        128,
-        CatalogOrderId::uuid_v7(begin_order),
-    )
+#[test]
+fn given_many_scattered_deleted_rows_when_encoded_then_entries_stay_small_and_decode_to_the_rows() {
+    let (catalog, table, schema) = (CatalogId(42), TableId(7), SchemaId(11));
+    let order = CatalogOrderId::uuid_v7(20);
+    let deleted = (0..100_000)
+        .map(|row_id| row_id * 2)
+        .collect::<BTreeSet<_>>();
+    let mut kv = FakeOrderedCatalogKv::new();
+    let mut batch = KvBatch::new();
+    stage_inline_row_deletions(&mut batch, catalog, table, schema, order, &deleted);
+    assert!(batch.writes().iter().all(|(_, value)| value.len() < 33_000));
+    assert!(batch.writes().len() < 10);
+    kv.commit(batch).unwrap();
+
+    let listed = list_inline_row_deletions(&kv, catalog, table, schema, order, order)
+        .unwrap()
+        .into_iter()
+        .map(|change| change.row_id)
+        .collect::<BTreeSet<_>>();
+
+    assert_eq!(listed, deleted);
 }

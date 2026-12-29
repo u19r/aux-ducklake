@@ -5,6 +5,7 @@ use crate::{
     MutableCatalogKv, OrderedCatalogKv, RangeDirection, RangeItem, RawSnapshotSequence,
     TableVersionReplacement,
     fdb_cleanup::{SyncFdbScanBudget, SyncFdbScanRequest, scan_range_all_with_budget},
+    fdb_data_mutation_staging::stage_maintenance_version,
     fdb_runtime::{decode_fence_version, map_fdb_commit_error, map_fdb_error},
     fdb_versionstamp::batch_exceeds_commit_limit,
     keys::prefix_end,
@@ -68,6 +69,7 @@ impl FdbOrderedCatalogKv {
             .len()
             .saturating_add(batch.writes().len())
             .saturating_add(batch.deletes().len())
+            .saturating_add(batch.range_deletes().len())
             .saturating_add(batch.fence_writes().len());
         if batch_exceeds_commit_limit(&batch, Self::MAX_COMMIT_BYTES) {
             return Err(CatalogError::InvalidMutation(format!(
@@ -97,6 +99,12 @@ impl FdbOrderedCatalogKv {
         }
         for key in batch.deletes() {
             trx.clear(&self.namespaced_key(key));
+        }
+        for (start, end) in batch.range_deletes() {
+            trx.clear_range(
+                &self.namespaced_range_bound(start),
+                &self.namespaced_range_bound(end),
+            );
         }
         for (key, value) in batch.writes() {
             self.stage_transaction_value(&trx, key, value)?;
@@ -133,6 +141,7 @@ impl FdbOrderedCatalogKv {
             trx.set(&namespaced, &next);
             *value = Some(next);
         }
+        stage_maintenance_version(self, &trx)?;
         crate::fdb_runtime::record_transaction_usage(&trx);
         let result = crate::fdb_runtime::wait_for_fdb("wait.fdb.commit", trx.commit())
             .map_err(map_fdb_commit_error);
@@ -141,12 +150,8 @@ impl FdbOrderedCatalogKv {
     }
 }
 
-impl OrderedCatalogKv for FdbOrderedCatalogKv {
-    fn catalog_cache_namespace(&self) -> crate::CatalogCacheNamespace {
-        FdbOrderedCatalogKv::catalog_cache_namespace(self)
-    }
-
-    fn get(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>> {
+impl FdbOrderedCatalogKv {
+    fn fetch_row(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>> {
         let started = RuntimeMetricStage::start();
         let namespaced = self.namespaced_key(key);
         let trx = self.create_transaction()?;
@@ -177,11 +182,11 @@ impl OrderedCatalogKv for FdbOrderedCatalogKv {
         result
     }
 
-    fn batch_get(&self, keys: &[Vec<u8>]) -> CatalogResult<Vec<Option<Vec<u8>>>> {
+    fn fetch_rows(&self, keys: &[Vec<u8>]) -> CatalogResult<Vec<Option<Vec<u8>>>> {
         let started = RuntimeMetricStage::start();
         // Acquire the query lease before polling the asynchronous batch
         // executor.
-        let kv = if !keys.is_empty() && crate::store::active_runtime_read_context_id().is_some() {
+        let kv = if crate::store::active_runtime_read_context_id().is_some() {
             self.with_read_version()?
         } else {
             self.clone()
@@ -192,6 +197,29 @@ impl OrderedCatalogKv for FdbOrderedCatalogKv {
         );
         record_batch_get_result!(keys, result.as_ref(), started);
         result
+    }
+}
+
+impl OrderedCatalogKv for FdbOrderedCatalogKv {
+    fn catalog_cache_namespace(&self) -> crate::CatalogCacheNamespace {
+        FdbOrderedCatalogKv::catalog_cache_namespace(self)
+    }
+
+    fn read_ahead(&self, prefixes: &[Vec<u8>]) -> CatalogResult<Option<Self>> {
+        let ranges = prefixes
+            .iter()
+            .map(|prefix| crate::kv::CatalogReadRange::of_prefix(prefix))
+            .collect();
+        self.with_read_ahead(Vec::new(), ranges).map(Some)
+    }
+
+    fn get(&self, key: &[u8]) -> CatalogResult<Option<Vec<u8>>> {
+        self.fetch_unknown_rows(&[key.to_vec()], |_| Ok(vec![self.fetch_row(key)?]))
+            .map(|values| values.into_iter().next().flatten())
+    }
+
+    fn batch_get(&self, keys: &[Vec<u8>]) -> CatalogResult<Vec<Option<Vec<u8>>>> {
+        self.fetch_unknown_rows(keys, |keys| self.fetch_rows(keys))
     }
 
     fn scan_index_rows(
@@ -206,7 +234,10 @@ impl OrderedCatalogKv for FdbOrderedCatalogKv {
         keys: &[Vec<u8>],
         ranges: &[crate::kv::CatalogReadRange],
     ) -> CatalogResult<crate::kv::CatalogReadResult> {
-        self.fetch_read_set(keys, ranges)
+        match &self.read_ahead {
+            Some(reads) => self.fetch_missing_read_set(reads, keys, ranges),
+            None => self.fetch_read_set(keys, ranges),
+        }
     }
 
     fn scan_prefix(
@@ -264,6 +295,13 @@ impl FdbOrderedCatalogKv {
         direction: RangeDirection,
         limit: usize,
     ) -> CatalogResult<Vec<RangeItem>> {
+        if let Some(items) = self
+            .read_ahead
+            .as_ref()
+            .and_then(|reads| reads.find_range(start, end, direction, limit))
+        {
+            return Ok(items);
+        }
         let started = RuntimeMetricStage::start();
         let mut budget = SyncFdbScanBudget::new_for_operation(operation);
         let request = SyncFdbScanRequest::with_limit(start, end, direction, limit);
